@@ -20,6 +20,10 @@ moduleWithLoader._load = function loadWithVscodeMock(request: string, parent: un
             },
             env: {
                 appName: 'SQLite IntelliView Test'
+            },
+            Uri: {
+                file: (fsPath: string) => ({ fsPath }),
+                joinPath: (base: { fsPath: string }, ...parts: string[]) => ({ fsPath: [base.fsPath, ...parts].join('/') })
             }
         };
     }

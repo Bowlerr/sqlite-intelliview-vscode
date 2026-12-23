@@ -10,6 +10,7 @@
   box-shadow: 0 8px 32px var(--sqlite-shadow-medium);
   font-size: 0.9em;
   line-height: 1.5;
+  overflow-wrap: break-word;
   z-index: 2000;
   cursor: pointer;
   transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);

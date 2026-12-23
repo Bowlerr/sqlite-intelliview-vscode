@@ -547,7 +547,7 @@ class D3ERDiagram {
 
         tooltip.html(`
           <div style="font-weight: bold; font-size: 14px; color: var(--vscode-charts-blue); margin-bottom: 8px;">
-            ${d.name}
+            ${escapeHtmlFast(d.name)}
           </div>
           <div style="margin-bottom: 4px;">📊 ${
             d.columns.length
@@ -561,7 +561,7 @@ class D3ERDiagram {
           ${
             primaryKeys.length > 0
               ? `<div style="margin-top: 8px; font-size: 11px; color: var(--vscode-descriptionForeground);">
-            Primary: ${primaryKeys.map((pk) => pk.name).join(", ")}
+            Primary: ${escapeHtmlFast(primaryKeys.map((pk) => pk.name).join(", "))}
           </div>`
               : ""
           }

@@ -139,7 +139,7 @@ const MULTILINE_ROW_HEIGHT =
   CELL_VERTICAL_PADDING + CELL_LINE_HEIGHT * MULTILINE_VISIBLE_LINES;
 
 function escapeHtmlFast(value) {
-  return String(value).replace(/[&<>"']/g, (ch) => {
+  return String(value).replace(/[&<>"'\r]/g, (ch) => {
     switch (ch) {
       case "&":
         return "&amp;";
@@ -151,6 +151,8 @@ function escapeHtmlFast(value) {
         return "&quot;";
       case "'":
         return "&#39;";
+      case "\r":
+        return "&#13;"; // HTML reads a plain carriage return as a line feed.
       default:
         return ch;
     }
