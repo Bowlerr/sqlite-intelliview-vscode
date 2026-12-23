@@ -387,6 +387,45 @@ test('a detached saving cell still defers automatic data until its pending reque
   assert.equal(messages[1].type, 'getTableData');
 });
 
+test('an automatic refresh waits until the table is no longer being scrolled', async t => {
+  const { win, wrapper, messages, api } = fixture(t);
+  await new Promise(resolve => setTimeout(resolve, 100)); // the table puts itself where it was scrolled to before
+  const original = wrapper();
+  original.querySelector('.table-scroll-container').dispatchEvent(new win.Event('scroll'));
+  api.handleTableData(automaticData());
+  assert.equal(wrapper(), original);
+  await new Promise(resolve => setTimeout(resolve, 450));
+  assert.deepEqual(messages.map(({ type, page, pageSize }) => [type, page, pageSize]), [['getTableData', 1, 100]]);
+});
+
+for (const [name, find] of [['page number', ({ wrapper }) => wrapper().querySelector('.page-input')], ['custom page size', ({ custom }) => custom()]]) {
+  test(`a ${name} can be typed while an automatic refresh waits for it`, async t => {
+    const page = fixture(t);
+    const { win, wrapper, messages, key, api } = page;
+    const input = find(page);
+    input.focus();
+    input.value = '7';
+    api.handleTableData(automaticData());
+    assert.equal(win.document.activeElement, input);
+    key(input, 'Enter');
+    assert.deepEqual(messages.map(({ page, pageSize }) => [page, pageSize]), [name === 'page number' ? [7, 100] : [1, 7]]);
+    api.handleTableData(automaticData({ ...messages[0], data: [[1, 'fresh']], totalRows: 1000, preserveEditing: false }));
+    assert.equal(wrapper().querySelector('td[data-column="1"] .cell-content').textContent, 'fresh', 'the rows that were asked for do not wait');
+  });
+
+  test(`rows that waited for the ${name} are read again when nothing was typed in it`, async t => {
+    const page = fixture(t);
+    const { win, messages, api } = page;
+    const input = find(page);
+    input.focus();
+    input.value = '';
+    api.handleTableData(automaticData());
+    win.document.getElementById('outside').focus();
+    await pause();
+    assert.deepEqual(messages.map(({ type, page, pageSize }) => [type, page, pageSize]), [['getTableData', 1, 100]]);
+  });
+}
+
 test('table deletion capability is separate from editability and only omitted capability defaults to editable', t => {
   const { wrapper, api } = fixture(t, { editable: true });
   for (const [deletable, expected] of [[false, false], [null, false], [true, true], [undefined, true]]) {

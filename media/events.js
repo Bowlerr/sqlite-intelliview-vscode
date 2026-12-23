@@ -1298,7 +1298,8 @@ function handleTableData(message) {
     if (message.tableName && message.tableName !== active) return;
     const currentWrapper = Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.table === message.tableName);
-    if (currentWrapper && (message.preserveEditing || currentWrapper.dataset.refreshAfterEdit) &&
+    // Rows that were asked for also wait if the user has started to type in a cell since.
+    if (currentWrapper && (message.preserveEditing || currentWrapper.dataset.refreshAfterEdit || isTypingInCell()) &&
         tableIsInUse(currentWrapper)) {
       // The payload may already be stale by the time an edit finishes. Remember
       // only that a fresh read is needed, never a deferred copy of the rows.
@@ -2231,14 +2232,19 @@ function displayQueryResults(data, columns, query = null, metadata = {}) {
         },
       });
     }
-    window["updateState"]({
-      openTables,
-      activeTable: tabKey,
-      selectedTable: tabKey,
-    });
+    // Someone who is typing in a cell keeps their table. The result waits in its own tab.
+    const inBackground = isTypingInCell();
+    window["updateState"](
+      inBackground
+        ? { openTables }
+        : { openTables, activeTable: tabKey, selectedTable: tabKey },
+    );
     // Core trigger: always refresh tabs and sidebar
     if (typeof window["renderTableTabs"] === "function") {
-      window["renderTableTabs"](openTables, tabKey);
+      window["renderTableTabs"](
+        openTables,
+        inBackground ? state.activeTable || state.selectedTable : tabKey,
+      );
     }
     if (
       typeof window["displayTablesList"] === "function" &&
@@ -2250,7 +2256,7 @@ function displayQueryResults(data, columns, query = null, metadata = {}) {
     // The results will be available in the data tab if they want to view them
     // This keeps the Monaco editor interactive and responsive
     // Render the data in the data-content area
-    if (createDataTableFn) {
+    if (createDataTableFn && !inBackground) {
       const tableHtml =
         data && data.length > 0
           ? createDataTableFn(data, columns, tabKey, {
@@ -2405,12 +2411,23 @@ function displayTableData(data, columns, tableName, options = {}) {
     : "";
   const rowText = data.length === 1 ? "row" : "rows";
 
+  // New rows must not interrupt a search that is being typed.
+  const search = elements.dataContent.querySelector(".search-input:focus");
+  const searchCaret =
+    search?.closest(".enhanced-table-wrapper").dataset.table === tableName
+      ? [search.selectionStart, search.selectionEnd]
+      : null;
+
   elements.dataContent.innerHTML = table;
 
   // Initialize table features for the new table
   const tableWrapper = elements.dataContent.querySelector(
     ".enhanced-table-wrapper",
   );
+  if (searchCaret) {
+    // Set this first, or the search box visibly shrinks and grows again.
+    tableWrapper?.querySelector(".table-controls")?.classList.add("search-is-focused");
+  }
   if (tableWrapper && typeof initializeTableEvents !== "undefined") {
     initializeTableEvents(tableWrapper);
   }
@@ -2419,6 +2436,11 @@ function displayTableData(data, columns, tableName, options = {}) {
     window.applyTabViewStateToWrapper(tableWrapper, tableName);
   }
   if (tableWrapper) restorePageSizeFocus(tableWrapper);
+  if (tableWrapper && searchCaret) {
+    const searchInput = tableWrapper.querySelector(".search-input");
+    searchInput.focus({ preventScroll: true });
+    searchInput.setSelectionRange(...searchCaret);
+  }
 
   // Check for pending foreign key highlight
   if (tableWrapper && typeof highlightForeignKeyTarget !== "undefined") {
@@ -2566,7 +2588,10 @@ function initializeTableEvents(tableWrapper) {
         if (scrollTimer) {
           clearTimeout(scrollTimer);
         }
+        tableWrapper.dataset.scrolling = "true";
         scrollTimer = setTimeout(() => {
+          delete tableWrapper.dataset.scrolling;
+          refreshTableAfterEdit(tableWrapper);
           const tableKey = tableWrapper.getAttribute("data-table");
           if (!tableKey || typeof window.setTabViewState !== "function") {
             return;
@@ -2710,6 +2735,9 @@ function initializeTableEvents(tableWrapper) {
         );
         if (!isNaN(val) && typeof window.updateTablePage === "function") {
           window.updateTablePage(wrapper, val);
+        } else {
+          // An empty box asks for no page, but rows can have waited for it.
+          refreshTableAfterEdit(wrapper);
         }
       });
     }
@@ -3188,11 +3216,17 @@ function tableHasUnsettledEdits(wrapper) {
 /** Systems usually allow 500 ms between the clicks of a double-click. The first press takes time too. */
 const DOUBLE_CLICK_MS = 600;
 
-/** Whether new rows would replace an open editor, or a cell that is being double-clicked. */
+function isTypingInCell() {
+  return !!document.querySelector("#data-content .data-cell.editing .cell-input:focus");
+}
+
+/** Whether new rows would get in the way of an open editor, a double-click, scrolling, or typing a page number or size. */
 function tableIsInUse(wrapper) {
+  if (tableHasUnsettledEdits(wrapper)) return true;
   // Another page of rows never waits: until it arrives, no cell can be opened.
-  return tableHasUnsettledEdits(wrapper) ||
-    (!!wrapper.dataset.cellPressed && wrapper.dataset.paginationPending !== "true");
+  if (wrapper.dataset.paginationPending === "true") return false;
+  return !!wrapper.dataset.cellPressed || !!wrapper.dataset.scrolling ||
+    !!wrapper.querySelector(".page-input:focus, .page-size-custom-input:focus");
 }
 
 /** Settled edits need a new read; successful saves already reload in the provider. */

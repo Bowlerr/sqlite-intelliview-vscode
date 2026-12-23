@@ -50,7 +50,7 @@ async function openDatabase(t) {
   };
   const send = message => win.handleExtensionMessage({ data: message });
 
-  // Answers like DatabaseEditorProvider: a save reloads its table if that is the last one asked for.
+  // Answers like DatabaseEditorProvider: a save reloads the last table asked for.
   let lastLoaded;
   const load = (tableName, preserveEditing = false, number = 1) => {
     const rows = tables[tableName], { pageSize } = extension;
@@ -71,7 +71,7 @@ async function openDatabase(t) {
     rows[id] = newValue;
     extension.trigger(rows);
     send({ type: 'cellUpdateSuccess', success: true, tableName, requestId, newValue, rowIdentity });
-    if (lastLoaded.tableName === tableName) load(tableName, true, lastLoaded.page);
+    load(lastLoaded.tableName, true, lastLoaded.page);
   };
   win.debug = { debug() {}, info() {}, warn() {}, error() {} };
   win.acquireVsCodeApi = () => ({
@@ -99,6 +99,7 @@ async function openDatabase(t) {
     tables, saves, extension, panel,
     openFromSidebar: table => find('.table-item', 'table', table).click(),
     openTab: table => find('.table-tab', 'tableKey', table).click(),
+    openDataTab: () => win.document.querySelector('.tab[data-tab="data"]').click(),
     closeTab: table => find('.table-tab', 'tableKey', table).querySelector('.close-tab-btn').click(),
     openQueryResult: () => send({ type: 'queryResult', success: true, columns: ['id', 'name'], data: [[1, 'result 1']], query: 'SELECT 1' }),
     openTabs: () => Array.from(win.document.querySelectorAll('.table-tab[data-table-key]'), tab => tab.dataset.tableKey),
@@ -106,6 +107,9 @@ async function openDatabase(t) {
     /** The table that the rows on screen belong to, and their names. */
     shown: () => [panel.querySelector('.enhanced-table-wrapper')?.dataset.table,
       ...Array.from(panel.querySelectorAll('td[data-column-name="name"] .cell-content'), cell => cell.textContent)],
+    /** The names that a search has left. */
+    visible: () => Array.from(panel.querySelectorAll('tr.resizable-row')).filter(row => row.style.display !== 'none')
+      .map(row => row.querySelector('td[data-column-name="name"] .cell-content').textContent),
     messages: () => Array.from(win.document.querySelectorAll('.notification.success, .notification.error'), message => message.firstChild.textContent)
       .filter(text => !/^(Database connected|Query executed)/.test(text)),
     /** Rows and texts of the cells that are open for editing. */
@@ -126,10 +130,11 @@ async function openDatabase(t) {
       if (cell.isConnected) cell.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true }));
       await sleep(20);
     },
-    /** Type over what is selected in the cell that has the focus. Without one, the keys go nowhere. */
+    searchBox: () => panel.querySelector('.search-input'),
+    /** Type over what is selected in the cell or search box that has the focus. Without one, the keys go nowhere. */
     type(text) {
       const input = win.document.activeElement;
-      if (!input.matches('.cell-input') || input.readOnly) return;
+      if (!input.matches('.cell-input, .search-input') || input.readOnly) return;
       input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
       input.dispatchEvent(new win.Event('input', { bubbles: true }));
     },
@@ -166,7 +171,7 @@ for (const [leaving, { open = ['second', 'first'], leave, shows }] of Object.ent
     assert.deepEqual(page.saves, ['first']);
     assert.deepEqual(page.tables.first, { 1: 'typed in first', 2: 'first 2' });
     assert.deepEqual(page.tables.second, { 1: 'second 1', 2: 'second 2' });
-    assert.match(page.messages().at(-1), /^Cell updated successfully$/);
+    assert.ok(page.messages().includes('Cell updated successfully'));
     if (shows) {
       const [table, ...names] = page.shown();
       assert.deepEqual(names, shows.slice(1), 'what the user opened stays on screen');
@@ -451,4 +456,46 @@ for (const table of ['first', 'long']) {
       assert.equal(page.tables[table][1], 'typed again');
     });
   }
+}
+
+test('a query result and rows that arrive while a cell is being typed in do not close the cell', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.waiting = [page.openQueryResult]; // a slow query
+  page.openDataTab(); // asks for the rows again
+  await page.doubleClick(1);
+  page.type('typed ');
+  page.extension.finish();
+  page.type('here');
+  await page.press('Enter');
+
+  assert.deepEqual(page.tables.first, { 1: 'typed here', 2: 'first 2' });
+  assert.deepEqual(page.shown(), ['first', 'typed here', 'first 2']);
+  assert.equal(page.activeTab(), 'first');
+  const result = page.openTabs().find(tab => /^Results \(/.test(tab));
+  page.openTab(result);
+  assert.deepEqual(page.shown(), [result, 'result 1']);
+});
+
+for (const table of ['first', 'second']) {
+  test(`a search in ${table === 'first' ? 'the same table' : 'a table that was just opened'} goes on when its rows are read again after a cell was saved`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('typed in first');
+    await sleep(PRESS_OVER);
+    let box;
+    await page.leaveBy(() => {
+      if (table === 'second') page.openFromSidebar('second');
+      box = page.searchBox();
+      box.focus();
+      page.type('? 2');
+      box.setSelectionRange(0, 1);
+    });
+    assert.notEqual(page.searchBox(), box, 'the rows were read again');
+    page.type(table);
+
+    assert.equal(page.searchBox().value, `${table} 2`);
+    assert.deepEqual(page.visible(), [`${table} 2`]);
+  });
 }

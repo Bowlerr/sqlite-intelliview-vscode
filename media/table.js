@@ -83,6 +83,7 @@ function showCustomPageSizeInput(wrapper, select) {
     select.hidden = false;
     select.value = String(currentSize);
     if (focusSelect) select.focus();
+    if (typeof refreshTableAfterEdit === "function") refreshTableAfterEdit(wrapper);
     return true;
   };
   input.addEventListener("input", () => {
