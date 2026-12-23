@@ -1293,7 +1293,9 @@ function handleTableData(message) {
   if (message.success) {
     const state = typeof window.getCurrentState === "function" ? window.getCurrentState() : {};
     const active = state.activeTable || state.selectedTable || null;
-    if (active && message.tableName && message.tableName !== active) return;
+    // With every tab closed, nothing is shown. The extension reloads a table after
+    // saving a cell in it, which can be just after the table's tab was closed.
+    if (message.tableName && message.tableName !== active) return;
     const currentWrapper = Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.table === message.tableName);
     if (currentWrapper && (message.preserveEditing || currentWrapper.dataset.refreshAfterEdit) &&
@@ -3009,8 +3011,8 @@ function startCellEditing(cell) {
  * @param {Element} cell - The cell element being edited
  */
 function saveCellEdit(cell) {
-  const deletionWrapper = cell?.closest(".enhanced-table-wrapper");
-  if (deletionWrapper?.dataset.deletePending || getTableSnapshot(deletionWrapper)?.identitiesInvalid) return;
+  const wrapper = cell?.closest(".enhanced-table-wrapper");
+  if (wrapper?.dataset.deletePending || getTableSnapshot(wrapper)?.identitiesInvalid) return;
   if (!cell || !cell.classList.contains("editing")) {
     return;
   }
@@ -3037,7 +3039,7 @@ function saveCellEdit(cell) {
   } catch (error) {
     cell.classList.add("error");
     if (typeof showError === "function") {
-      showError(error.message);
+      showError(`The cell was not saved. ${error.message}`);
     }
     return;
   }
@@ -3057,11 +3059,11 @@ function saveCellEdit(cell) {
     return;
   }
 
-  // Get cell metadata
-  const tableName = getCurrentTableName();
+  // Get cell metadata. The table is the cell's own, not the selected one: a cell
+  // is saved a moment after it loses focus, often because another table was opened.
+  const tableName = wrapper?.dataset.table;
   const columnName = cell.getAttribute("data-column-name");
   const row = cell.closest("tr[data-local-index]");
-  const wrapper = cell.closest(".enhanced-table-wrapper");
   const tableId = wrapper?.getAttribute("data-table-id") || "";
   const localIndex = parseInt(row?.getAttribute("data-local-index") || "", 10);
   const tableStash = /** @type {any} */ (window).__tableDataStash;
