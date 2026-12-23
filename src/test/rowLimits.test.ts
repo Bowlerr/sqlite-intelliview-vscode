@@ -222,6 +222,27 @@ suite('Configurable row limits', () => {
         assert.strictEqual(provider.lastSync.get(databasePath).page, 3);
     });
 
+    test('provider names the table whose rows could not be loaded, also when a refresh replaces the load', async () => {
+        await createRows(2);
+        await service.executeQuery('CREATE VIEW broken AS SELECT * FROM missing');
+        const { provider, panel, messages } = providerHarness();
+        const failure = { type: 'error', failedTable: 'broken', reason: 'no such table: main.missing' };
+        await provider.handleTableDataRequest(panel, databasePath, 'broken', undefined, 1, 10);
+        assert.deepStrictEqual(messages, [{
+            ...failure, message: 'Failed to load table data: Error: no such table: main.missing'
+        }]);
+
+        // The file changes while the table is being opened. Only the refresh
+        // answers then, so it has to name the table as well.
+        messages.length = 0;
+        const loading = provider.handleTableDataRequest(panel, databasePath, 'broken', undefined, 1, 10);
+        await provider.handleExternalDatabaseChange(databasePath);
+        await loading;
+        assert.deepStrictEqual(messages, [{
+            ...failure, message: 'Failed to refresh database: Error: no such table: main.missing'
+        }]);
+    });
+
     test('an external refresh supersedes pending row counts from the previous load', async () => {
         await createRows(12);
         settings.maxTablePageSize = 5;

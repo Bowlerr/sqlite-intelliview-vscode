@@ -77,6 +77,9 @@ function handleError(message) {
   if (typeof showError !== "undefined") {
     showError(message.message);
   }
+  if (message.failedTable) {
+    displayTableLoadError(message.failedTable, message.reason || message.message);
+  }
 }
 
 /**
@@ -2426,6 +2429,34 @@ function displayTableData(data, columns, tableName, options = {}) {
     }, 250);
   }
   return tableWrapper;
+}
+
+/**
+ * Say in the data panel that the open table could not be loaded. Otherwise the
+ * previous table's rows stay under the new tab, where Delete Selected still
+ * deletes from the previous table.
+ * @param {string} tableName - Table or view whose rows could not be read
+ * @param {string} reason - Why they could not be read
+ */
+function displayTableLoadError(tableName, reason) {
+  const { dataContent } = getAllDOMElements();
+  const state = getCurrentState();
+  // The user may have opened something else before the failure arrived.
+  if (!dataContent || tableName !== (state.activeTable || state.selectedTable)) {
+    return;
+  }
+  // The table's own rows can stay. If only turning a page failed, they and
+  // their paging controls are still right.
+  if (getRenderedDataTableWrapper()?.dataset.table === tableName) {
+    return;
+  }
+  dataContent.innerHTML = `
+    <div class="empty-state">
+      <div class="empty-state-icon">⚠️</div>
+      <div class="empty-state-title">Couldn't load "${escapeHtmlFast(tableName)}"</div>
+      <div class="empty-state-description">${escapeHtmlFast(reason)}</div>
+    </div>
+  `;
 }
 
 /**
