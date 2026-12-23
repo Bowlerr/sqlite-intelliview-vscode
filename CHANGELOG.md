@@ -1,5 +1,11 @@
 # Change Log
 
+## [0.5.3] - 2026-12-23
+
+### Added
+
+- A Sponsor link on the extension's Marketplace page and on its page in VS Code.
+
 ## [0.5.2] - 2026-10-26
 
 ### Fixed
