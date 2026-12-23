@@ -17,6 +17,9 @@
     "url": "https://github.com/Bowlerr/sqlite-intelliview-vscode/issues"
   },
   "homepage": "https://github.com/Bowlerr/sqlite-intelliview-vscode#readme",
+  "sponsor": {
+    "url": "https://github.com/sponsors/Bowlerr"
+  },
   "icon": "images/icon.png",
   "galleryBanner": {
     "color": "#1e1e1e",
