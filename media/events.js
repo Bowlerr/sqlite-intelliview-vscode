@@ -1299,7 +1299,7 @@ function handleTableData(message) {
     const currentWrapper = Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.table === message.tableName);
     if (currentWrapper && (message.preserveEditing || currentWrapper.dataset.refreshAfterEdit) &&
-        tableHasUnsettledEdits(currentWrapper)) {
+        tableIsInUse(currentWrapper)) {
       // The payload may already be stale by the time an edit finishes. Remember
       // only that a fresh read is needed, never a deferred copy of the rows.
       currentWrapper.dataset.refreshAfterEdit = "true";
@@ -2806,6 +2806,21 @@ function initializeTableEvents(tableWrapper) {
   if (tableWrapper.getAttribute("data-cell-events-delegated") !== "true") {
     tableWrapper.setAttribute("data-cell-events-delegated", "true");
 
+    // The first click of a double-click often saves another cell. The rows read after that
+    // save have to wait: a browser drops the double-click if they replace the pressed cell.
+    let pressTimer;
+    tableWrapper.addEventListener("mousedown", (e) => {
+      if (!e.target.closest(".data-cell[data-editable='true']:not(.editing)")) {
+        return;
+      }
+      tableWrapper.dataset.cellPressed = "true";
+      clearTimeout(pressTimer);
+      pressTimer = setTimeout(() => {
+        delete tableWrapper.dataset.cellPressed;
+        refreshTableAfterEdit(tableWrapper);
+      }, DOUBLE_CLICK_MS);
+    });
+
     tableWrapper.addEventListener("dblclick", (e) => {
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (!target) {
@@ -2938,9 +2953,13 @@ function initializeTableEvents(tableWrapper) {
       if (!target.classList.contains("cell-input")) {
         return;
       }
+      const cell = target.closest(".data-cell.editing:not(.saving)");
+      if (!cell) {
+        return;
+      }
+      cell.setAttribute("data-save-due", "true");
       setTimeout(() => {
-        const cell = target.closest(".data-cell");
-        if (cell && cell.classList.contains("editing")) {
+        if (cell.hasAttribute("data-save-due")) {
           saveCellEdit(cell);
         }
       }, 150);
@@ -2968,12 +2987,18 @@ function startCellEditing(cell) {
     return;
   }
 
-  // Cancel any other editing cells
+  // Close any other editing cells. One that has just lost the focus is still to be
+  // saved, and one that is being saved closes when the answer arrives.
   const table = cell.closest(".data-table");
   const otherEditingCells = table.querySelectorAll(".data-cell.editing");
   otherEditingCells.forEach((otherCell) => {
     if (otherCell !== cell) {
-      cancelCellEdit(otherCell);
+      if (otherCell.hasAttribute("data-save-due")) {
+        saveCellEdit(otherCell);
+      }
+      if (!otherCell.classList.contains("saving")) {
+        cancelCellEdit(otherCell);
+      }
     }
   });
 
@@ -2994,6 +3019,7 @@ function startCellEditing(cell) {
   const input = cell.querySelector(".cell-input");
   if (input) {
     /** @type {HTMLInputElement} */ (input).value = currentValue;
+    /** @type {HTMLInputElement} */ (input).readOnly = false;
     // Use setTimeout to ensure the input is visible and focusable
     setTimeout(() => {
       /** @type {HTMLInputElement} */ (input).focus();
@@ -3016,6 +3042,7 @@ function saveCellEdit(cell) {
   if (!cell || !cell.classList.contains("editing")) {
     return;
   }
+  cell.removeAttribute("data-save-due");
 
   const win = /** @type {any} */ (window);
   const activeRequestId = cell.getAttribute("data-edit-request-id");
@@ -3089,9 +3116,10 @@ function saveCellEdit(cell) {
     return;
   }
 
-  // Show saving state
+  // Show saving state. Text typed from now on would be lost when the cell closes.
   cell.classList.add("saving");
   cell.classList.remove("error");
+  /** @type {HTMLInputElement} */ (input).readOnly = true;
   win.__cellEditSequence = Number(win.__cellEditSequence || 0) + 1;
   const requestId = `cell-edit-${Date.now()}-${win.__cellEditSequence}`;
   cell.setAttribute("data-edit-request-id", requestId);
@@ -3155,12 +3183,22 @@ function tableHasUnsettledEdits(wrapper) {
       .some(edit => edit.tableId === wrapper.dataset.tableId));
 }
 
+/** Systems usually allow 500 ms between the clicks of a double-click. The first press takes time too. */
+const DOUBLE_CLICK_MS = 600;
+
+/** Whether new rows would replace an open editor, or a cell that is being double-clicked. */
+function tableIsInUse(wrapper) {
+  // Rows that the page asked for never wait: until they arrive, no cell can be opened.
+  return tableHasUnsettledEdits(wrapper) ||
+    (!!wrapper.dataset.cellPressed && wrapper.dataset.paginationPending !== "true");
+}
+
 /** Settled edits need a new read; successful saves already reload in the provider. */
 function refreshTableAfterEdit(wrapper) {
   if (!wrapper?.dataset.refreshAfterEdit) return;
   setTimeout(() => {
     if (!wrapper.isConnected || !wrapper.dataset.refreshAfterEdit ||
-        wrapper.dataset.paginationPending === "true" || tableHasUnsettledEdits(wrapper)) return;
+        wrapper.dataset.paginationPending === "true" || tableIsInUse(wrapper)) return;
     const state = typeof getCurrentState === "function" ? getCurrentState() : {};
     const active = state.activeTable || state.selectedTable;
     if (active && active !== wrapper.dataset.table) return;
@@ -3188,6 +3226,7 @@ function cancelCellEdit(cell) {
   cell.classList.remove("editing", "saving", "error");
   cell.removeAttribute("data-edit-request-id");
   cell.removeAttribute("data-edit-dirty");
+  cell.removeAttribute("data-save-due");
   const input = cell.querySelector(".cell-input");
   if (input) {
     /** @type {HTMLInputElement} */ (input).value = "";
@@ -3288,6 +3327,7 @@ function handleCellUpdateSuccess(message) {
   if (
     virtualState &&
     wrapper &&
+    !tableIsInUse(wrapper) &&
     typeof window.refreshVirtualTable === "function"
   ) {
     window.refreshVirtualTable(wrapper);
@@ -3313,6 +3353,7 @@ function handleCellUpdateError(message) {
     cell.classList.remove("saving");
     cell.classList.add("error");
     cell.removeAttribute("data-edit-request-id");
+    /** @type {HTMLInputElement} */ (cell.querySelector(".cell-input")).readOnly = false;
 
     // Keep editing mode active so user can retry
     setTimeout(() => {

@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import initSqlJs = require('sql.js');
 import { DatabaseService, EditableTableData, RowIdentity } from '../databaseService';
+import { isInternalUpdate } from '../databaseWatcher';
 import { isWebviewToExtensionMessage } from '../webviewMessages';
 
 suite('Stable cell editing', () => {
@@ -532,6 +533,23 @@ suite('Stable cell editing', () => {
             { id: 2, category: 'duplicate', value: 'two' },
             { id: 3, category: 'unique', value: 'three' }
         ]);
+    });
+
+    test('recognizes every file event of its own save, and a change by another program right after it', async () => {
+        createDatabase("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'before')");
+        assert.strictEqual(isInternalUpdate(databasePath), false);
+        await service.openDatabase(databasePath);
+        const data = await service.getTableData('notes');
+        await service.updateCellData('notes', identityFor(data, 'id', 1), 'body', 'after');
+        // Saving a big file sets off more than one event.
+        assert.strictEqual(isInternalUpdate(databasePath), true);
+        assert.strictEqual(isInternalUpdate(databasePath), true);
+
+        const aSecondLater = Date.now() / 1000 + 1;
+        fs.utimesSync(databasePath, aSecondLater, aSecondLater);
+        assert.strictEqual(isInternalUpdate(databasePath), false);
+        fs.rmSync(databasePath);
+        assert.strictEqual(isInternalUpdate(databasePath), false);
     });
 
     test('serializes persistence for concurrent updates and deletes', async () => {

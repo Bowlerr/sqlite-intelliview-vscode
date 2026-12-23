@@ -815,7 +815,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     sync.page,
                     sync.pageSize,
                     true,
-                    sync
+                    sync,
+                    true
                 );
             }
         } catch (error) {
@@ -1236,7 +1237,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 pageSize: newResult.pageSize,
                 maxTablePageSize: newResult.maxTablePageSize,
                 totalRows: newTotalCount,
-                totalRowsKnown: true
+                totalRowsKnown: true,
+                preserveEditing: true
             });
             if (this.lastSync.get(databasePath) !== sync) {
                 this.debugLog('DatabaseChange', `Discarding stale refresh state for ${databasePath}`);
