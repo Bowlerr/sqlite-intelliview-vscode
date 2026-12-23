@@ -68,11 +68,11 @@ The **Database Explorer** lists tables and columns alongside your editor. For a 
   <tr>
     <td width="50%" valign="top">
       <strong>Browse and edit</strong><br />
-      <img src="images/Database-Viewer-normal.gif" width="430" alt="Browsing a SQLite table and editing cells in VS Code" />
+      <img src="images/Database-Viewer-normal.gif" width="100%" alt="Browsing a SQLite table and editing cells in VS Code" />
     </td>
     <td width="50%" valign="top">
       <strong>Ask your data a question</strong><br />
-      <img src="images/Query.gif" width="430" alt="Writing SQL in the query editor and viewing results" />
+      <img src="images/Query.gif" width="100%" alt="Writing SQL in the query editor and viewing results" />
     </td>
   </tr>
 </table>
