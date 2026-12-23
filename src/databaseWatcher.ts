@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import * as path from 'path';
 import { getWalFilePaths } from './walUtils';
 
@@ -130,27 +131,35 @@ export class DatabaseWatcher {
     }
 }
 
-// Internal update suppression
-const internalUpdateTimestamps = new Map<string, number>(); // Map<dbPath, number>
-const INTERNAL_UPDATE_WINDOW_MS = 1500; // 1.5 seconds debounce
+// Internal update suppression: each database file as the extension last wrote it
+const internalUpdates = new Map<string, string>(); // Map<dbPath, size and time>
+
+function readFileVersion(dbPath: string): string | undefined {
+  try {
+    const { size, mtimeMs } = fs.statSync(dbPath);
+    return `${size}:${mtimeMs}`;
+  } catch {
+    return undefined;
+  }
+}
 
 // When the extension writes to the database (e.g., after a cell edit, insert, or delete), call:
 export function markInternalUpdate(dbPath: string): void {
-  internalUpdateTimestamps.set(dbPath, Date.now());
+  const version = readFileVersion(dbPath);
+  if (version) {
+    internalUpdates.set(dbPath, version);
+  }
 }
 
 // In the file watcher or change handler:
 export function isInternalUpdate(dbPath: string): boolean {
-  const last = internalUpdateTimestamps.get(dbPath);
-  if (!last) {
-    return false;
-  }
-  const now = Date.now();
-  if (now - last < INTERNAL_UPDATE_WINDOW_MS) {
-    // Clear the flag so only one event is suppressed
-    internalUpdateTimestamps.delete(dbPath);
+  // One write can cause several events. They all find the file as it was written,
+  // until another program changes it.
+  const version = readFileVersion(dbPath);
+  if (version && version === internalUpdates.get(dbPath)) {
     return true;
   }
+  internalUpdates.delete(dbPath);
   return false;
 }
 

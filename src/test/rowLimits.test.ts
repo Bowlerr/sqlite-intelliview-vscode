@@ -332,6 +332,18 @@ suite('Configurable row limits', () => {
         });
     }
 
+    test('rows sent after a cell save or a change by another program do not replace an open editor', async () => {
+        await createRows(2);
+        const { provider, panel, messages } = providerHarness();
+        await provider.handleTableDataRequest(panel, databasePath, 'records', undefined, 1, 10);
+        const [identity] = messages.find(message => message.type === 'tableData').rowIdentities;
+        await provider.handleCellUpdateRequest(panel, databasePath, 'records', 'edit', identity, 'body', 'edited');
+        await provider.handleExternalDatabaseChange(databasePath);
+        const loads = messages.filter(message => message.type === 'tableData');
+        assert.deepStrictEqual(loads.map(load => load.preserveEditing), [false, true, true]);
+        assert.deepStrictEqual(loads.map(load => load.data[0][1]), ['row-1', 'edited', 'edited']);
+    });
+
     test('provider preserves separate virtual-table editing and deletion capabilities on loads and refreshes', async () => {
         await createRows(2);
         await service.executeQuery('CREATE VIRTUAL TABLE documents USING fts3(title)');
