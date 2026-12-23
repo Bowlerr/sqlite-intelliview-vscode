@@ -245,10 +245,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     this.handleTableSchemaRequest(webviewPanel, document.uri.fsPath, e.tableName, e.key);
                     return;
                 case 'getTableData':
-                    this.handleTableDataRequest(webviewPanel, document.uri.fsPath, e.tableName, e.key, e.page, e.pageSize, true);
+                    this.handleTableDataRequest(webviewPanel, document.uri.fsPath, e.tableName, e.key, e.page, e.pageSize, true, undefined, e.preserveEditing);
                     return;
                 case 'updateCellData':
-                    this.handleCellUpdateRequest(webviewPanel, document.uri.fsPath, e.tableName, e.requestId, e.rowIdentity, e.columnName, e.newValue, e.key);
+                    this.handleCellUpdateRequest(webviewPanel, document.uri.fsPath, e.tableName, e.requestId, e.rowIdentity, e.columnName, e.newValue, e.key, e.expectedValue);
                     return;
                 case 'deleteRow':
                     this.debugLog('onDidReceiveMessage', 'Processing deleteRow message');
@@ -784,10 +784,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         }
     }
 
-    private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string) {
+    private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string, expectedValue?: unknown) {
         try {
             const dbService = await this.getOrCreateConnection(databasePath, key);
-            const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue);
+            const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue, expectedValue);
 
             // Invalidate caches for this table so subsequent reads are fresh.
             this.invalidateCachesForTable(databasePath, tableName);

@@ -132,14 +132,24 @@ export class DatabaseWatcher {
 }
 
 // Internal update suppression: each database file as the extension last wrote it
-const internalUpdates = new Map<string, string>(); // Map<dbPath, size and time>
+const internalUpdates = new Map<string, string>(); // Map<dbPath, size, time and header>
 
 function readFileVersion(dbPath: string): string | undefined {
+  let file: number | undefined;
   try {
-    const { size, mtimeMs } = fs.statSync(dbPath);
-    return `${size}:${mtimeMs}`;
+    file = fs.openSync(dbPath, 'r');
+    const { size, mtimeMs } = fs.fstatSync(file);
+    // Some disks keep times in steps of up to two seconds. SQLite counts every change
+    // in the header, and in an encrypted file each change scrambles these bytes anew.
+    const header = Buffer.alloc(100);
+    fs.readSync(file, header, 0, header.length, 0);
+    return `${size}:${mtimeMs}:${header.toString('base64')}`;
   } catch {
     return undefined;
+  } finally {
+    if (file !== undefined) {
+      fs.closeSync(file);
+    }
   }
 }
 

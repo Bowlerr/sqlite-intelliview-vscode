@@ -3126,11 +3126,12 @@ function saveCellEdit(cell) {
   if (!(win.__pendingCellEdits instanceof Map)) {
     win.__pendingCellEdits = new Map();
   }
+  const columnIndex = parseInt(cell.getAttribute("data-column") || "", 10);
   win.__pendingCellEdits.set(requestId, {
     cell,
     tableId,
     localIndex,
-    columnIndex: parseInt(cell.getAttribute("data-column") || "", 10),
+    columnIndex,
   });
 
   // Send update request to backend
@@ -3143,6 +3144,7 @@ function saveCellEdit(cell) {
       rowIdentity: rowIdentity,
       columnName: columnName,
       newValue: newValue,
+      expectedValue: stashedTable.pageData?.[localIndex]?.[columnIndex],
       key: currentState.encryptionKey,
     });
   } else {
@@ -3188,7 +3190,7 @@ const DOUBLE_CLICK_MS = 600;
 
 /** Whether new rows would replace an open editor, or a cell that is being double-clicked. */
 function tableIsInUse(wrapper) {
-  // Rows that the page asked for never wait: until they arrive, no cell can be opened.
+  // Another page of rows never waits: until it arrives, no cell can be opened.
   return tableHasUnsettledEdits(wrapper) ||
     (!!wrapper.dataset.cellPressed && wrapper.dataset.paginationPending !== "true");
 }
@@ -3202,10 +3204,12 @@ function refreshTableAfterEdit(wrapper) {
     const state = typeof getCurrentState === "function" ? getCurrentState() : {};
     const active = state.activeTable || state.selectedTable;
     if (active && active !== wrapper.dataset.table) return;
+    // The read can fail, so cells can still be edited until the new rows are there: a save is
+    // refused if its cell has changed. Rows can't be deleted, because nothing compares them.
     const snapshot = getTableSnapshot(wrapper);
-    if (snapshot) snapshot.identitiesInvalid = true;
-    clearSelection(wrapper);
-    requestTableSnapshot(wrapper);
+    if (snapshot) snapshot.outdated = true;
+    delete wrapper.dataset.refreshAfterEdit;
+    requestTableSnapshot(wrapper, undefined, true);
   }, 0);
 }
 
@@ -3363,6 +3367,8 @@ function handleCellUpdateError(message) {
   const wrapper = cell?.closest(".enhanced-table-wrapper") ||
     Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.tableId === pending?.tableId);
+  // The row may not be in the database any more as it is shown here.
+  if (wrapper) wrapper.dataset.refreshAfterEdit = "true";
   refreshTableAfterEdit(wrapper);
 
   if (typeof showError !== "undefined") {

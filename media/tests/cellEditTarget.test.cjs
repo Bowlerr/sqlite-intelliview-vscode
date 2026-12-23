@@ -30,12 +30,15 @@ async function openDatabase(t) {
   const saves = [];
   const extension = {
     refuses: null,
+    /** Why no rows can be read at the moment. */
+    unreadable: null,
+    pageSize: 1000,
     /** What the database changes by itself when a name is saved. */
     trigger: () => {},
     /** Another program changes a name. */
     changeFile(tableName, id, name) {
       tables[tableName][id] = name;
-      load(tableName, true);
+      load(tableName, true, lastLoaded.page);
     },
     /** A big database takes a while to save. Until then, everything the page sends has to wait. */
     waiting: null,
@@ -49,30 +52,35 @@ async function openDatabase(t) {
 
   // Answers like DatabaseEditorProvider: a save reloads its table if that is the last one asked for.
   let lastLoaded;
-  const load = (tableName, preserveEditing = false) => {
-    const rows = tables[tableName];
-    if (typeof rows === 'string') return send({ type: 'error', message: `Failed to load table data: Error: ${rows}` });
-    const ids = Object.keys(rows).map(Number);
+  const load = (tableName, preserveEditing = false, number = 1) => {
+    const rows = tables[tableName], { pageSize } = extension;
+    const reason = typeof rows === 'string' ? rows : extension.unreadable;
+    if (reason) return send({ type: 'error', message: `Failed to load table data: Error: ${reason}` });
+    const all = Object.keys(rows).map(Number), ids = all.slice((number - 1) * pageSize, number * pageSize);
     send({ type: 'tableData', success: true, tableName, columns: ['id', 'name'], data: ids.map(id => [id, rows[id]]),
       rowIdentities: ids.map(value => ({ kind: 'primaryKey', parts: [{ column: 'id', value }] })),
-      page: 1, pageSize: 1000, totalRows: ids.length, totalRowsKnown: true, editable: true, deletable: true, preserveEditing });
+      page: number, pageSize, totalRows: all.length, totalRowsKnown: true, editable: true, deletable: true, preserveEditing });
   };
-  const save = ({ tableName, requestId, rowIdentity, newValue }) => {
+  const save = ({ tableName, requestId, rowIdentity, newValue, expectedValue }) => {
     saves.push(tableName);
-    const rows = tables[tableName];
-    const reason = !rows ? `Table ${tableName} no longer exists.` : typeof rows === 'string' ? rows : extension.refuses;
+    const rows = tables[tableName], id = rowIdentity.parts[0].value;
+    const reason = !rows ? `Table ${tableName} no longer exists.` : typeof rows === 'string' ? rows
+      : extension.refuses ?? (expectedValue !== undefined && expectedValue !== rows[id] && 'The cell has changed.');
     if (reason) return send({ type: 'cellUpdateError', success: false, tableName, requestId, message: `Error: ${reason}` });
-    rows[rowIdentity.parts[0].value] = newValue;
+    rows[id] = newValue;
     extension.trigger(rows);
     send({ type: 'cellUpdateSuccess', success: true, tableName, requestId, newValue, rowIdentity });
-    if (lastLoaded === tableName) load(tableName, true);
+    if (lastLoaded.tableName === tableName) load(tableName, true, lastLoaded.page);
   };
   win.debug = { debug() {}, info() {}, warn() {}, error() {} };
   win.acquireVsCodeApi = () => ({
     getState() {}, setState() {},
     postMessage(message) {
       const answer = () => {
-        if (message.type === 'getTableData') load(lastLoaded = message.tableName);
+        if (message.type === 'getTableData') {
+          lastLoaded = message;
+          load(message.tableName, message.preserveEditing, message.page);
+        }
         if (message.type === 'updateCellData') save(message);
       };
       if (extension.waiting) extension.waiting.push(answer);
@@ -346,18 +354,85 @@ test('rows that had to wait for a double-click are shown after a single click', 
   assert.deepEqual(page.shown(), ['first', 'typed first', 'changed by a trigger']);
 });
 
-test('a click does not hold back rows that the page asked for', async t => {
+test('a click does not hold back another page of rows', async t => {
+  const page = await openDatabase(t);
+  page.extension.pageSize = 1;
+  page.openFromSidebar('first');
+  page.click(1);
+  page.extension.changeFile('first', 1, 'changed elsewhere');
+  page.panel.querySelector('[data-action="next"]').click();
+
+  assert.deepEqual(page.shown(), ['first', 'first 2']);
+  await page.doubleClick(2);
+  assert.deepEqual(page.editors(), [[2, 'first 2']]);
+});
+
+test('a cell can be opened while new rows are on their way, and they wait for it', async t => {
   const page = await openDatabase(t);
   page.openFromSidebar('first');
   await page.doubleClick(1);
-  await sleep(PRESS_OVER);
   page.extension.changeFile('first', 2, 'changed elsewhere');
+  await sleep(PRESS_OVER);
   page.extension.waiting = [];
   await page.press('Escape');
-  page.click(2);
-  page.extension.finish();
-
-  assert.deepEqual(page.shown(), ['first', 'first 1', 'changed elsewhere']);
   await page.doubleClick(1);
-  assert.deepEqual(page.editors(), [[1, 'first 1']]);
+  page.type('typed ');
+  page.extension.finish();
+  page.type('in full');
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+
+  assert.deepEqual(page.tables.first, { 1: 'typed in full', 2: 'changed elsewhere' });
+  assert.deepEqual(page.shown(), ['first', 'typed in full', 'changed elsewhere']);
 });
+
+test('cells can still be edited when their rows cannot be read again, but no rows can be deleted', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.extension.changeFile('first', 2, 'changed elsewhere');
+  await sleep(PRESS_OVER);
+  page.extension.unreadable = 'database is locked';
+  await page.press('Escape');
+  assert.deepEqual(page.messages(), ['Failed to load table data: Error: database is locked']);
+  assert.deepEqual(page.shown(), ['first', 'first 1', 'first 2']);
+  page.panel.querySelector('.row-select-checkbox').click();
+  page.panel.querySelector('[data-action="delete-selected"]').click();
+  assert.match(page.messages().at(-1), /^Row identities changed or are unavailable/);
+
+  page.extension.unreadable = null;
+  await page.doubleClick(1);
+  page.type('typed here');
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+  assert.deepEqual(page.tables.first, { 1: 'typed here', 2: 'changed elsewhere' });
+  assert.deepEqual(page.shown(), ['first', 'typed here', 'changed elsewhere']);
+});
+
+for (const table of ['first', 'long']) {
+  for (const [how, change] of Object.entries({
+    'another program': (page, name) => page.extension.changeFile(table, 1, name),
+    'something the page was not told about': (page, name) => { page.tables[table][1] = name; },
+  })) {
+    test(`text typed in a cell of ${table === 'long' ? 'a long' : 'a'} table does not replace a newer value written there by ${how}`, async t => {
+      const page = await openDatabase(t);
+      page.openFromSidebar(table);
+      await sleep(100);
+      await page.doubleClick(1);
+      change(page, 'changed elsewhere');
+      page.type('typed here');
+      await page.press('Enter');
+      assert.equal(page.tables[table][1], 'changed elsewhere');
+      assert.deepEqual(page.messages(), ['Failed to update cell: Error: The cell has changed.']);
+      assert.deepEqual(page.editors(), [[1, 'typed here']]);
+
+      await page.press('Escape');
+      await sleep(PRESS_OVER);
+      assert.deepEqual(page.shown().slice(0, 2), [table, 'changed elsewhere']);
+      await page.doubleClick(1);
+      page.type('typed again');
+      await page.press('Enter');
+      assert.equal(page.tables[table][1], 'typed again');
+    });
+  }
+}

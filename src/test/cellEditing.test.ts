@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import initSqlJs = require('sql.js');
 import { DatabaseService, EditableTableData, RowIdentity } from '../databaseService';
-import { isInternalUpdate } from '../databaseWatcher';
+import { isInternalUpdate, markInternalUpdate } from '../databaseWatcher';
 import { isWebviewToExtensionMessage } from '../webviewMessages';
 
 suite('Stable cell editing', () => {
@@ -403,6 +403,8 @@ suite('Stable cell editing', () => {
 
         assert.deepStrictEqual(message.rowIdentity.parts[0].value, { type: 'blob', base64: 'AAH/' });
         assert.ok(isWebviewToExtensionMessage(message));
+        assert.ok(isWebviewToExtensionMessage({ ...message, expectedValue: null }));
+        assert.ok(!isWebviewToExtensionMessage({ ...message, expectedValue: { shown: 'first' } }));
         assert.strictEqual(message.type, 'updateCellData');
         await service.updateCellData(message.tableName, message.rowIdentity, message.columnName, message.newValue);
 
@@ -550,6 +552,43 @@ suite('Stable cell editing', () => {
         assert.strictEqual(isInternalUpdate(databasePath), false);
         fs.rmSync(databasePath);
         assert.strictEqual(isInternalUpdate(databasePath), false);
+    });
+
+    test('notices a change by another program on a disk that keeps file times in big steps', () => {
+        createDatabase("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'before')");
+        const step = 1_700_000_000;
+        fs.utimesSync(databasePath, step, step);
+        markInternalUpdate(databasePath);
+        assert.strictEqual(isInternalUpdate(databasePath), true);
+        const { size, mtimeMs } = fs.statSync(databasePath);
+
+        const other = new SQL.Database(fs.readFileSync(databasePath));
+        other.run("UPDATE notes SET body = 'edited'");
+        fs.writeFileSync(databasePath, other.export());
+        other.close();
+        fs.utimesSync(databasePath, step, step);
+        assert.deepStrictEqual([fs.statSync(databasePath).size, fs.statSync(databasePath).mtimeMs], [size, mtimeMs]);
+        assert.strictEqual(isInternalUpdate(databasePath), false);
+    });
+
+    test('replaces only the value that the page shows, whatever its type', async () => {
+        createDatabase(`
+            CREATE TABLE content (id INTEGER PRIMARY KEY, value);
+            INSERT INTO content VALUES (1, 'text'), (2, ''), (3, NULL), (4, 42), (5, 9223372036854775807), (6, 0.1),
+                (7, 9e999), (8, -0.0), (9, 'a' || char(0) || 'b'), (10, '42'), (11, CAST(x'ff41' AS TEXT)), (12, 'gone');
+        `);
+        await service.openDatabase(databasePath);
+        // The page gets the values as JSON and sends them back like that.
+        const data = JSON.parse(JSON.stringify(await service.getTableData('content')));
+        for (const [id, shown] of data.values) {
+            const identity = identityFor(data, 'id', id);
+            await service.updateCellData('content', identity, 'value', `edited ${id}`, shown);
+            await assert.rejects(service.updateCellData('content', identity, 'value', 'must-not-stick', shown), /holds a different value/);
+        }
+        assert.deepStrictEqual(readRows("SELECT id FROM content WHERE value <> 'edited ' || id"), []);
+
+        await service.executeQuery('DELETE FROM content WHERE id = 12');
+        await assert.rejects(service.updateCellData('content', identityFor(data, 'id', 12), 'value', 'must-not-stick', 'gone'), /No row was updated/);
     });
 
     test('serializes persistence for concurrent updates and deletes', async () => {
