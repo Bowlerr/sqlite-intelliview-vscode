@@ -3367,8 +3367,8 @@ function handleCellUpdateError(message) {
   const wrapper = cell?.closest(".enhanced-table-wrapper") ||
     Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.tableId === pending?.tableId);
-  // The row may not be in the database any more as it is shown here.
-  if (wrapper) wrapper.dataset.refreshAfterEdit = "true";
+  // If the cell shows an older value, the rows are read again once it is closed.
+  if (wrapper && message.outdated) wrapper.dataset.refreshAfterEdit = "true";
   refreshTableAfterEdit(wrapper);
 
   if (typeof showError !== "undefined") {

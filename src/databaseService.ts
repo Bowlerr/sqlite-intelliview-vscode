@@ -87,6 +87,9 @@ export interface PaginatedTableData extends EditableTableData {
     maxTablePageSize: number;
 }
 
+/** The cell no longer holds the value that the page shows. */
+export class OutdatedCellError extends Error {}
+
 export interface CellUpdateResult {
     changes: number;
     identity: RowIdentity;
@@ -958,7 +961,7 @@ export class DatabaseService {
                 // The page got its value as JSON, which knows no infinity and no negative zero.
                 if (lookup.step() &&
                     JSON.stringify(this.serializeResultRow(this.readStatementRow(lookup, true), 0, {})[0]) !== JSON.stringify(expectedValue)) {
-                    throw new Error('The database now holds a different value in this cell. Cancel your change to see it, then edit it again.');
+                    throw new OutdatedCellError('The database now holds a different value in this cell. Cancel your change to see it, then edit it again.');
                 }
             } finally {
                 lookup.free();

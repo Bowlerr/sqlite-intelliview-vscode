@@ -64,9 +64,10 @@ async function openDatabase(t) {
   const save = ({ tableName, requestId, rowIdentity, newValue, expectedValue }) => {
     saves.push(tableName);
     const rows = tables[tableName], id = rowIdentity.parts[0].value;
-    const reason = !rows ? `Table ${tableName} no longer exists.` : typeof rows === 'string' ? rows
-      : extension.refuses ?? (expectedValue !== undefined && expectedValue !== rows[id] && 'The cell has changed.');
-    if (reason) return send({ type: 'cellUpdateError', success: false, tableName, requestId, message: `Error: ${reason}` });
+    const refused = !rows ? `Table ${tableName} no longer exists.` : typeof rows === 'string' ? rows : extension.refuses;
+    const outdated = !refused && expectedValue !== undefined && expectedValue !== rows[id];
+    const reason = outdated ? 'The cell has changed.' : refused;
+    if (reason) return send({ type: 'cellUpdateError', success: false, tableName, requestId, message: `Error: ${reason}`, outdated });
     rows[id] = newValue;
     extension.trigger(rows);
     send({ type: 'cellUpdateSuccess', success: true, tableName, requestId, newValue, rowIdentity });
@@ -310,6 +311,21 @@ test('a refused cell stays open to be corrected, and one that is being saved tak
   await page.press('Enter');
   assert.deepEqual(page.tables.first, { 1: 'refused, then corrected', 2: 'first 2' });
   assert.deepEqual(page.shown(), ['first', 'refused, then corrected', 'first 2']);
+});
+
+test('a table is not drawn again when a refused edit is cancelled', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.refuses = 'CHECK constraint failed: name';
+  await page.doubleClick(1);
+  const drawn = page.panel.querySelector('.enhanced-table-wrapper');
+  page.type('refused');
+  await page.press('Enter');
+  await page.press('Escape');
+  await sleep(PRESS_OVER);
+
+  assert.deepEqual(page.shown(), ['first', 'first 1', 'first 2']);
+  assert.equal(page.panel.querySelector('.enhanced-table-wrapper') === drawn, true);
 });
 
 test('the first cell can be edited again before its table is drawn again', async t => {

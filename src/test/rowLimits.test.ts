@@ -365,9 +365,16 @@ suite('Configurable row limits', () => {
         assert.strictEqual(preserveEditing, true);
 
         await service.executeQuery("UPDATE records SET body = 'newer'");
-        receive({ type: 'updateCellData', tableName: 'records', requestId: 'edit', rowIdentity, columnName: 'body', newValue: 'edited', expectedValue });
-        assert.match((await answer('cellUpdateError')).message, /holds a different value/);
+        const save = { type: 'updateCellData', tableName: 'records', requestId: 'edit', rowIdentity, columnName: 'body', newValue: 'edited', expectedValue };
+        receive(save);
+        const refusal = await answer('cellUpdateError');
+        assert.match(refusal.message, /holds a different value/);
+        assert.strictEqual(refusal.outdated, true);
         assert.strictEqual((await service.executeQuery('SELECT body FROM records')).values[0][0], 'newer');
+
+        messages.length = 0;
+        receive({ ...save, columnName: 'missing' });
+        assert.strictEqual((await answer('cellUpdateError')).outdated, false, 'the rows on screen are right, so they need not be read again');
     });
 
     test('provider preserves separate virtual-table editing and deletion capabilities on loads and refreshes', async () => {
