@@ -1051,10 +1051,10 @@ export class DatabaseService {
                 try {
                     this.restoreDatabaseState(databaseStateBeforeUpdate, fileStateBeforeUpdate);
                 } catch (restoreError) {
-                    throw new Error(`Failed to update cell: ${error}. Failed to restore the previous database state: ${restoreError}`);
+                    throw new Error(`${error}. Failed to restore the previous database state: ${restoreError}`);
                 }
             }
-            throw new Error(`Failed to update cell: ${error}`);
+            throw error;
         }
     }
 

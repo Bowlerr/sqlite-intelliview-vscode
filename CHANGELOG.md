@@ -14,6 +14,8 @@
 - A cell whose text could not be saved now stays open when you double-click another cell, so you can still correct the text. Before, the cell closed and the text was lost.
 - After you change the key of a row, you can save another cell in that row right away. Before, this failed while the new key was still being saved, for example in a large database.
 - Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
+- The cancel button of a cell no longer saves the text. It did when it was pressed for longer than a moment, pressed near its right edge, or reached with the Tab key. Enter now works on the cancel and save buttons, and Escape cancels from them too.
+- The message for a cell that could not be saved now says "Failed to update cell" once instead of three times, and always gives the whole reason.
 - Starting a cell edit no longer logs a `tables is not defined` error.
 
 ## [0.5.3] - 2026-12-23

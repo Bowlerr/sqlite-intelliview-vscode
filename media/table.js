@@ -952,11 +952,13 @@ function renderTableCellHtml(
   }: ${escapeHtmlFast(ariaValue)}${isForeignKey ? " (Foreign Key)" : ""}">
               ${cellContentHtml}
               ${
+                // Safari gives a pressed button the focus only if it has a tabindex. Otherwise the
+                // focus goes from the text to the cell around the button, and the text is saved.
                 cellEditable
                   ? `<div class="cell-editing-controls" style="display: none;">
                 <input type="text" class="cell-input" aria-label="Cell value (escaped text)" title="Use \\n, \\r, \\t or \\u0000 for control characters; \\\\ for a literal backslash" />
-                <button class="cell-save-btn" title="Save changes">✓</button>
-                <button class="cell-cancel-btn" title="Cancel changes">✗</button>
+                <button class="cell-save-btn" tabindex="0" title="Save changes">✓</button>
+                <button class="cell-cancel-btn" tabindex="0" title="Cancel changes">✗</button>
               </div>`
                   : ""
               }

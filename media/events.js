@@ -2841,7 +2841,7 @@ function initializeTableEvents(tableWrapper) {
       if (!target) {
         return;
       }
-      if (target.matches("input, textarea")) {
+      if (target.matches("input, textarea, button")) {
         return;
       }
       const cell = target.closest(".data-cell[data-editable='true']");
@@ -2881,11 +2881,11 @@ function initializeTableEvents(tableWrapper) {
       if (!target) {
         return;
       }
-      if (!target.classList.contains("cell-input")) {
+      if (!target.closest(".cell-editing-controls")) {
         return;
       }
 
-      if (keyEvent.key === "Enter" && !keyEvent.shiftKey) {
+      if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
         keyEvent.preventDefault();
         const cell = target.closest(".data-cell");
         saveCellEdit(cell);
@@ -2950,10 +2950,13 @@ function initializeTableEvents(tableWrapper) {
       if (!target) {
         return;
       }
-      if (!target.classList.contains("cell-input")) {
+      // The save and cancel buttons belong to the open cell: it is left only when the
+      // focus goes past them. Saving any earlier would get ahead of a slow click on cancel.
+      const controls = target.closest(".cell-editing-controls");
+      if (!controls || controls.contains(e.relatedTarget)) {
         return;
       }
-      const cell = target.closest(".data-cell.editing:not(.saving)");
+      const cell = controls.closest(".data-cell.editing:not(.saving)");
       if (!cell) {
         return;
       }
