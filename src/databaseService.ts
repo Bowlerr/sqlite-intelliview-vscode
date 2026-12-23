@@ -914,11 +914,12 @@ export class DatabaseService {
         throw new Error('The edited value is not a supported SQLite value.');
     }
 
-    async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown): Promise<CellUpdateResult> {
-        return this.enqueueEdit(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue));
+    /** @param expectedValue What the user sees in the cell. Nothing is saved if the database holds something else by now. */
+    async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown): Promise<CellUpdateResult> {
+        return this.enqueueEdit(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue));
     }
 
-    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown): Promise<CellUpdateResult> {
+    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown): Promise<CellUpdateResult> {
         if (!this.db) {
             throw new Error('Database not opened');
         }
@@ -948,7 +949,21 @@ export class DatabaseService {
         const processedValue = this.processEditedValue(newValue);
         const whereClause = this.identityWhereClause(definition.columns);
         const updateQuery = `UPDATE ${this.quoteIdentifier(tableName)} SET ${this.quoteIdentifier(columnName)} = ? WHERE ${whereClause}`;
-        const parameters = [processedValue, ...this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value)))];
+        const identityValues = this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value)));
+        const parameters = [processedValue, ...identityValues];
+        if (expectedValue !== undefined) {
+            const lookup = this.db.prepare(`SELECT ${this.quoteIdentifier(columnName)} FROM ${this.quoteIdentifier(tableName)} WHERE ${whereClause}`);
+            try {
+                lookup.bind(identityValues);
+                // The page got its value as JSON, which knows no infinity and no negative zero.
+                if (lookup.step() &&
+                    JSON.stringify(this.serializeResultRow(this.readStatementRow(lookup, true), 0, {})[0]) !== JSON.stringify(expectedValue)) {
+                    throw new Error('The database now holds a different value in this cell. Cancel your change to see it, then edit it again.');
+                }
+            } finally {
+                lookup.free();
+            }
+        }
         let stmt: any = null;
         let transactionOpen = false;
         let committed = false;

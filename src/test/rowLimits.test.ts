@@ -344,6 +344,32 @@ suite('Configurable row limits', () => {
         assert.deepStrictEqual(loads.map(load => load.data[0][1]), ['row-1', 'edited', 'edited']);
     });
 
+    test('the page can ask for rows that wait for an open cell, and cannot save over a value that changed since', async () => {
+        await createRows(1);
+        const { provider, panel, messages } = providerHarness();
+        let receive!: (message: unknown) => void;
+        Object.assign(panel, { onDidDispose() {} });
+        Object.assign(panel.webview, { onDidReceiveMessage: (handler: typeof receive) => { receive = handler; } });
+        provider.getHtmlForWebview = () => '';
+        await provider.resolveCustomEditor({ uri: { fsPath: databasePath } }, panel);
+        const answer = async (type: string) => {
+            for (;;) {
+                const message = messages.find(candidate => candidate.type === type);
+                if (message) { return message; }
+                await new Promise(resolve => setTimeout(resolve, 5));
+            }
+        };
+
+        receive({ type: 'getTableData', tableName: 'records', page: 1, pageSize: 10, preserveEditing: true });
+        const { preserveEditing, rowIdentities: [rowIdentity], data: [[, expectedValue]] } = await answer('tableData');
+        assert.strictEqual(preserveEditing, true);
+
+        await service.executeQuery("UPDATE records SET body = 'newer'");
+        receive({ type: 'updateCellData', tableName: 'records', requestId: 'edit', rowIdentity, columnName: 'body', newValue: 'edited', expectedValue });
+        assert.match((await answer('cellUpdateError')).message, /holds a different value/);
+        assert.strictEqual((await service.executeQuery('SELECT body FROM records')).values[0][0], 'newer');
+    });
+
     test('provider preserves separate virtual-table editing and deletion capabilities on loads and refreshes', async () => {
         await createRows(2);
         await service.executeQuery('CREATE VIRTUAL TABLE documents USING fts3(title)');
