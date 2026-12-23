@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
-import { DatabaseService, RowIdentity } from './databaseService';
+import { DatabaseService, OutdatedCellError, RowIdentity } from './databaseService';
 import { DatabaseWatcher } from './databaseWatcher';
 import type { ExtensionToWebviewMessage, WebviewSettingsPayload } from './webviewMessages';
 import { isWebviewToExtensionMessage } from './webviewMessages';
@@ -825,6 +825,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 type: 'cellUpdateError',
                 success: false,
                 message: `Failed to update cell: ${error}`,
+                outdated: error instanceof OutdatedCellError,
                 tableName: tableName,
                 requestId,
                 columnName: columnName
