@@ -1,5 +1,16 @@
 # Change Log
 
+## [Unreleased]
+
+### Changed
+
+- While rows are selected, Export Selected and Delete Selected take the place of the record and column counts in the toolbar above the table.
+
+### Fixed
+
+- Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
+- Starting a cell edit no longer logs a `tables is not defined` error.
+
 ## [0.5.3] - 2026-12-23
 
 ### Added

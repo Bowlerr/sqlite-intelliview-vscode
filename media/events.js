@@ -2996,29 +2996,6 @@ function startCellEditing(cell) {
     setTimeout(() => {
       /** @type {HTMLInputElement} */ (input).focus();
       /** @type {HTMLInputElement} */ (input).select();
-      if (
-        Array.isArray(tables) &&
-        tables.length > 0 &&
-        typeof window.getCurrentState === "function" &&
-        typeof window.updateState === "function"
-      ) {
-        const state = window.getCurrentState();
-        let openTables = Array.isArray(state.openTables)
-          ? state.openTables
-          : [];
-        if (openTables.length === 0) {
-          // Map to {key, label} objects
-          const tableObjs = tables.map((t) => {
-            const name = typeof t === "string" ? t : t.name;
-            return { key: name, label: name };
-          });
-          window.updateState({
-            openTables: [tableObjs[0]],
-            activeTable: tableObjs[0].key,
-            selectedTable: tableObjs[0].key,
-          });
-        }
-      }
     }, 10);
   } else {
     if (window.debug) {

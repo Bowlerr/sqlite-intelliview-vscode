@@ -305,44 +305,62 @@
     var(--vscode-scrollbar-shadow);
 }
 
+/* This bar must stay the same height when a row is selected or a control loses focus.
+   Otherwise the table moves between the two clicks of a double-click, and a different
+   row opens for editing. Controls that come and go here keep their space and only
+   change visibility; never use display for that. */
 .table-controls {
   position: sticky;
   top: 0;
   z-index: 5;
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) auto auto;
   align-items: center;
   gap: 16px;
   padding: 12px 16px;
   background: var(--vscode-editor-inactiveSelectionBackground);
   border-bottom: 1px solid var(--vscode-panel-border);
 }
-#data-panel .table-controls {
-  display: grid;
-  grid-template-columns: 1fr auto auto;
-  align-items: center;
-  gap: 16px;
-}
 .table-search {
+  grid-area: 1 / 1;
   display: flex;
   align-items: center;
   position: relative;
-  flex: 1;
-  min-width: 220px;
+  min-width: 0;
   max-width: 350px;
   transition: max-width 0.18s ease;
 }
 
-/* Focused search mode: expand search + temporarily hide other controls */
-#data-panel .table-controls.search-is-focused {
-  grid-template-columns: 1fr;
+/* The record counts and the selected-row buttons take turns in one place. */
+.table-shared-slot {
+  grid-area: 1 / 2;
+  display: grid;
+  align-items: center;
+  justify-items: end;
+  min-width: 0;
 }
-.table-controls.search-is-focused .table-search {
-  max-width: 100%;
+.table-shared-slot > * {
+  grid-area: 1 / 1;
 }
-.table-controls.search-is-focused .table-pagination-info,
-.table-controls.search-is-focused .table-actions {
-  display: none !important;
+.table-selection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.table-controls:not(.has-selection) .table-selection-actions,
+.table-controls.has-selection .table-pagination-info {
+  visibility: hidden;
+}
+
+/* Focused search mode: the search box spreads over the other controls */
+@media (min-width: 961px) {
+  .table-controls.search-is-focused .table-search {
+    grid-column: 1 / -1;
+    max-width: 100%;
+  }
+  .table-controls.search-is-focused > :not(.table-search) {
+    visibility: hidden;
+  }
 }
 .search-input {
   width: 100%;
@@ -384,6 +402,7 @@
   color: var(--vscode-foreground);
 }
 .table-actions {
+  grid-area: 1 / 3;
   display: flex;
   gap: 8px;
   align-items: center;
@@ -404,7 +423,7 @@
   gap: 6px;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: all 0.2s ease;
+  transition: all 0.2s ease, visibility 0s;
 }
 .table-action-btn:hover {
   background: var(--vscode-button-secondaryHoverBackground);
@@ -415,12 +434,6 @@
 .table-action-btn:active {
   transform: translateY(0);
   box-shadow: none;
-}
-.table-action-btn-selection.hidden {
-  display: none !important;
-}
-.table-action-btn-selection:not(.hidden) {
-  display: inline-flex;
 }
 .table-action-btn-danger {
   background: var(--vscode-inputValidation-errorBackground, var(--vscode-editor-background));
@@ -545,7 +558,7 @@
   font-size: 0.75em;
 }
 .page-size-select { cursor: pointer; }
-.page-size-custom-input { width: 100px; }
+.page-size-selector .page-size-custom-input { margin: 0; }
 .page-size-custom-input[aria-invalid="true"] {
   border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
 }
@@ -561,17 +574,31 @@
   color: var(--vscode-descriptionForeground);
   font-size: 12px;
 }
+/* Hangs below the bar, over the table, so it doesn't change the bar's height. */
+.page-size-help {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 16px;
+  padding: 6px 8px;
+  border: 1px solid var(--vscode-editorHoverWidget-border);
+  border-radius: 4px;
+  background: var(--vscode-editorHoverWidget-background);
+  color: var(--vscode-editorHoverWidget-foreground);
+  box-shadow: 0 2px 8px var(--sqlite-shadow-medium);
+}
 .page-size-status:empty { display: none; }
-@media (max-width: 900px) {
+@media (max-width: 960px) {
   #data-panel .table-controls {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-wrap: wrap;
     gap: 10px;
   }
-  #data-panel .table-search {
-    min-width: 0;
+  .table-shared-slot { justify-items: start; }
+  .table-search {
+    flex: 1 0 100%;
     max-width: none;
   }
-  .table-controls { flex-wrap: wrap; }
+  .table-actions { margin-left: auto; }
 }
 .query-limit-notice {
   margin: 0 0 8px;
@@ -592,7 +619,9 @@
 .visible-rows {
   font-weight: 500;
 }
+/* Keeps its space while empty, so selecting a row can't rewrap and resize the footer. */
 .selected-info {
+  min-width: 12ch;
   color: var(--vscode-descriptionForeground);
 }
 .table-pagination {

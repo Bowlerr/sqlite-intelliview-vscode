@@ -58,11 +58,12 @@ function showCustomPageSizeInput(wrapper, select) {
   const currentSize = positivePageInteger(wrapper.dataset.pageSize) || 100;
   const maximum = normalizeTablePageLimit(Number(wrapper.dataset.maxTablePageSize));
   select.value = String(currentSize);
-  select.hidden = true;
   const input = document.createElement("input");
   input.type = "text";
   input.inputMode = "numeric";
   input.className = "page-size-custom-input";
+  input.style.width = `${select.getBoundingClientRect().width}px`;
+  select.hidden = true;
   input.value = String(currentSize);
   input.setAttribute("aria-label", "Rows per page");
   const help = document.createElement("span");
@@ -597,18 +598,24 @@ function createDataTable(data, columns, tableName = "", options = {}) {
         </div>
         ${
           showSchemaStats
-            ? `<div class="table-pagination-info">
-          <span class="records-info">
-            <span class="stat-item">
-              <span class="stat-value">${recordsLabel}</span>
-              <span class="stat-label">Records</span>
+            ? `<div class="table-shared-slot">
+          <div class="table-pagination-info">
+            <span class="records-info">
+              <span class="stat-item">
+                <span class="stat-value">${recordsLabel}</span>
+                <span class="stat-label">Records</span>
+              </span>
+              <span class="stat-separator">•</span>
+              <span class="stat-item">
+                <span class="stat-value">${columns.length}</span>
+                <span class="stat-label">Columns</span>
+              </span>
             </span>
-            <span class="stat-separator">•</span>
-            <span class="stat-item">
-              <span class="stat-value">${columns.length}</span>
-              <span class="stat-label">Columns</span>
-            </span>
-          </span>
+          </div>
+          <div class="table-selection-actions">
+            <button class="table-action-btn table-action-btn-selection" title="Export selected rows" data-action="export-selected">📤 Export Selected</button>
+            ${isDeletable ? '<button class="table-action-btn table-action-btn-selection table-action-btn-danger" title="Delete selected rows" data-action="delete-selected">🗑️ Delete Selected</button>' : ""}
+          </div>
         </div>`
             : ""
         }
@@ -635,9 +642,7 @@ function createDataTable(data, columns, tableName = "", options = {}) {
             </select>
             <span class="page-size-status" role="status" aria-live="polite"></span>
           </div>
-          <button class="table-action-btn" title="Export visible data" data-action="export">💾 Export</button>
-          <button class="table-action-btn table-action-btn-selection hidden" title="Export selected rows" data-action="export-selected">📤 Export Selected</button>
-          ${isDeletable ? '<button class="table-action-btn table-action-btn-selection table-action-btn-danger hidden" title="Delete selected rows" data-action="delete-selected">🗑️ Delete Selected</button>' : ""}`
+          <button class="table-action-btn" title="Export visible data" data-action="export">💾 Export</button>`
               : ""
           }
         </div>
@@ -2488,8 +2493,8 @@ function updateSelectionSummary(wrapper) {
     info.textContent = selection.size ? `${selection.size} selected` : "";
     info.setAttribute("aria-live", "polite");
   }
+  wrapper.querySelector(".table-controls")?.classList.toggle("has-selection", selection.size > 0);
   wrapper.querySelectorAll(".table-action-btn-selection").forEach(button => {
-    button.classList.toggle("hidden", selection.size === 0);
     button.disabled = pending;
   });
 }

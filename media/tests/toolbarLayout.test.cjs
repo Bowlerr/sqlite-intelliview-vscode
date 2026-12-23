@@ -1,0 +1,122 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
+const { JSDOM } = require('jsdom');
+
+const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+const source = ['utils.js', 'table.js', 'events.js'].map(read).join('\n');
+const css = ['css/30-components/form-inputs.css', 'css/30-components/tables.css'].map(read).join('\n');
+
+// The bar sits above the table. If it changes height between the two clicks of a double-click,
+// the table moves and another row opens for editing. JSDOM has no layout, so these tests check
+// the rule that keeps the height fixed: only visibility may change in the bar, never a style
+// that affects layout. JSDOM also ignores width queries, so each layout's block is switched on.
+const layouts = { 'one line': '@media (min-width: 961px)', 'two rows': '@media (max-width: 960px)' };
+
+function fixture(t, layout = 'one line') {
+  assert.ok(css.includes(layouts[layout]), `tables.css still has ${layouts[layout]}`);
+  const dom = new JSDOM('<!doctype html><head></head><body><div id="data-panel"></div></body>', {
+    runScripts: 'outside-only', pretendToBeVisual: true,
+  });
+  t.after(() => dom.window.close());
+  const win = dom.window;
+  const errors = [];
+  win.addEventListener('error', event => { errors.push(event.message); event.preventDefault(); });
+  win.TextEncoder = TextEncoder;
+  win.vscode = { postMessage() {} };
+  win.getCurrentState = () => ({ selectedTable: 'books' });
+  win.eval(source);
+  const style = win.document.createElement('style');
+  style.textContent = css.replaceAll(layouts[layout], '@media screen');
+  win.document.head.append(style);
+  const rows = Array.from({ length: 8 }, (_, index) => [index + 1, `Book ${index + 1}`]);
+  win.document.getElementById('data-panel').innerHTML = win.createDataTable(rows, ['id', 'title'], 'books', {
+    pageSize: 100, totalRows: rows.length, backendPaginated: true, allowEditing: true, virtualize: false,
+    rowIdentities: rows.map(([id]) => ({ kind: 'primaryKey', parts: [{ column: 'id', value: id }] })),
+  });
+  const wrapper = win.document.querySelector('.enhanced-table-wrapper');
+  win.initializeTableEvents(wrapper);
+  const find = selector => wrapper.querySelector(selector);
+  return {
+    win, wrapper, errors, find,
+    cell: row => find(`tr[data-row-index="${row - 1}"] td[data-column-name="title"]`),
+    visible: selector => win.getComputedStyle(find(selector)).visibility === 'visible',
+    // Everything about the bar that can affect its size.
+    layoutOf: (...parts) => parts.flatMap(part => [find(part), ...find(part).querySelectorAll('*')]).map(element => {
+      const styles = win.getComputedStyle(element);
+      return [element.classList[0] || element.tagName, element.children.length ? '' : element.textContent,
+        ...Array.from(styles).filter(name => name !== 'visibility').map(name => `${name}: ${styles.getPropertyValue(name)}`)].join('; ');
+    }),
+  };
+}
+
+for (const layout of Object.keys(layouts)) {
+  test(`selecting a row swaps the counts for the row buttons without resizing the bar (${layout})`, t => {
+    const { cell, visible, layoutOf } = fixture(t, layout);
+    const before = layoutOf('.table-controls');
+    assert.equal(visible('.table-pagination-info'), true);
+    assert.equal(visible('[data-action="export-selected"]'), false);
+    assert.equal(visible('[data-action="delete-selected"]'), false);
+    cell(5).click();
+    assert.equal(visible('.table-pagination-info'), false);
+    assert.equal(visible('[data-action="export-selected"]'), true);
+    assert.equal(visible('[data-action="delete-selected"]'), true);
+    assert.deepEqual(layoutOf('.table-controls'), before);
+    cell(5).click();
+    assert.equal(visible('.table-pagination-info'), true);
+    assert.equal(visible('[data-action="delete-selected"]'), false);
+    assert.deepEqual(layoutOf('.table-controls'), before);
+  });
+
+  test(`focusing the search box leaves the other controls their room (${layout})`, async t => {
+    const { find, visible, layoutOf } = fixture(t, layout);
+    const others = ['.table-shared-slot', '.table-actions'];
+    const before = layoutOf(...others);
+    find('.search-input').focus();
+    assert.equal(find('.table-controls').classList.contains('search-is-focused'), true);
+    assert.deepEqual(layoutOf(...others), before);
+    // On one line the search box covers them; in two rows it has a row of its own.
+    assert.equal(visible('[data-action="export"]'), layout === 'two rows');
+    find('.search-input').blur();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(visible('[data-action="export"]'), true);
+    assert.deepEqual(layoutOf(...others), before);
+  });
+}
+
+test('the custom page size box takes the menu\'s place without resizing the bar', t => {
+  const { win, wrapper, find } = fixture(t);
+  const select = find('.page-size-select');
+  select.getBoundingClientRect = () => ({ width: 83.5 });
+  win.showCustomPageSizeInput(wrapper, select);
+  const input = win.getComputedStyle(find('.page-size-custom-input'));
+  assert.equal(input.width, '83.5px');
+  assert.equal(input.marginTop, '0px');
+  assert.equal(input.marginBottom, '0px');
+  assert.equal(input.height, win.getComputedStyle(select).height);
+  assert.equal(win.getComputedStyle(find('.page-size-help')).position, 'absolute');
+});
+
+test('the footer keeps room for the selection count while it is empty', t => {
+  const { win, find, cell } = fixture(t);
+  const room = () => win.getComputedStyle(find('.selected-info')).minWidth;
+  assert.equal(find('.selected-info').textContent, '');
+  assert.match(room(), /^[1-9]\d*ch$/);
+  const empty = room();
+  cell(5).click();
+  assert.equal(find('.selected-info').textContent, '1 selected');
+  assert.equal(room(), empty);
+});
+
+test('double-clicking a cell opens that cell for editing without a page error', async t => {
+  const { win, wrapper, errors, cell } = fixture(t);
+  const target = cell(5);
+  target.click();
+  target.click();
+  target.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true }));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(Array.from(wrapper.querySelectorAll('.data-cell.editing')), [target]);
+  assert.equal(win.document.activeElement, target.querySelector('.cell-input'));
+});
