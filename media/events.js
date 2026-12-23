@@ -2964,6 +2964,13 @@ function initializeTableEvents(tableWrapper) {
         }
       }, 150);
     });
+
+    // The focus can be back at once, for example after another window opened. The cell then stays open.
+    tableWrapper.addEventListener("focusin", (e) => {
+      if (e.target.matches(".cell-input")) {
+        e.target.closest(".data-cell").removeAttribute("data-save-due");
+      }
+    });
   }
 
   // After initializing row/cell events for new rows, ensure resizing is re-initialized
@@ -3109,7 +3116,7 @@ function saveCellEdit(cell) {
     }
     if (typeof showError !== "undefined") {
       showError(
-        "This row cannot be identified safely. Refresh the table before editing.",
+        "The cell was not saved. Its row cannot be identified safely. Refresh the table before editing.",
       );
     }
     cancelCellEdit(cell);

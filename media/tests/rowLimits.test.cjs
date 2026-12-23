@@ -212,10 +212,11 @@ test('Next preserves dirty edits until the blur save succeeds, without invalidat
   const snapshot = win.__tableDataStash.get(table.dataset.tableId);
   win.toggleRowSelection(table, 0);
   win.startCellEditing(cell);
+  await new Promise(resolve => setTimeout(resolve, 20));
   const input = cell.querySelector('.cell-input');
   input.value = 'unsaved\\nvalue';
   input.dispatchEvent(new win.Event('input', { bubbles: true }));
-  input.dispatchEvent(new win.FocusEvent('focusout', { bubbles: true }));
+  input.blur();
   table.querySelector('.pagination-btn[data-action="next"]').click();
   assert.equal(table.dataset.currentPage, '1');
   assert.equal(snapshot.identitiesInvalid, undefined);

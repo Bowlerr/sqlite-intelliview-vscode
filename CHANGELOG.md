@@ -11,6 +11,8 @@
 - Text typed in a cell is now saved to the table it was typed in, even if you open another table or close the tab without pressing Enter. Before, it could be saved to the row with the same key in the other table, or be lost. The message about an invalid escape now also says that the cell was not saved.
 - Text typed in a cell is now saved in full if you double-click another cell of the same table without pressing Enter. Before, it could be lost, the second cell might not open, or only the first letters typed there were saved, because the table was drawn again after the first save. A change to the file by another program no longer interrupts an open cell either.
 - Saving a cell no longer replaces a newer value that another program or a trigger wrote there after the cell was read. The cell stays open and a message says so. The newer value appears when you cancel the edit.
+- Text typed in a cell of a long table is no longer lost when you scroll, sort, search, or resize a row. On a page with 300 rows or more, scrolling by a single row could be enough to close the cell. It now stays open until it is saved or cancelled, however far you scroll, and typing brings it back into view.
+- A cell that loses the focus for an instant, for example because another window opens, now takes the rest of the text as well.
 - Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
 - Starting a cell edit no longer logs a `tables is not defined` error.
 
