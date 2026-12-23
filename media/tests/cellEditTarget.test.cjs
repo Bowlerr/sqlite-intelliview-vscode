@@ -16,7 +16,8 @@ const html = `<!doctype html><body>
 
 /** Open the page on two tables with the same keys and columns, and one that cannot be loaded. */
 async function openDatabase(t) {
-  const dom = new JSDOM(html, { runScripts: 'outside-only', pretendToBeVisual: true });
+  // The address is for sessionStorage, which the page uses when it starts. Without one, Node 20 stops it there with an error.
+  const dom = new JSDOM(html, { url: 'https://webview.test/', runScripts: 'outside-only', pretendToBeVisual: true });
   t.after(() => dom.window.close());
   const win = dom.window;
   // The page watches its body for changes. Closing the window sets that off when the document is already gone.
