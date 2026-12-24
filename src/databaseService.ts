@@ -9,10 +9,15 @@ import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase
 import { hasWalFiles, checkpointWalWithRetry, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
 import { normalizePageSize, normalizeTablePage, readRowLimitSettings, RowLimitReader } from './rowLimits';
 import { isSerializedIntegerIdentityValue, SerializedIntegerIdentityValue } from './integerIdentity';
+import { isUnencryptedDatabase } from './isUnencryptedDatabase';
+import { plainText } from './plainText';
 
 // For now, we'll use sql.js which works in both Node.js and browser environments
 // Later we can add native sqlite3 support for better performance
 const initSqlJs = require('sql.js');
+
+/** Databases that were encrypted when they were last opened, by path */
+const encryptedDatabases = new Set<string>();
 
 export interface TableInfo {
     name: string;
@@ -384,6 +389,16 @@ export class DatabaseService {
                 throw new Error(`Database file not found: ${databasePath}`);
             }
 
+            // Another program may have decrypted the file since its key was entered.
+            if (encryptionKey && isUnencryptedDatabase(databasePath)) {
+                encryptionKey = undefined;
+                if (encryptedDatabases.delete(databasePath)) {
+                    vscode.window.showWarningMessage(plainText(
+                        `${path.basename(databasePath)} is no longer encrypted. Edits are saved unencrypted.`
+                    ));
+                }
+            }
+
             // Check for WAL mode and checkpoint if needed
             const walFilesPresent = await hasWalFiles(databasePath);
             const effectiveWalCheckpointMode: WalCheckpointMode =
@@ -438,6 +453,7 @@ export class DatabaseService {
             // If encryption key is provided, try to decrypt the database
             if (encryptionKey) {
                 ({ data: dataToLoad, settings: encryptedFileSettings } = await this.decryptDatabase(databasePath, encryptionKey));
+                encryptedDatabases.add(databasePath);
             } else {
                 dataToLoad = fs.readFileSync(databasePath);
                 

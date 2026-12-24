@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import { readDatabaseFileState } from './databaseFileState';
 import { DatabaseService, OutdatedCellError, RowIdentity } from './databaseService';
 import { DatabaseWatcher } from './databaseWatcher';
+import { isUnencryptedDatabase } from './isUnencryptedDatabase';
 import { plainText } from './plainText';
 import type { ExtensionToWebviewMessage, WebviewSettingsPayload } from './webviewMessages';
 import { isWebviewToExtensionMessage } from './webviewMessages';
@@ -1177,7 +1178,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         }
         
         // Requests that arrive while the database is being opened share that connection.
-        const opening = this.openings.get(connectionKey) ?? (normalizedKey ? undefined : this.findOpening(databasePath));
+        const keyMatters = normalizedKey && !isUnencryptedDatabase(databasePath);
+        const opening = this.openings.get(connectionKey) ?? (keyMatters ? undefined : this.findOpening(databasePath));
         if (opening) {
             this.debugLog('Connection', 'Waiting for the connection that is being opened');
             return opening.connection;

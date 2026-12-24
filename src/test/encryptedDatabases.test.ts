@@ -176,6 +176,17 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         assert.deepStrictEqual(values, [['2 3 a note people_by_name people_deleted']]);
     });
 
+    test('opens and saves an unencrypted database without the key that came with it', async () => {
+        fs.writeFileSync(databasePath, await createPlainDatabase());
+        // The changes that wait in this file are not for sqlcipher either.
+        fs.writeFileSync(`${databasePath}-wal`, 'changes');
+        await service.openDatabase(databasePath, KEY);
+        await rename('Zoe');
+        assert.strictEqual(program.runs, 0);
+        assert.strictEqual(fs.readFileSync(databasePath).toString('latin1', 0, 15), 'SQLite format 3');
+        assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
+    });
+
     test('leaves no decrypted copy while a database is open, nor after another one has been opened', async () => {
         await service.openDatabase(databasePath, KEY);
         assertNothingLeft();
@@ -322,15 +333,19 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
     suite('in an editor', () => {
         /** What VS Code shows outside of the page. */
         let shownErrors: string[];
-        const { showErrorMessage } = vscode.window;
+        let shownWarnings: string[];
+        const { showErrorMessage, showWarningMessage } = vscode.window;
 
         setup(() => {
             shownErrors = [];
+            shownWarnings = [];
             (vscode.window as any).showErrorMessage = (message: string) => { shownErrors.push(message); };
+            (vscode.window as any).showWarningMessage = (message: string) => { shownWarnings.push(message); };
         });
 
         teardown(() => {
             (vscode.window as any).showErrorMessage = showErrorMessage;
+            (vscode.window as any).showWarningMessage = showWarningMessage;
         });
 
         /** Opens an editor as VS Code does, with a page that collects the messages it gets. */
@@ -454,6 +469,45 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             await editor.waitFor('queryResult');
             assert.deepStrictEqual(editor.received('queryResult')[0].data, [['Zoe']]);
             assert.deepStrictEqual(editor.received('error'), []);
+            editor.close();
+        });
+
+        test('goes on with a database that another program has decrypted, and says so once', async () => {
+            const editor = await openEditor();
+            editor.showPeople();
+            await editor.waitFor('tableData');
+            for (const [index, name] of ['Zoe', 'Eve'].entries()) {
+                fs.writeFileSync(databasePath, await createPlainDatabase(`UPDATE people SET name = '${name}' WHERE id = 1;`));
+                editor.fileEvent();
+                await editor.waitFor('tableData', index + 2);
+            }
+            editor.send({ type: 'generateERDiagram' });
+            await editor.waitFor('erDiagram');
+            assert.deepStrictEqual(editor.received('error'), []);
+            assert.strictEqual(editor.received('erDiagram')[0].error, undefined);
+            assert.deepStrictEqual(editor.shownNames(), ['Ann', 'Zoe', 'Eve']);
+            assert.deepStrictEqual(shownWarnings, ['people.db is no longer encrypted. Edits are saved unencrypted.']);
+            editor.close();
+        });
+
+        test('opens an unencrypted database only once, whether a request has a key or not', async () => {
+            fs.writeFileSync(databasePath, await createPlainDatabase());
+            const editor = await openEditor();
+            editor.query('SELECT 1');
+            editor.send({ type: 'requestDatabaseInfo' });
+            await waitUntil(() => editor.provider.openings.size === 0, 'the database was open');
+            // With two connections, one would save its content over the edits of the other.
+            assert.strictEqual(editor.provider.activeConnections.size, 1);
+            await editor.waitFor('databaseInfo');
+            editor.close();
+        });
+
+        test('says that a file is missing, also when the request has a key', async () => {
+            const editor = await openEditor();
+            fs.rmSync(databasePath);
+            editor.send({ type: 'requestDatabaseInfo' });
+            await editor.waitFor('error');
+            assert.match(editor.received('error')[0].message, /Database file not found/);
             editor.close();
         });
 

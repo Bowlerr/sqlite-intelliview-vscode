@@ -3,6 +3,7 @@
 import * as vscode from 'vscode';
 import { DatabaseEditorProvider } from './databaseEditorProvider';
 import { DatabaseExplorerProvider } from './databaseExplorerProvider';
+import { isUnencryptedDatabase } from './isUnencryptedDatabase';
 import { plainText } from './plainText';
 import { getSQLiteFileExtensions, isSQLiteFilePath } from './fileExtensions';
 import { finishSqlCipherWork, startSqlCipherWork } from './sqlcipher';
@@ -162,7 +163,9 @@ export function activate(context: vscode.ExtensionContext) {
 				}
 
 				if (connectedOrOpened) {
-					vscode.window.showInformationMessage('Connected to encrypted database successfully!');
+					vscode.window.showInformationMessage(isUnencryptedDatabase(dbUri.fsPath)
+						? 'This database is not encrypted, so it was opened without the key.'
+						: 'Connected to encrypted database successfully!');
 				} else {
 					vscode.window.showErrorMessage(
 						'Failed to connect the encrypted database editor webview. Try reopening the database editor and running “Connect with SQLCipher Key” again.'

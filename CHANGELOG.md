@@ -45,6 +45,7 @@
 - An edit to an encrypted database now keeps its `user_version`, `application_id` and WAL mode, and the permissions of the file. Before, it reset them.
 - An encrypted database in WAL mode is no longer reloaded again and again while nobody changes it. If another program changes a large encrypted database every few seconds, the changes now appear while it goes on.
 - A query no longer fails with "Database appears to be encrypted" while the database is being reloaded.
+- A database that is not encrypted now opens even if a key was entered for it, for example because another program has decrypted the file since. A message then says that edits are saved unencrypted. Before, it failed with "Invalid encryption key provided".
 - Starting a cell edit no longer logs a `tables is not defined` error.
 - Opening a table that can't be loaded, such as an FTS5 full-text table, now says so in the Data tab and gives the reason. The previous table's rows used to stay on screen under the new tab, where Delete Selected still deleted from the previous table.
 - If another program deletes the open table or makes it unreadable, the Data tab now says so too. The old rows used to stay, with editing and Delete Selected still on.
