@@ -2219,7 +2219,7 @@ function handlePageSizeChange(tableWrapper, requestedSize, options = {}) {
  * @param {number} pageNumber - Page number to show
  */
 function updateTablePage(tableWrapper, pageNumber) {
-  if (!tableWrapper) {
+  if (!tableWrapper || !belongsToOpenTable(tableWrapper)) {
     return;
   }
   if (tableNavigationBlockedByEdit(tableWrapper)) return;
@@ -2285,6 +2285,16 @@ function updateTablePage(tableWrapper, pageNumber) {
       key: currentState.encryptionKey || "",
     });
   }
+}
+
+/**
+ * The previous table's rows stay on screen until the open table's rows arrive. The extension
+ * answers only the last request, so reading the previous table again would cancel the open one.
+ */
+function belongsToOpenTable(wrapper) {
+  const state = typeof window.getCurrentState === "function" ? window.getCurrentState() : {};
+  const openTable = state.activeTable || state.selectedTable;
+  return !openTable || openTable === wrapper.dataset.table;
 }
 
 /** Navigation must not invalidate the identity needed by a delayed blur save. */
@@ -2515,6 +2525,7 @@ function getSelectedRowIdentities(wrapper, indices = Array.from(getSelectionStor
 
 function requestTableSnapshot(wrapper, totalRows) {
   if (!wrapper?.isConnected || !window.vscode?.postMessage) return;
+  if (!belongsToOpenTable(wrapper)) return;
   const pageSize = Number(wrapper.dataset.pageSize) || 100;
   let page = Number(wrapper.dataset.currentPage) || 1;
   // A DELETE may fire triggers that remove additional rows. Only a fresh

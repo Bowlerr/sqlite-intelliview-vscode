@@ -29,8 +29,9 @@ let lastRenderedState = {
  * @returns {boolean}
  */
 function shouldRerenderTabs(openTables, activeTableKey) {
-  // Always re-render if there's an active rename operation to ensure UI state consistency
-  if (renamingTabKey !== null) {
+  // Always re-render if there's an active rename operation to ensure UI state consistency,
+  // and once more after it, even if the name is still the same, to close the box.
+  if (renamingTabKey !== null || document.querySelector("#table-tabs-bar .tab-rename-input")) {
     return true;
   }
 
@@ -358,6 +359,7 @@ function renderTableTabs(openTables, activeTableKey) {
       if (tickBtn) {
         tickBtn.addEventListener("click", (e) => {
           e.preventDefault();
+          e.stopPropagation(); // A click on the tab would open it.
           finishRename();
         });
       }
@@ -390,14 +392,10 @@ function renderTableTabs(openTables, activeTableKey) {
             openTables[idx].label = newLabel;
           }
 
-          // Update state without triggering immediate render
+          // Update state without triggering immediate render. The open tab stays open: making
+          // the renamed one active here would leave the open table's rows under it.
           window["updateState"](
-            {
-              openTables,
-              activeTable: key,
-              selectedTable: key,
-              tableCache: state.tableCache,
-            },
+            { openTables, tableCache: state.tableCache },
             { renderTabs: false, renderSidebar: false }
           );
 
@@ -412,7 +410,8 @@ function renderTableTabs(openTables, activeTableKey) {
           // Force a clean re-render with updated state and cleared rename flags
           setTimeout(() => {
             if (typeof renderTableTabs === "function") {
-              renderTableTabs(openTables, key || "");
+              const { openTables, activeTable } = window["getCurrentState"]();
+              renderTableTabs(openTables, activeTable);
             }
           }, 0);
         }

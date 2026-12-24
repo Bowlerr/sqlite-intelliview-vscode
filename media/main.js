@@ -456,6 +456,9 @@
         requestTableSchema(tableKey);
       }
       requestTableData(tableKey, page, pageSize);
+      if (typeof window.announceTableLoading === "function") {
+        window.announceTableLoading(tableKey);
+      }
       // Do not switch main tab; stay on the user's current tab
     }
 

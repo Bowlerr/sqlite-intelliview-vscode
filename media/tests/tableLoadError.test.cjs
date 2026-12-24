@@ -1,96 +1,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const fs = require('node:fs');
-const path = require('node:path');
-const { JSDOM } = require('jsdom');
-
-// The page's own scripts in the order the extension loads them, so that these tests open
-// tables the way a user does: a click in the sidebar or on a tab.
-const source = ['state.js', 'dom.js', 'notifications.js', 'utils.js', 'table.js', 'events.js', 'table-tabs.js', 'main.js']
-  .map(file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8')).join('\n');
-const html = `<!doctype html><body>
-  <div id="tables-list"></div>
-  <button class="tab active" data-tab="data">Data</button>
-  <div id="data-panel" class="tab-panel active"><div id="table-tabs-bar"></div><div id="data-content"></div></div>
-</body>`;
+const { openDatabase, settled } = require('./openDatabase.cjs');
 
 const FTS5 = 'no such module: fts5';
-const rowsOf = (table, first, last) => Array.from({ length: Math.max(0, last - first + 1) },
-  (_, index) => [first + index, `${table} row ${first + index}`]);
-const settled = () => new Promise(resolve => setTimeout(resolve, 0));
-
-/**
- * Open the page on a database. A table has a number of `rows`. If it has a `bad` row, a page with
- * that row can't be read. If it has an `error`, none of its pages can. Pages are small, as with a
- * low Max Table Page Size, because jsdom takes long to draw many rows.
- */
-async function openDatabase(t, tables, maxTablePageSize = 10) {
-  const dom = new JSDOM(html, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'http://localhost/' });
-  t.after(() => dom.window.close());
-  const win = dom.window;
-  // The page watches its body for changes. Closing the window sets that off when the document is already gone.
-  win.MutationObserver = class { observe() {} };
-  const waiting = [], pages = [];
-  let lastRequest;
-  const send = message => win.handleExtensionMessage({ data: message });
-  const reply = ({ tableName, page, pageSize: requestedSize }, failure = 'Failed to load table data') => {
-    const { rows, bad, error } = tables[tableName];
-    const pageSize = Math.min(requestedSize, maxTablePageSize);
-    const data = rowsOf(tableName, (page - 1) * pageSize + 1, Math.min(rows, page * pageSize));
-    const reason = error || (data.some(([id]) => id === bad) && 'malformed JSON');
-    send(reason
-      ? { type: 'error', message: `${failure}: Error: ${reason}`, failedTable: tableName, reason }
-      : { type: 'tableData', success: true, tableName, data, columns: ['id', 'title'], page, pageSize,
-        rowIdentities: data.map(([value]) => ({ kind: 'primaryKey', parts: [{ column: 'id', value }] })),
-        maxTablePageSize, totalRows: rows, totalRowsKnown: true, editable: true, deletable: true });
-  };
-  const extension = {
-    waits: false,
-    answer: () => waiting.splice(0).forEach(message => reply(message)),
-    // After a change to the file, the extension reads again what it was asked for last.
-    fileChanged: () => reply(lastRequest, 'Failed to refresh database'),
-  };
-  win.debug = { debug() {}, info() {}, warn() {}, error() {} };
-  win.acquireVsCodeApi = () => ({
-    getState() {}, setState() {},
-    postMessage(message) {
-      if (message.type !== 'getTableData') return;
-      lastRequest = message;
-      pages.push(message.page);
-      if (pages.length > 20) return; // The page keeps asking. The test sees that in `pagesAsked`.
-      waiting.push(message);
-      if (!extension.waits) extension.answer();
-    },
-  });
-  win.eval(source);
-  await settled();
-  send({ type: 'databaseInfo', success: true, tables: Object.keys(tables).map(name => ({ name })) });
-
-  const panel = win.document.getElementById('data-content');
-  const click = (selector, key, table) => Array.from(win.document.querySelectorAll(selector))
-    .find(element => element.dataset[key] === table).click();
-  return {
-    win, panel, send, tables, extension,
-    openFromSidebar: table => click('.table-item', 'table', table),
-    openTab: table => click('.table-tab', 'tableKey', table),
-    press: action => panel.querySelector(`.pagination-btn[data-action="${action}"]`).click(),
-    /** The pages asked for since the last call. */
-    pagesAsked: () => pages.splice(0),
-    activeTab: () => win.document.querySelector('.table-tab.active')?.dataset.tableKey,
-    /** The table that the rows on screen belong to. */
-    rowsShown: () => panel.querySelector('.enhanced-table-wrapper')?.dataset.table,
-    firstRow: () => panel.querySelector('tr.resizable-row .cell-content')?.textContent.trim(),
-    message: () => panel.querySelector('.empty-state-title')?.textContent,
-    notices: () => Array.from(win.document.querySelectorAll('.notification.error'), notice => notice.textContent),
-    canEditCells() {
-      const cell = panel.querySelector('td[data-column-name="title"]');
-      win.startCellEditing(cell);
-      const opened = cell.classList.contains('editing');
-      win.cancelCellEdit(cell);
-      return opened;
-    },
-  };
-}
 
 test('a table that cannot be loaded says so and why, without the previous table\'s rows or controls', async t => {
   const { panel, openFromSidebar, openTab, activeTab, pagesAsked, rowsShown, message, notices } =
@@ -125,12 +37,11 @@ test('the first table of a database can be the one that cannot be loaded', async
 });
 
 test('a late failure leaves what the user opened since on screen', async t => {
-  const { win, panel, send, extension, openFromSidebar, openTab, activeTab, rowsShown } =
+  const { win, panel, send, extension, runQuery, openFromSidebar, openTab, rowsShown } =
     await openDatabase(t, { books: { rows: 3 }, notes: { error: FTS5 } });
   // A query result is shown from memory. The extension does not learn that the user left
   // the table, so it still reports the failure.
-  send({ type: 'queryResult', success: true, data: rowsOf('result', 1, 3), columns: ['id', 'title'], query: 'SELECT 1' });
-  const result = activeTab();
+  const result = runQuery();
   extension.waits = true;
   openFromSidebar('notes');
   openTab(result);
