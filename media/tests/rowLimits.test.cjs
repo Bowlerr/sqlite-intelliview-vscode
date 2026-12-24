@@ -179,10 +179,18 @@ test('schema metadata is never paginated or truncated by a table row cap', t => 
   const { win, api } = fixture(t);
   api.PAGINATION_CONFIG.maxTablePageSize = 1;
   const holder = win.document.createElement('div');
-  holder.innerHTML = win.createDataTable([['id'], ['name'], ['email']], ['name'], 'schema', { pageSize: 1, page: 2 });
+  holder.innerHTML = win.createDataTable([['id'], ['name'], ['email']], ['name'], '', { isSchemaTable: true, pageSize: 1, page: 2 });
   assert.equal(holder.querySelectorAll('tbody tr.resizable-row').length, 3);
   assert.equal(holder.querySelector('.page-size-select'), null);
   assert.equal(holder.querySelector('.enhanced-table-wrapper').dataset.currentPage, '1');
+});
+
+test('a table that is called schema has pages like any other table', t => {
+  const { win } = fixture(t);
+  const holder = win.document.createElement('div');
+  holder.innerHTML = win.createDataTable([[1], [2]], ['id'], 'schema', { pageSize: 2, totalRows: 5 });
+  assert.equal(holder.querySelector('.visible-rows').textContent, 'Showing 1-2 of 5 rows');
+  assert.ok(holder.querySelector('.page-input'));
 });
 
 test('same-second executions get separate result tabs and local restores clamp stale pages', t => {
@@ -409,6 +417,25 @@ test('rows that are read again do not show the top of a scrolled table first', t
   api.handleTableData(automaticData());
   const { scrollTop, scrollLeft } = wrapper().querySelector('.table-scroll-container');
   assert.deepEqual([scrollTop, scrollLeft], [500, 40]);
+});
+
+test('leaving the page number box loads a page only if the number has changed', async t => {
+  const { win, wrapper, messages, api } = fixture(t);
+  const box = wrapper().querySelector('.page-input');
+  const leave = async () => { win.document.getElementById('outside').focus(); await pause(); };
+  box.focus();
+  await leave();
+  assert.deepEqual(messages, [], 'new rows would undo the click that has left the box');
+
+  box.focus();
+  api.handleTableData(automaticData());
+  await leave();
+  assert.deepEqual(messages.map(({ type, page }) => [type, page]), [['getTableData', 1]], 'rows that waited for the box are read again');
+
+  box.focus();
+  box.value = '7';
+  await leave();
+  assert.deepEqual([messages.length, messages[1].type, messages[1].page], [2, 'getTableData', 7]);
 });
 
 for (const [name, find] of [['page number', ({ wrapper }) => wrapper().querySelector('.page-input')], ['custom page size', ({ custom }) => custom()]]) {
