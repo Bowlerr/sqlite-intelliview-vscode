@@ -18,9 +18,8 @@ function setupCell(value) {
   for (const name of ['utils.js', 'table.js', 'events.js']) {
     win.eval(fs.readFileSync(path.join(__dirname, '..', name), 'utf8'));
   }
-  win.getCurrentTableName = () => 'notes';
   const html = win.renderTableCellHtml(value, 0, 0, ['body'], false, true, new Map(), {});
-  win.document.body.innerHTML = `<div class="enhanced-table-wrapper" data-table-id="notes"><table class="data-table"><tbody><tr data-local-index="0">${html}</tr></tbody></table></div>`;
+  win.document.body.innerHTML = `<div class="enhanced-table-wrapper" data-table="notes" data-table-id="notes"><table class="data-table"><tbody><tr data-local-index="0">${html}</tr></tbody></table></div>`;
   win.__tableDataStash = new win.Map([['notes', {
     pageData: [[value]], rowIdentities: [{ kind: 'rowid', parts: [{ column: 'rowid', value: 1 }] }]
   }]]);
