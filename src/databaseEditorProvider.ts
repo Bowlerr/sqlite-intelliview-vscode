@@ -785,12 +785,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     }
 
     private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string, expectedValue?: unknown) {
+        const rowsOnScreen = this.lastSync.get(databasePath)?.lastPageData;
         try {
             const dbService = await this.getOrCreateConnection(databasePath, key);
             const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue, expectedValue);
-
-            // Invalidate caches for this table so subsequent reads are fresh.
-            this.invalidateCachesForTable(databasePath, tableName);
 
             // Send success response
             this.postWebviewMessage(webviewPanel.webview, {
@@ -804,21 +802,6 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 rowIdentity: updateResult.identity,
                 changes: updateResult.changes
             });
-
-            const sync = this.lastSync.get(databasePath);
-            if (sync?.table === tableName) {
-                await this.handleTableDataRequest(
-                    webviewPanel,
-                    databasePath,
-                    tableName,
-                    key,
-                    sync.page,
-                    sync.pageSize,
-                    true,
-                    sync,
-                    true
-                );
-            }
         } catch (error) {
             this.debugError('handleCellUpdateRequest', 'Cell update failed:', error);
             this.postWebviewMessage(webviewPanel.webview, {
@@ -830,6 +813,28 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 requestId,
                 columnName: columnName
             });
+            // Nothing was saved. Only rows that were read meanwhile can show the change.
+            if (rowsOnScreen && this.lastSync.get(databasePath)?.lastPageData === rowsOnScreen) {
+                return;
+            }
+        }
+
+        // Read what is on screen again, whichever table that is: a trigger or a view can
+        // show the change elsewhere.
+        this.invalidateCachesForDatabase(databasePath);
+        const sync = this.lastSync.get(databasePath);
+        if (sync) {
+            await this.handleTableDataRequest(
+                webviewPanel,
+                databasePath,
+                sync.table,
+                sync.key,
+                sync.page,
+                sync.pageSize,
+                true,
+                sync,
+                true
+            );
         }
     }
 

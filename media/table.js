@@ -83,6 +83,7 @@ function showCustomPageSizeInput(wrapper, select) {
     select.hidden = false;
     select.value = String(currentSize);
     if (focusSelect) select.focus();
+    if (typeof refreshTableAfterEdit === "function") refreshTableAfterEdit(wrapper);
     return true;
   };
   input.addEventListener("input", () => {
@@ -2509,7 +2510,9 @@ function updateSelectedUI(wrapper) {
 /** Return every identity or fail closed; never silently delete a subset. */
 function getSelectedRowIdentities(wrapper, indices = Array.from(getSelectionStore(wrapper))) {
   const stash = getTableSnapshot(wrapper);
-  if (!stash || stash.identitiesInvalid || stash.outdated || !Array.isArray(stash.rowIdentities)) return [];
+  // refreshAfterEdit: newer rows are already waiting to be shown.
+  if (!stash || stash.identitiesInvalid || stash.outdated || wrapper.dataset.refreshAfterEdit ||
+      !Array.isArray(stash.rowIdentities)) return [];
   const identities = indices.map(index => stash.rowIdentities[index - stash.startIndex]);
   if (identities.some(identity => !identity || !Array.isArray(identity.parts) || !identity.parts.length)) return [];
   return identities;
