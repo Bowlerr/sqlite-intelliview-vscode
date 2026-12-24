@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
-import { DatabaseService, RowIdentity } from './databaseService';
+import { DatabaseService, OutdatedCellError, RowIdentity } from './databaseService';
 import { DatabaseWatcher } from './databaseWatcher';
 import type { ExtensionToWebviewMessage, WebviewSettingsPayload } from './webviewMessages';
 import { isWebviewToExtensionMessage } from './webviewMessages';
@@ -245,10 +245,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     this.handleTableSchemaRequest(webviewPanel, document.uri.fsPath, e.tableName, e.key);
                     return;
                 case 'getTableData':
-                    this.handleTableDataRequest(webviewPanel, document.uri.fsPath, e.tableName, e.key, e.page, e.pageSize, true);
+                    this.handleTableDataRequest(webviewPanel, document.uri.fsPath, e.tableName, e.key, e.page, e.pageSize, true, undefined, e.preserveEditing);
                     return;
                 case 'updateCellData':
-                    this.handleCellUpdateRequest(webviewPanel, document.uri.fsPath, e.tableName, e.requestId, e.rowIdentity, e.columnName, e.newValue, e.key);
+                    this.handleCellUpdateRequest(webviewPanel, document.uri.fsPath, e.tableName, e.requestId, e.rowIdentity, e.columnName, e.newValue, e.key, e.expectedValue);
                     return;
                 case 'deleteRow':
                     this.debugLog('onDidReceiveMessage', 'Processing deleteRow message');
@@ -784,10 +784,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         }
     }
 
-    private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string) {
+    private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string, expectedValue?: unknown) {
         try {
             const dbService = await this.getOrCreateConnection(databasePath, key);
-            const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue);
+            const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue, expectedValue);
 
             // Invalidate caches for this table so subsequent reads are fresh.
             this.invalidateCachesForTable(databasePath, tableName);
@@ -815,7 +815,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     sync.page,
                     sync.pageSize,
                     true,
-                    sync
+                    sync,
+                    true
                 );
             }
         } catch (error) {
@@ -824,6 +825,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 type: 'cellUpdateError',
                 success: false,
                 message: `Failed to update cell: ${error}`,
+                outdated: error instanceof OutdatedCellError,
                 tableName: tableName,
                 requestId,
                 columnName: columnName
@@ -1236,7 +1238,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 pageSize: newResult.pageSize,
                 maxTablePageSize: newResult.maxTablePageSize,
                 totalRows: newTotalCount,
-                totalRowsKnown: true
+                totalRowsKnown: true,
+                preserveEditing: true
             });
             if (this.lastSync.get(databasePath) !== sync) {
                 this.debugLog('DatabaseChange', `Discarding stale refresh state for ${databasePath}`);

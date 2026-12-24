@@ -13,8 +13,11 @@ const html = `<!doctype html><body>
   <button class="tab active" data-tab="data">Data</button>
   <div id="data-panel" class="tab-panel active"><div id="table-tabs-bar"></div><div id="data-content"></div></div>
 </body>`;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+/** Rows that arrive after a press on a cell wait for a possible double-click, but not this long. */
+const PRESS_OVER = 750;
 
-/** Open the page on two tables with the same keys and columns, and one that cannot be loaded. */
+/** Open the page on two tables with the same keys and columns, one with only its visible rows in the page, and one that cannot be loaded. */
 async function openDatabase(t) {
   // The address is for sessionStorage, which the page uses when it starts. Without one, Node 20 stops it there with an error.
   const dom = new JSDOM(html, { url: 'https://webview.test/', runScripts: 'outside-only', pretendToBeVisual: true });
@@ -22,44 +25,79 @@ async function openDatabase(t) {
   const win = dom.window;
   // The page watches its body for changes. Closing the window sets that off when the document is already gone.
   win.MutationObserver = class { observe() {} };
-  const tables = { first: { 1: 'first 1', 2: 'first 2' }, second: { 1: 'second 1', 2: 'second 2' }, notes: 'no such module: fts5' };
+  const tables = { first: { 1: 'first 1', 2: 'first 2' }, second: { 1: 'second 1', 2: 'second 2' },
+    long: Object.fromEntries(Array.from({ length: 300 }, (_, i) => [i + 1, `long ${i + 1}`])), notes: 'no such module: fts5' };
   const saves = [];
-  const extension = { refuses: null };
+  const extension = {
+    refuses: null,
+    /** Why no rows can be read at the moment. */
+    unreadable: null,
+    pageSize: 1000,
+    /** What the database changes by itself when a name is saved. */
+    trigger: () => {},
+    /** Another program changes a name. */
+    changeFile(tableName, id, name) {
+      tables[tableName][id] = name;
+      load(tableName, true, lastLoaded.page);
+    },
+    /** A big database takes a while to save. Until then, everything the page sends has to wait. */
+    waiting: null,
+    finish() {
+      const answers = extension.waiting;
+      extension.waiting = null;
+      answers.forEach(answer => answer());
+    },
+  };
   const send = message => win.handleExtensionMessage({ data: message });
 
   // Answers like DatabaseEditorProvider: a save reloads its table if that is the last one asked for.
   let lastLoaded;
-  const load = tableName => {
-    const rows = tables[tableName];
-    if (typeof rows === 'string') return send({ type: 'error', message: `Failed to load table data: Error: ${rows}` });
-    const ids = Object.keys(rows).map(Number);
+  const load = (tableName, preserveEditing = false, number = 1) => {
+    const rows = tables[tableName], { pageSize } = extension;
+    const reason = typeof rows === 'string' ? rows : extension.unreadable;
+    if (reason) return send({ type: 'error', message: `Failed to load table data: Error: ${reason}` });
+    const all = Object.keys(rows).map(Number), ids = all.slice((number - 1) * pageSize, number * pageSize);
     send({ type: 'tableData', success: true, tableName, columns: ['id', 'name'], data: ids.map(id => [id, rows[id]]),
       rowIdentities: ids.map(value => ({ kind: 'primaryKey', parts: [{ column: 'id', value }] })),
-      page: 1, pageSize: 100, totalRows: ids.length, totalRowsKnown: true, editable: true, deletable: true });
+      page: number, pageSize, totalRows: all.length, totalRowsKnown: true, editable: true, deletable: true, preserveEditing });
   };
-  const save = ({ tableName, requestId, rowIdentity, newValue }) => {
+  const save = ({ tableName, requestId, rowIdentity, columnName, newValue, expectedValue }) => {
     saves.push(tableName);
-    const rows = tables[tableName];
-    const reason = !rows ? `Table ${tableName} no longer exists.` : typeof rows === 'string' ? rows : extension.refuses;
-    if (reason) return send({ type: 'cellUpdateError', success: false, tableName, requestId, message: `Error: ${reason}` });
-    rows[rowIdentity.parts[0].value] = newValue;
-    send({ type: 'cellUpdateSuccess', success: true, tableName, requestId, newValue, rowIdentity });
-    if (lastLoaded === tableName) load(tableName);
+    const rows = tables[tableName], isKey = columnName === 'id', id = rowIdentity.parts[0].value, value = isKey ? Number(newValue) : newValue;
+    const refused = !rows ? `Table ${tableName} no longer exists.` : typeof rows === 'string' ? rows : !(id in rows) ? 'No row was updated.'
+      : isKey && value in rows ? 'UNIQUE constraint failed: id' : extension.refuses;
+    const outdated = !refused && expectedValue !== undefined && expectedValue !== (isKey ? id : rows[id]);
+    const reason = outdated ? 'The cell has changed.' : refused;
+    if (reason) return send({ type: 'cellUpdateError', success: false, tableName, requestId, message: `Error: ${reason}`, outdated });
+    rows[isKey ? value : id] = isKey ? rows[id] : value;
+    if (isKey) delete rows[id];
+    extension.trigger(rows);
+    send({ type: 'cellUpdateSuccess', success: true, tableName, requestId, newValue: value,
+      rowIdentity: isKey ? { kind: 'primaryKey', parts: [{ column: 'id', value }] } : rowIdentity });
+    if (lastLoaded.tableName === tableName) load(tableName, true, lastLoaded.page);
   };
   win.debug = { debug() {}, info() {}, warn() {}, error() {} };
   win.acquireVsCodeApi = () => ({
     getState() {}, setState() {},
     postMessage(message) {
-      if (message.type === 'getTableData') load(lastLoaded = message.tableName);
-      if (message.type === 'updateCellData') save(message);
+      const answer = () => {
+        if (message.type === 'getTableData') {
+          lastLoaded = message;
+          load(message.tableName, message.preserveEditing, message.page);
+        }
+        if (message.type === 'updateCellData') save(message);
+      };
+      if (extension.waiting) extension.waiting.push(answer);
+      else answer();
     },
   });
   win.eval(source);
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await sleep(0);
   send({ type: 'databaseInfo', success: true, tables: Object.keys(tables).map(name => ({ name })) });
 
   const panel = win.document.getElementById('data-content');
   const find = (selector, key, table) => Array.from(win.document.querySelectorAll(selector)).find(element => element.dataset[key] === table);
+  const cellIn = (row, column) => panel.querySelector(`tr[data-row-index="${row - 1}"] td[data-column-name="${column}"]`);
   const page = {
     tables, saves, extension, panel,
     openFromSidebar: table => find('.table-item', 'table', table).click(),
@@ -73,20 +111,47 @@ async function openDatabase(t) {
       ...Array.from(panel.querySelectorAll('td[data-column-name="name"] .cell-content'), cell => cell.textContent)],
     messages: () => Array.from(win.document.querySelectorAll('.notification.success, .notification.error'), message => message.firstChild.textContent)
       .filter(text => !/^(Database connected|Query executed)/.test(text)),
-    /** Type in row 1 of the table on screen. */
+    /** Rows and texts of the cells that are open for editing. */
+    editors: () => Array.from(panel.querySelectorAll('.data-cell.editing'), cell => [Number(cell.closest('tr').dataset.rowIndex) + 1, cell.querySelector('.cell-input').value]),
+    /** A long table draws its rows a second time a few frames after they arrive. That can take a while on a busy computer. */
+    async drawnTwice() {
+      for (let tries = 0; panel.querySelector('[data-viewstate-restoring-scroll]'); tries++) {
+        assert.ok(tries < 1000, 'the table is still not finished');
+        await sleep(10);
+      }
+    },
+    /** Click a cell, by default the name in a row. The press takes the focus from the cell that is open. */
+    click(row, column = 'name') {
+      const cell = cellIn(row, column);
+      cell.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true }));
+      win.document.activeElement.blur();
+      if (cell.matches('.editing')) cell.querySelector('.cell-input').focus();
+    },
+    /** Double-click it in this time. The second press takes half of it, and a browser drops the double-click if the cell is replaced meanwhile. */
+    async doubleClick(row, ms = 0, column = 'name') {
+      page.click(row, column);
+      await sleep(ms / 2);
+      const cell = cellIn(row, column);
+      await sleep(ms / 2);
+      if (cell.isConnected) cell.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true }));
+      await sleep(20);
+    },
+    /** Type over what is selected in the cell that has the focus. Without one, the keys go nowhere. */
     type(text) {
-      const cell = panel.querySelector('td[data-column-name="name"]');
-      cell.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true }));
-      const input = cell.querySelector('.cell-input');
-      input.focus();
-      input.value = text;
+      const input = win.document.activeElement;
+      if (!input.matches('.cell-input') || input.readOnly) return;
+      input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
       input.dispatchEvent(new win.Event('input', { bubbles: true }));
+    },
+    async press(key) {
+      win.document.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', { key, bubbles: true }));
+      await sleep(20);
     },
     /** Click somewhere else. The page saves a cell a moment after it loses the focus, when the click has already done its work. */
     async leaveBy(click) {
       win.document.activeElement.blur();
       click();
-      await new Promise(resolve => setTimeout(resolve, 200));
+      await sleep(200);
     },
   };
   return page;
@@ -104,6 +169,7 @@ for (const [leaving, { open = ['second', 'first'], leave, shows }] of Object.ent
   test(`text typed in a cell is saved to its own table after ${leaving}`, async t => {
     const page = await openDatabase(t);
     open.forEach(page.openFromSidebar);
+    await page.doubleClick(1);
     page.type('typed in first');
     await page.leaveBy(() => leave(page));
 
@@ -128,6 +194,7 @@ test('a save that fails after another table was opened is reported and changes n
   const page = await openDatabase(t);
   page.openFromSidebar('first');
   page.extension.refuses = 'CHECK constraint failed: name';
+  await page.doubleClick(1);
   page.type('typed in first');
   await page.leaveBy(() => page.openFromSidebar('second'));
 
@@ -141,6 +208,7 @@ test('a save that fails after another table was opened is reported and changes n
 test('text that cannot be saved is reported as not saved, because its cell is gone once another table is open', async t => {
   const page = await openDatabase(t);
   page.openFromSidebar('first');
+  await page.doubleClick(1);
   page.type('not an \\escape');
   await page.leaveBy(() => page.openFromSidebar('second'));
 
@@ -149,3 +217,285 @@ test('text that cannot be saved is reported as not saved, because its cell is go
   assert.match(page.messages()[0], /not saved.*Invalid escape/i);
   assert.deepEqual(page.shown(), SECOND);
 });
+
+// Typing in one cell and then double-clicking the next one. The first is saved 150 ms after the first press.
+const SPEEDS = {
+  'before the first is saved': { ms: 40 },
+  'after the first was saved': { ms: 200 },
+  'while the first is being saved': { ms: 200, slow: true },
+};
+for (const table of ['first', 'long']) {
+  for (const [moment, { ms, slow }] of Object.entries(SPEEDS)) {
+    test(`text typed in two cells of ${table === 'long' ? 'a long' : 'a'} table is saved in full when the second is double-clicked ${moment}`, async t => {
+      const page = await openDatabase(t);
+      page.openFromSidebar(table);
+      await page.drawnTwice();
+      await page.doubleClick(1);
+      page.type('typed first');
+      if (slow) page.extension.waiting = [];
+      await page.doubleClick(2, ms);
+      page.type('typed ');
+      if (slow) page.extension.finish();
+      await sleep(200);
+      page.type('second');
+      await page.press('Enter');
+
+      assert.deepEqual([page.tables[table][1], page.tables[table][2]], ['typed first', 'typed second']);
+      assert.deepEqual(page.shown().slice(0, 3), [table, 'typed first', 'typed second']);
+      assert.deepEqual(page.messages(), ['Cell updated successfully', 'Cell updated successfully']);
+      assert.deepEqual(page.editors(), []);
+    });
+  }
+
+  test(`${table === 'long' ? 'a long' : 'a'} table shows what was saved in the first cell when the second edit is cancelled`, async t => {
+    const page = await openDatabase(t);
+    page.extension.trigger = rows => { rows[2] = 'changed by a trigger'; };
+    page.openFromSidebar(table);
+    await page.drawnTwice();
+    await page.doubleClick(1);
+    page.type('typed first');
+    await page.doubleClick(2, 200);
+    page.type('not wanted');
+    assert.deepEqual(page.editors(), [[2, 'not wanted']]);
+    assert.deepEqual(page.shown().slice(0, 2), [table, 'typed first']);
+    await page.press('Escape');
+    await sleep(PRESS_OVER);
+
+    assert.deepEqual(page.saves, [table]);
+    assert.deepEqual(page.shown().slice(0, 3), [table, 'typed first', 'changed by a trigger']);
+  });
+}
+
+for (const [moment, { ms, slow }] of Object.entries(SPEEDS)) {
+  test(`a first cell that the database refuses is reported and stays open when the second is double-clicked ${moment}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    page.extension.refuses = 'CHECK constraint failed: name';
+    await page.doubleClick(1);
+    page.type('refused');
+    if (slow) page.extension.waiting = [];
+    await page.doubleClick(2, ms);
+    if (slow) page.extension.finish();
+    assert.deepEqual(page.editors(), [[1, 'refused'], [2, 'first 2']]);
+    page.extension.refuses = null;
+    page.type('typed second');
+    await page.press('Enter');
+
+    assert.deepEqual(page.tables.first, { 1: 'first 1', 2: 'typed second' });
+    assert.deepEqual(page.messages(), ['Failed to update cell: Error: CHECK constraint failed: name', 'Cell updated successfully']);
+    assert.deepEqual(page.editors(), [[1, 'refused']]);
+
+    page.extension.trigger = rows => { rows[2] = 'changed by a trigger'; };
+    page.click(1);
+    page.type(', then corrected');
+    await page.press('Enter');
+    await sleep(PRESS_OVER);
+    assert.deepEqual(page.shown(), ['first', 'refused, then corrected', 'changed by a trigger']);
+  });
+}
+
+for (const ms of [40, 200]) {
+  test(`a first cell with an invalid escape is reported once and stays open when the second is double-clicked in ${ms} ms`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('not an \\escape');
+    await page.doubleClick(2, ms);
+    page.type('typed second');
+    await page.press('Enter');
+    await sleep(150);
+
+    assert.deepEqual(page.tables.first, { 1: 'first 1', 2: 'typed second' });
+    assert.equal(page.messages().length, 2);
+    assert.match(page.messages()[0], /not saved.*Invalid escape/i);
+    assert.equal(page.messages()[1], 'Cell updated successfully');
+    assert.deepEqual(page.editors(), [[1, 'not an \\escape']]);
+  });
+}
+
+test('a refused cell stays open to be corrected, and one that is being saved takes no more text', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.refuses = 'CHECK constraint failed: name';
+  await page.doubleClick(1);
+  page.type('refused');
+  page.extension.waiting = [];
+  await page.doubleClick(2, 40);
+  page.click(1);
+  page.type(' and more');
+  assert.deepEqual(page.editors(), [[1, 'refused'], [2, 'first 2']]);
+
+  page.extension.finish();
+  page.extension.refuses = null;
+  page.type(', then corrected');
+  await page.press('Enter');
+  assert.deepEqual(page.tables.first, { 1: 'refused, then corrected', 2: 'first 2' });
+  assert.deepEqual(page.shown(), ['first', 'refused, then corrected', 'first 2']);
+});
+
+// A row is found by its key. The page learns a new key only from the answer to its save.
+for (const [outcome, { key, leave = () => {}, rows, open = [], shows = Object.values(rows) }] of Object.entries({
+  'has been saved': { key: '10', rows: { 2: 'first 2', 10: 'typed here' } },
+  'has been saved, with a query result open': { key: '10', leave: page => page.openQueryResult(), rows: { 2: 'first 2', 10: 'typed here' }, shows: ['result 1'] },
+  'has been refused': { key: '2', rows: { 1: 'typed here', 2: 'first 2' }, open: [[1, '2']] },
+})) {
+  test(`text typed in the row of a new key that is still being saved is saved once the key ${outcome}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1, 0, 'id');
+    page.type(key);
+    page.extension.waiting = [];
+    await page.doubleClick(1);
+    page.type('typed here');
+    await page.press('Enter');
+    await page.leaveBy(() => leave(page));
+    page.extension.finish();
+    await sleep(PRESS_OVER);
+
+    assert.deepEqual(page.tables.first, rows);
+    assert.deepEqual(page.messages(), [open.length ? 'Failed to update cell: Error: UNIQUE constraint failed: id' : 'Cell updated successfully', 'Cell updated successfully']);
+    assert.deepEqual(page.editors(), open);
+    assert.deepEqual(page.shown().slice(1), shows);
+  });
+}
+
+test('a table is not drawn again when a refused edit is cancelled', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.refuses = 'CHECK constraint failed: name';
+  await page.doubleClick(1);
+  const drawn = page.panel.querySelector('.enhanced-table-wrapper');
+  page.type('refused');
+  await page.press('Enter');
+  await page.press('Escape');
+  await sleep(PRESS_OVER);
+
+  assert.deepEqual(page.shown(), ['first', 'first 1', 'first 2']);
+  assert.equal(page.panel.querySelector('.enhanced-table-wrapper') === drawn, true);
+});
+
+test('the first cell can be edited again before its table is drawn again', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed first');
+  await page.doubleClick(2, 40);
+  await page.doubleClick(1, 40);
+  page.type('typed again');
+  await page.press('Enter');
+
+  assert.deepEqual(page.tables.first, { 1: 'typed again', 2: 'first 2' });
+  assert.deepEqual(page.messages(), ['Cell updated successfully', 'Cell updated successfully']);
+});
+
+test('rows changed by another program do not get in the way of a double-click or of typing', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  setTimeout(() => page.extension.changeFile('first', 2, 'changed elsewhere'), 90);
+  await page.doubleClick(1, 120);
+  page.type('typed ');
+  page.extension.changeFile('first', 2, 'changed again');
+  page.type('here');
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+
+  assert.deepEqual(page.tables.first, { 1: 'typed here', 2: 'changed again' });
+  assert.deepEqual(page.shown(), ['first', 'typed here', 'changed again']);
+});
+
+test('rows that had to wait for a double-click are shown after a single click', async t => {
+  const page = await openDatabase(t);
+  page.extension.trigger = rows => { rows[2] = 'changed by a trigger'; };
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed first');
+  page.click(2);
+  await sleep(200);
+  assert.deepEqual(page.shown(), ['first', 'typed first', 'first 2']);
+  await sleep(PRESS_OVER);
+  assert.deepEqual(page.shown(), ['first', 'typed first', 'changed by a trigger']);
+});
+
+test('a click does not hold back another page of rows', async t => {
+  const page = await openDatabase(t);
+  page.extension.pageSize = 1;
+  page.openFromSidebar('first');
+  page.click(1);
+  page.extension.changeFile('first', 1, 'changed elsewhere');
+  page.panel.querySelector('[data-action="next"]').click();
+
+  assert.deepEqual(page.shown(), ['first', 'first 2']);
+  await page.doubleClick(2);
+  assert.deepEqual(page.editors(), [[2, 'first 2']]);
+});
+
+test('a cell can be opened while new rows are on their way, and they wait for it', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.extension.changeFile('first', 2, 'changed elsewhere');
+  await sleep(PRESS_OVER);
+  page.extension.waiting = [];
+  await page.press('Escape');
+  await page.doubleClick(1);
+  page.type('typed ');
+  page.extension.finish();
+  page.type('in full');
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+
+  assert.deepEqual(page.tables.first, { 1: 'typed in full', 2: 'changed elsewhere' });
+  assert.deepEqual(page.shown(), ['first', 'typed in full', 'changed elsewhere']);
+});
+
+test('cells can still be edited when their rows cannot be read again, but no rows can be deleted', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.extension.changeFile('first', 2, 'changed elsewhere');
+  await sleep(PRESS_OVER);
+  page.extension.unreadable = 'database is locked';
+  await page.press('Escape');
+  assert.deepEqual(page.messages(), ['Failed to load table data: Error: database is locked']);
+  assert.deepEqual(page.shown(), ['first', 'first 1', 'first 2']);
+  page.panel.querySelector('.row-select-checkbox').click();
+  page.panel.querySelector('[data-action="delete-selected"]').click();
+  assert.match(page.messages().at(-1), /^Row identities changed or are unavailable/);
+
+  page.extension.unreadable = null;
+  await page.doubleClick(1);
+  page.type('typed here');
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+  assert.deepEqual(page.tables.first, { 1: 'typed here', 2: 'changed elsewhere' });
+  assert.deepEqual(page.shown(), ['first', 'typed here', 'changed elsewhere']);
+});
+
+for (const table of ['first', 'long']) {
+  for (const [how, change] of Object.entries({
+    'another program': (page, name) => page.extension.changeFile(table, 1, name),
+    'something the page was not told about': (page, name) => { page.tables[table][1] = name; },
+  })) {
+    test(`text typed in a cell of ${table === 'long' ? 'a long' : 'a'} table does not replace a newer value written there by ${how}`, async t => {
+      const page = await openDatabase(t);
+      page.openFromSidebar(table);
+      await page.drawnTwice();
+      await page.doubleClick(1);
+      change(page, 'changed elsewhere');
+      page.type('typed here');
+      await page.press('Enter');
+      assert.equal(page.tables[table][1], 'changed elsewhere');
+      assert.deepEqual(page.messages(), ['Failed to update cell: Error: The cell has changed.']);
+      assert.deepEqual(page.editors(), [[1, 'typed here']]);
+
+      await page.press('Escape');
+      await sleep(PRESS_OVER);
+      assert.deepEqual(page.shown().slice(0, 2), [table, 'changed elsewhere']);
+      await page.drawnTwice();
+      await page.doubleClick(1);
+      page.type('typed again');
+      await page.press('Enter');
+      assert.equal(page.tables[table][1], 'typed again');
+    });
+  }
+}

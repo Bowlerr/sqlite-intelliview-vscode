@@ -332,6 +332,64 @@ suite('Configurable row limits', () => {
         });
     }
 
+    test('rows sent after a cell save or a change by another program do not replace an open editor', async () => {
+        await createRows(2);
+        const { provider, panel, messages } = providerHarness();
+        await provider.handleTableDataRequest(panel, databasePath, 'records', undefined, 1, 10);
+        const [identity] = messages.find(message => message.type === 'tableData').rowIdentities;
+        await provider.handleCellUpdateRequest(panel, databasePath, 'records', 'edit', identity, 'body', 'edited');
+        await provider.handleExternalDatabaseChange(databasePath);
+        const loads = messages.filter(message => message.type === 'tableData');
+        assert.deepStrictEqual(loads.map(load => load.preserveEditing), [false, true, true]);
+        assert.deepStrictEqual(loads.map(load => load.data[0][1]), ['row-1', 'edited', 'edited']);
+    });
+
+    test('a save that waited for a new key of its row is refused only after the page got that key', async () => {
+        await createRows(1);
+        const { provider, panel, messages } = providerHarness();
+        const { rowIdentities: [identity] } = await service.getTableData('records');
+        const save = (requestId: string, rowIdentity: unknown, column: string, value: string) =>
+            provider.handleCellUpdateRequest(panel, databasePath, 'records', requestId, rowIdentity, column, value);
+        await Promise.all([save('key', identity, 'id', '10'), save('text', identity, 'body', 'edited')]);
+        assert.deepStrictEqual(messages.map(({ type, requestId }) => [type, requestId]), [['cellUpdateSuccess', 'key'], ['cellUpdateError', 'text']]);
+
+        await save('text', messages[0].rowIdentity, 'body', 'edited');
+        assert.deepStrictEqual((await service.executeQuery('SELECT id, body FROM records')).values, [[10, 'edited']]);
+    });
+
+    test('the page can ask for rows that wait for an open cell, and cannot save over a value that changed since', async () => {
+        await createRows(1);
+        const { provider, panel, messages } = providerHarness();
+        let receive!: (message: unknown) => void;
+        Object.assign(panel, { onDidDispose() {} });
+        Object.assign(panel.webview, { onDidReceiveMessage: (handler: typeof receive) => { receive = handler; } });
+        provider.getHtmlForWebview = () => '';
+        await provider.resolveCustomEditor({ uri: { fsPath: databasePath } }, panel);
+        const answer = async (type: string) => {
+            for (;;) {
+                const message = messages.find(candidate => candidate.type === type);
+                if (message) { return message; }
+                await new Promise(resolve => setTimeout(resolve, 5));
+            }
+        };
+
+        receive({ type: 'getTableData', tableName: 'records', page: 1, pageSize: 10, preserveEditing: true });
+        const { preserveEditing, rowIdentities: [rowIdentity], data: [[, expectedValue]] } = await answer('tableData');
+        assert.strictEqual(preserveEditing, true);
+
+        await service.executeQuery("UPDATE records SET body = 'newer'");
+        const save = { type: 'updateCellData', tableName: 'records', requestId: 'edit', rowIdentity, columnName: 'body', newValue: 'edited', expectedValue };
+        receive(save);
+        const refusal = await answer('cellUpdateError');
+        assert.match(refusal.message, /holds a different value/);
+        assert.strictEqual(refusal.outdated, true);
+        assert.strictEqual((await service.executeQuery('SELECT body FROM records')).values[0][0], 'newer');
+
+        messages.length = 0;
+        receive({ ...save, columnName: 'missing' });
+        assert.strictEqual((await answer('cellUpdateError')).outdated, false, 'the rows on screen are right, so they need not be read again');
+    });
+
     test('provider preserves separate virtual-table editing and deletion capabilities on loads and refreshes', async () => {
         await createRows(2);
         await service.executeQuery('CREATE VIRTUAL TABLE documents USING fts3(title)');

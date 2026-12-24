@@ -2507,13 +2507,14 @@ function updateSelectedUI(wrapper) {
 /** Return every identity or fail closed; never silently delete a subset. */
 function getSelectedRowIdentities(wrapper, indices = Array.from(getSelectionStore(wrapper))) {
   const stash = getTableSnapshot(wrapper);
-  if (!stash || stash.identitiesInvalid || !Array.isArray(stash.rowIdentities)) return [];
+  if (!stash || stash.identitiesInvalid || stash.outdated || !Array.isArray(stash.rowIdentities)) return [];
   const identities = indices.map(index => stash.rowIdentities[index - stash.startIndex]);
   if (identities.some(identity => !identity || !Array.isArray(identity.parts) || !identity.parts.length)) return [];
   return identities;
 }
 
-function requestTableSnapshot(wrapper, totalRows) {
+/** Ask for the rows of this page again. With preserveEditing, the new rows wait while a cell is open. */
+function requestTableSnapshot(wrapper, totalRows, preserveEditing = false) {
   if (!wrapper?.isConnected || !window.vscode?.postMessage) return;
   const pageSize = Number(wrapper.dataset.pageSize) || 100;
   let page = Number(wrapper.dataset.currentPage) || 1;
@@ -2522,11 +2523,11 @@ function requestTableSnapshot(wrapper, totalRows) {
   if (Number.isSafeInteger(totalRows) && totalRows >= 0) {
     page = Math.min(page, Math.max(1, Math.ceil(totalRows / pageSize)));
   }
-  wrapper.dataset.paginationPending = "true";
+  if (!preserveEditing) wrapper.dataset.paginationPending = "true";
   const state = typeof getCurrentState === "function" ? getCurrentState() : {};
   window.vscode.postMessage({
     type: "getTableData", tableName: wrapper.dataset.table,
-    page, pageSize, key: state.encryptionKey || "",
+    page, pageSize, key: state.encryptionKey || "", preserveEditing,
   });
 }
 
