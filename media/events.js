@@ -3003,10 +3003,7 @@ function initializeTableEvents(tableWrapper) {
       if (saveBtn) {
         e.stopPropagation();
         const cell = saveBtn.closest(".data-cell");
-        // The second click of a double-click does not answer a question that has only just appeared.
-        if (e.detail < 2 || !cell.hasAttribute("data-outdated")) {
-          saveCellEdit(cell);
-        }
+        saveCellEdit(cell);
         return;
       }
       const cancelBtn = target.closest(".cell-cancel-btn");
@@ -3034,7 +3031,7 @@ function initializeTableEvents(tableWrapper) {
 
       const cell = target.closest(".data-cell");
       if (keyEvent.key === "Enter" && keyEvent.repeat && cell.hasAttribute("data-outdated")) {
-        // A key that is still held down does not answer a question that has only just appeared. On the save button, it would click again.
+        // A key that is still held down does not answer a question. On the save button, it would click again.
         keyEvent.preventDefault();
       } else if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
         keyEvent.preventDefault();
@@ -3218,6 +3215,15 @@ function saveCellEdit(cell) {
     return;
   }
 
+  const question = cell.hasAttribute("data-outdated") && /** @type {any} */ (cell).__question;
+  if (question && !question.shown?.isConnected) {
+    // The user has closed it, perhaps with an Escape somewhere else, and may not remember it.
+    showCellQuestion(cell);
+    return;
+  }
+  // A second Enter or click right after the first one was not meant as the answer.
+  if (question && Date.now() - question.shownAt < DOUBLE_CLICK_MS) return;
+
   let newValue;
   try {
     newValue = decodeCellText(/** @type {HTMLInputElement} */ (input).value);
@@ -3263,7 +3269,6 @@ function saveCellEdit(cell) {
 
   // The answer to a question about the row counts for this cell only, and only as long as the row has the
   // identity that it had then: another cell that is saved meanwhile gives it a new one.
-  const question = cell.hasAttribute("data-outdated") && /** @type {any} */ (cell).__question;
   const sentIdentity = question?.about === rowIdentity ? question.answer : rowIdentity;
 
   if (!tableName || !columnName || !rowIdentity) {
@@ -3282,7 +3287,7 @@ function saveCellEdit(cell) {
   // Show saving state. Text typed from now on would be lost when the cell closes.
   cell.classList.add("saving");
   cell.classList.remove("error");
-  cell.removeAttribute("data-outdated");
+  endCellQuestion(cell);
   /** @type {HTMLInputElement} */ (input).readOnly = true;
   win.__cellEditSequence = Number(win.__cellEditSequence || 0) + 1;
   const requestId = `cell-edit-${Date.now()}-${win.__cellEditSequence}`;
@@ -3312,7 +3317,8 @@ function saveCellEdit(cell) {
       newValue: newValue,
       expectedValue: stashedTable.pageData?.[localIndex]?.[columnIndex],
       // Once another program has changed the file, the number of this row can belong to another one.
-      expectedRow: sentIdentity.revision === undefined ? undefined : stashedTable.pageData?.[localIndex],
+      expectedRow: sentIdentity.revision === undefined ? undefined
+        : stashedTable.rowsAsRead?.[localIndex] || stashedTable.pageData?.[localIndex],
       key: currentState.encryptionKey,
     });
   } else {
@@ -3405,7 +3411,7 @@ function cancelCellEdit(cell) {
   cell.removeAttribute("data-edit-request-id");
   cell.removeAttribute("data-edit-dirty");
   cell.removeAttribute("data-save-due");
-  cell.removeAttribute("data-outdated");
+  endCellQuestion(cell);
   const input = cell.querySelector(".cell-input");
   if (input) {
     /** @type {HTMLInputElement} */ (input).value = "";
@@ -3441,14 +3447,21 @@ function takeSavedCell(requestId) {
   return { cell, wrapper, stashedTable, localIndex, columnIndex, rowIdentity: pending?.rowIdentity, sentIdentity: pending?.sentIdentity };
 }
 
-/** Show the value that the database holds, and keep it for the next time the row is drawn. */
-function storeCellValue({ cell, wrapper, stashedTable, localIndex, columnIndex }, value, isLargeInteger) {
+/**
+ * Show the value that the database holds, and keep it for the next time the row is drawn.
+ * @param {boolean} mayBeOtherRow - Whether the row that holds it may be another one than the row on screen
+ */
+function storeCellValue({ cell, wrapper, stashedTable, localIndex, columnIndex }, value, isLargeInteger, mayBeOtherRow) {
   if (
     stashedTable &&
     Array.isArray(stashedTable.pageData) &&
     Array.isArray(stashedTable.pageData[localIndex]) &&
     Number.isInteger(columnIndex)
   ) {
+    // The extension compares the next edit in this row with what was read. With values of the other row, the two would look the same.
+    stashedTable.rowsAsRead ||= {};
+    if (mayBeOtherRow) stashedTable.rowsAsRead[localIndex] ||= [...stashedTable.pageData[localIndex]];
+    else if (stashedTable.rowsAsRead[localIndex]) stashedTable.rowsAsRead[localIndex][columnIndex] = value;
     stashedTable.pageData[localIndex][columnIndex] = value;
     if (typeof isLargeInteger === "boolean") {
       const setStorageType = (map, rowIndex) => {
@@ -3496,9 +3509,11 @@ function handleCellUpdateSuccess(message) {
     Array.isArray(stashedTable.rowIdentities) &&
     Number.isInteger(localIndex)
   ) {
-    stashedTable.rowIdentities[localIndex] = rowIdentity;
+    // The other values on screen are still those of the old revision.
+    const { revision } = stashedTable.rowIdentities[localIndex] || rowIdentity;
+    stashedTable.rowIdentities[localIndex] = revision === undefined ? rowIdentity : { ...rowIdentity, revision };
   }
-  storeCellValue(saved, newValue, message.newValueIsLargeInteger);
+  storeCellValue(saved, newValue, message.newValueIsLargeInteger, !!saved.sentIdentity?.texts);
   const virtualState = /** @type {any} */ (wrapper)?.__virtualTableState;
 
   if (cell && cell.isConnected) {
@@ -3506,7 +3521,6 @@ function handleCellUpdateSuccess(message) {
     cell.classList.remove("editing", "saving", "error");
     cell.removeAttribute("data-edit-request-id");
     cell.removeAttribute("data-edit-dirty");
-    cell.removeAttribute("data-outdated");
 
     // Show success feedback
     cell.style.backgroundColor = "var(--vscode-list-activeSelectionBackground)";
@@ -3529,6 +3543,45 @@ function handleCellUpdateSuccess(message) {
   }
 }
 
+/** Say which keys to press in an open cell. After a click on another one, the keys go there. */
+function keysForCell(cell, keys) {
+  return cell.contains(document.activeElement)
+    ? `Press ${keys}.` : `Go back to the cell and press ${keys.replace("Enter again", "Enter")}.`;
+}
+
+/** Show the question of a cell. It stays until the user has decided, because Enter replaces a newer value until then. */
+function showCellQuestion(cell) {
+  const { __question: question } = /** @type {any} */ (cell);
+  question.shown = showError(`${question.text} ${keysForCell(cell, question.keys)}`, Infinity);
+  question.shownAt = Date.now();
+}
+
+function endCellQuestion(cell) {
+  if (!cell.hasAttribute("data-outdated")) return;
+  const { __question: question } = /** @type {any} */ (cell);
+  cell.removeAttribute("data-outdated");
+  question.observer.disconnect();
+  removeNotification(question.shown);
+}
+
+/**
+ * Ask whether the text of an open cell is to replace what the database holds by now.
+ * @param {Object} question - What has changed, what the keys do, and the row identity that is sent with the answer
+ */
+function askAboutCell(cell, question) {
+  cell.__question = question;
+  cell.setAttribute("data-outdated", "true");
+  // Without the focus, the keys that follow belong to something else, for example to a text editor beside this one.
+  if (document.hasFocus() && document.activeElement === document.body) cell.querySelector(".cell-input").focus();
+  showCellQuestion(cell);
+  question.observer = new MutationObserver(() => {
+    if (cell.isConnected) return;
+    endCellQuestion(cell);
+    showError(`Failed to update cell: ${question.text}`);
+  });
+  question.observer.observe(document.getElementById("data-content"), { childList: true });
+}
+
 /**
  * Handle failed cell update
  * @param {Object} message - Error message from backend
@@ -3540,7 +3593,6 @@ function handleCellUpdateError(message) {
   const refused = takeSavedCell(requestId);
   const { cell } = refused;
   const wrapper = cell?.closest(".enhanced-table-wrapper") || refused.wrapper;
-  const replaceable = message.currentValue !== undefined;
   const rowIdentities = getTableSnapshot(wrapper)?.rowIdentities;
 
   if (cell) {
@@ -3551,19 +3603,12 @@ function handleCellUpdateError(message) {
 
     // The row got a new key while this request waited. With the old one, it found no row, or another one.
     const rowIdentity = rowIdentities?.[refused.localIndex];
-    if (rowIdentity && JSON.stringify(rowIdentity) !== JSON.stringify(refused.rowIdentity)) {
+    if (rowIdentity && JSON.stringify(rowIdentity.parts) !== JSON.stringify(refused.rowIdentity.parts)) {
       saveCellEdit(cell);
       return;
     }
 
     cell.classList.add("error");
-    if (replaceable) {
-      // From now on, Enter replaces the value that the message names, and Escape shows it.
-      storeCellValue(refused, message.currentValue, message.currentValueIsLargeInteger);
-      cell.__question = { about: refused.rowIdentity, answer: message.rowIdentity || refused.sentIdentity };
-      cell.setAttribute("data-outdated", "true");
-      if (document.activeElement === document.body) input.focus();
-    }
 
     // Keep editing mode active so user can retry
     setTimeout(() => {
@@ -3574,18 +3619,18 @@ function handleCellUpdateError(message) {
   if (wrapper && message.outdated) wrapper.dataset.refreshAfterEdit = "true";
   refreshTableAfterEdit(wrapper);
 
-  if (typeof showError !== "undefined") {
-    // After a click on another cell, the keys go there.
-    const [press, again] = cell?.contains(document.activeElement)
-      ? ["Press", " again"] : ["Go back to the cell and press", ""];
-    const whatNow = message.rowIdentity
-      ? `${press} Enter${again} to save anyway, or Escape to see the current rows.`
-      : replaceable
-        ? `${press} Enter${again} to replace it, or Escape to keep it.`
-        : `${press} Escape to see the current rows.`;
-    showError(message.outdated && cell?.isConnected
-      ? `${message.message} ${whatNow}`
-      : `Failed to update cell: ${message.message}`);
+  if (cell?.isConnected && message.currentValue !== undefined) {
+    storeCellValue(refused, message.currentValue, message.currentValueIsLargeInteger, true);
+    askAboutCell(cell, {
+      text: message.message,
+      keys: message.rowIdentity ? "Enter again to save anyway, or Escape to see the current rows" : "Enter again to replace it, or Escape to keep it",
+      about: refused.rowIdentity,
+      answer: message.rowIdentity || refused.sentIdentity,
+    });
+  } else if (cell?.isConnected && message.outdated) {
+    showError(`${message.message} ${keysForCell(cell, "Escape to see the current rows")}`);
+  } else if (typeof showError !== "undefined") {
+    showError(`Failed to update cell: ${message.message}`);
   }
 }
 

@@ -37,16 +37,19 @@ function showSuccess(message) {
 /**
  * Show error notification
  * @param {string} message - Error message
+ * @param {number} [duration] - Duration in milliseconds, or Infinity
+ * @returns {HTMLElement} The notification, for removeNotification
  */
-function showError(message) {
-  showNotification(message, "error");
+function showError(message, duration) {
+  return showNotification(message, "error", duration);
 }
 
 /**
  * Show notification
  * @param {string | Node} message - Text, shown exactly as it is, or nodes for a message with markup
  * @param {string} type - Notification type (info, success, error)
- * @param {number} duration - Duration in milliseconds
+ * @param {number} duration - Duration in milliseconds, or Infinity if it stays until it is closed
+ * @returns {HTMLElement} The notification, for removeNotification
  */
 function showNotification(message, type = "info", duration = 5000) {
   // Create or get notification container
@@ -83,8 +86,8 @@ function showNotification(message, type = "info", duration = 5000) {
   // Add to container (will stack automatically)
   container.appendChild(notification);
 
-  // Auto remove after specified duration
-  const timeoutId = setTimeout(() => {
+  // Auto remove after specified duration. A timer can't wait forever.
+  const timeoutId = duration < Infinity && setTimeout(() => {
     removeNotification(notification);
   }, duration);
 
@@ -103,6 +106,7 @@ function showNotification(message, type = "info", duration = 5000) {
     }
   };
   document.addEventListener("keydown", escapeHandler);
+  return notification;
 }
 
 /**
