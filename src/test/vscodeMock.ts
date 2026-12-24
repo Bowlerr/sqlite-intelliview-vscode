@@ -4,6 +4,12 @@ const moduleWithLoader = Module as unknown as {
     _load: (request: string, parent: unknown, isMain: boolean) => unknown;
 };
 const originalLoad = moduleWithLoader._load;
+/** One object for all modules, so that a test can replace a function to see what is shown. */
+const window = {
+    showWarningMessage: () => undefined,
+    showErrorMessage: () => undefined,
+    showInformationMessage: () => undefined
+};
 
 moduleWithLoader._load = function loadWithVscodeMock(request: string, parent: unknown, isMain: boolean): unknown {
     if (request === 'vscode') {
@@ -13,11 +19,12 @@ moduleWithLoader._load = function loadWithVscodeMock(request: string, parent: un
                     get: (_name: string, defaultValue: unknown) => defaultValue
                 })
             },
-            window: {
-                showWarningMessage: () => undefined,
-                showErrorMessage: () => undefined,
-                showInformationMessage: () => undefined
-            },
+            window,
+            commands: { executeCommand: async () => undefined },
+            EventEmitter: class { fire() { } },
+            ThemeIcon: class { },
+            TreeItem: class { },
+            TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
             env: {
                 appName: 'SQLite IntelliView Test'
             },

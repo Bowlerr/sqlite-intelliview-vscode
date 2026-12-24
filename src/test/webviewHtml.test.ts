@@ -11,7 +11,7 @@ suite('Page of a database', () => {
 
         const html: string = provider.getHtmlForWebview(webview, { fsPath });
         const shown = html.split('<div class="database-path">')[1].split('</div>')[0];
-        assert.doesNotMatch(shown, /[<>"']/);
+        assert.doesNotMatch(shown, /[<>"']|&(?!#\d+;)/);
         assert.strictEqual(shown.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code))), fsPath);
     });
 });

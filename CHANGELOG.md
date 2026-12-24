@@ -9,7 +9,7 @@
 ### Fixed
 
 - Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
-- Names, file paths and error messages now always appear as plain text, whatever characters they contain. Before, some were shown wrongly or cut off, and a table with a quote or a backslash in its name could have a tab that was not highlighted, or that could not be switched to or closed. Long names in messages now wrap instead of running out of the box.
+- Names, file paths and error messages now appear as plain text, in the page and in VS Code's own messages and lists. Before, some were shown wrongly or cut off, and a table with a quote or a backslash in its name could have a tab that was not highlighted, or that could not be switched to or closed. Long names in messages and in the ER diagram's pop-up and error box now wrap instead of running out of the box. Messages fit into a narrow editor, and a very long one scrolls instead of filling the window.
 - Starting a cell edit no longer logs a `tables is not defined` error.
 
 ## [0.5.3] - 2026-12-23

@@ -3,6 +3,7 @@
 import * as vscode from 'vscode';
 import { DatabaseEditorProvider } from './databaseEditorProvider';
 import { DatabaseExplorerProvider } from './databaseExplorerProvider';
+import { plainText } from './plainText';
 import { getSQLiteFileExtensions, isSQLiteFilePath } from './fileExtensions';
 
 let databaseExplorerProvider: DatabaseExplorerProvider;
@@ -136,7 +137,7 @@ export function activate(context: vscode.ExtensionContext) {
 			try {
 				await databaseExplorerProvider.setDatabase(dbUri.fsPath, encryptionKey);
 			} catch (error) {
-				vscode.window.showErrorMessage(`Failed to connect: ${error}`);
+				vscode.window.showErrorMessage(plainText(`Failed to connect: ${error}`));
 				return;
 			}
 
@@ -181,7 +182,7 @@ export function activate(context: vscode.ExtensionContext) {
 		}
 
 		const selectedTable = await vscode.window.showQuickPick(
-			tables.map(table => table.name),
+			tables.map(table => ({ label: plainText(table.name), name: table.name })),
 			{
 				placeHolder: 'Select a table to export'
 			}
@@ -190,7 +191,7 @@ export function activate(context: vscode.ExtensionContext) {
 		if (selectedTable) {
 			// For now, just show a placeholder message
 			// In a full implementation, this would export the table data
-			vscode.window.showInformationMessage(`Export functionality for table "${selectedTable}" will be implemented soon`);
+			vscode.window.showInformationMessage(plainText(`Export functionality for table "${selectedTable.name}" will be implemented soon`));
 		}
 	});
 
@@ -224,7 +225,7 @@ export function activate(context: vscode.ExtensionContext) {
 				vscode.window.showWarningMessage('Could not checkpoint WAL. Database may be locked by another process.');
 			}
 		} catch (error) {
-			vscode.window.showErrorMessage(`Failed to checkpoint WAL: ${error}`);
+			vscode.window.showErrorMessage(plainText(`Failed to checkpoint WAL: ${error}`));
 		}
 	});
 

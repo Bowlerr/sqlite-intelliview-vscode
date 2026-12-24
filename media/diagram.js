@@ -538,6 +538,7 @@ class D3ERDiagram {
           .style("font-size", "12px")
           .style("z-index", "1000")
           .style("max-width", "300px")
+          .style("overflow-wrap", "break-word")
           .style("opacity", 0);
 
         const primaryKeys = d.columns.filter((c) => c.primaryKey);

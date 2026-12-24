@@ -599,18 +599,20 @@
       };
     }
   } catch (error) {
-    window.debug.error(
+    window.debug?.error(
       "main",
       "SQLite IntelliView: Fatal error during initialization:",
       error
     );
-    // Show error in the UI
+    // Show error in the UI. This needs no other script, because a missing one can be the reason.
     document.body.innerHTML = `
       <div style="padding: 20px; color: var(--vscode-errorForeground); background: var(--vscode-inputValidation-errorBackground); border: 1px solid var(--vscode-inputValidation-errorBorder); border-radius: 4px; margin: 20px;">
         <h3>SQLite IntelliView Error</h3>
-        <p>Failed to initialize the extension: ${escapeHtmlFast(error.message)}</p>
+        <p id="startup-error"></p>
         <p>Please check the webview console for more details.</p>
       </div>
     `;
+    document.getElementById("startup-error").textContent =
+      `Failed to initialize the extension: ${error.message}`;
   }
 })();
