@@ -24,6 +24,11 @@
 - The cancel button of a cell no longer saves the text. It did when it was pressed for longer than a moment, pressed near its right edge, or reached with the Tab key. Enter now works on the cancel and save buttons, and Escape cancels from them too. A cell also stays open when another window takes the focus only for an instant.
 - The message for a cell that could not be saved now says "Failed to update cell" once instead of three times, and always gives the whole reason.
 - Starting a cell edit no longer logs a `tables is not defined` error.
+- Opening a table that can't be loaded, such as an FTS5 full-text table, now says so in the Data tab and gives the reason. The previous table's rows used to stay on screen under the new tab, where Delete Selected still deleted from the previous table.
+- If another program deletes the open table or makes it unreadable, the Data tab now says so too. The old rows used to stay, with editing and Delete Selected still on.
+- If only one page of a table can't be loaded, the page on screen now stays in use. Its rows couldn't be edited any more, and Next skipped the failed page.
+- When the file changes, the open table is now updated even if its rows can't be counted.
+- Switching tables right after scrolling no longer loses the scroll position.
 
 ## [0.5.3] - 2026-12-23
 

@@ -779,7 +779,9 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             }
             this.postWebviewMessage(webviewPanel.webview, {
                 type: 'error',
-                message: `Failed to load table data: ${error}`
+                message: `Failed to load table data: ${error}`,
+                failedTable: tableName,
+                reason: error instanceof Error ? error.message : String(error)
             });
         }
     }
@@ -1214,11 +1216,20 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             this.debugLog('DatabaseChange', '[handleExternalDatabaseChange] Using sync state', { table, page, pageSize });
             const db = await this.getOrCreateConnection(databasePath, key);
             const newResult = await db.getTableDataPaginated(table, page, pageSize);
-            const newTotalCount = await db.getRowCount(table);
-            const [foreignKeys, columnInfo] = await Promise.all([
+            const details = await Promise.all([
+                db.getRowCount(table),
                 db.getForeignKeys(table),
                 db.getTableInfo(table)
-            ]);
+            ]).catch(error => {
+                this.debugWarn('DatabaseChange', `Failed to count or describe the rows of ${table}:`, error);
+                return null;
+            });
+            if (!details) {
+                // The rows can be read all the same, and a normal load shows them without the rest.
+                await this.handleTableDataRequest(panel, databasePath, table, key, page, pageSize, true, sync, true);
+                return;
+            }
+            const [newTotalCount, foreignKeys, columnInfo] = details;
             if (this.lastSync.get(databasePath) !== sync) {
                 this.debugLog('DatabaseChange', `Discarding stale refresh result for ${databasePath}`);
                 return;
@@ -1265,11 +1276,15 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 this.lastSync.set(databasePath, sync);
             }
             this.debugError('DatabaseChange', `Failed to refresh ${databasePath}:`, error);
-            if (panel && syncIsCurrent) {
+            if (panel && sync && syncIsCurrent) {
                 try {
+                    // The refresh may have replaced the first load of this table,
+                    // so the page can still be showing the previous one.
                     await this.postWebviewMessage(panel.webview, {
                         type: 'error',
-                        message: `Failed to refresh database: ${error}`
+                        message: `Failed to refresh database: ${error}`,
+                        failedTable: sync.table,
+                        reason: error instanceof Error ? error.message : String(error)
                     });
                 } catch (notificationError) {
                     this.debugWarn('DatabaseChange', 'Failed to notify webview about refresh failure:', notificationError);
