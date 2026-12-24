@@ -137,7 +137,10 @@ export function activate(context: vscode.ExtensionContext) {
 
 			// Update the Database Explorer using the provided key.
 			try {
-				await databaseExplorerProvider.setDatabase(dbUri.fsPath, encryptionKey);
+				// It only opens files. For an older version, the file itself can be gone, or have another key.
+				if (dbUri.scheme === 'file') {
+					await databaseExplorerProvider.setDatabase(dbUri.fsPath, encryptionKey);
+				}
 			} catch (error) {
 				vscode.window.showErrorMessage(plainText(`Failed to connect: ${error}`));
 				return;

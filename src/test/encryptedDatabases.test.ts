@@ -452,6 +452,18 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             return { provider, shownMessages, user, connect: commands['sqlite-intelliview-vscode.connectWithKey'] };
         }
 
+        /** The address of an older version of the database, which is encrypted. The path in it is that of the file. */
+        function olderVersion() {
+            const nothing = () => ({ dispose: () => undefined }) as never;
+            const versions = vscode.workspace.registerFileSystemProvider('older-encrypted', {
+                readFile: async () => template,
+                onDidChangeFile: nothing, watch: nothing, stat: nothing, readDirectory: nothing,
+                createDirectory: nothing, writeFile: nothing, delete: nothing, rename: nothing
+            });
+            undoReplacements.push(() => versions.dispose());
+            return { scheme: 'older-encrypted', fsPath: databasePath, toString: () => `older-encrypted:${databasePath}?ref=HEAD` };
+        }
+
         /** Opens an editor as VS Code does, with a page that collects the messages it gets. */
         async function openEditor(provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any, uri: object = { scheme: 'file', fsPath: databasePath }) {
             const messages: any[] = [];
@@ -658,18 +670,11 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         });
 
         test('says nothing about a file if a key is sent for an older version of it', async () => {
-            const nothing = () => ({ dispose: () => undefined }) as never;
-            const olderVersions = vscode.workspace.registerFileSystemProvider('older-encrypted', {
-                readFile: async () => template,
-                onDidChangeFile: nothing, watch: nothing, stat: nothing, readDirectory: nothing,
-                createDirectory: nothing, writeFile: nothing, delete: nothing, rename: nothing
-            });
-            undoReplacements.push(() => olderVersions.dispose());
             fs.writeFileSync(databasePath, await createPlainDatabase());
             const editor = await openEditor();
             editor.send({ type: 'requestDatabaseInfo', key: '' });
             await editor.waitFor('databaseInfo');
-            const older = await openEditor(editor.provider, { scheme: 'older-encrypted', fsPath: databasePath, toString: () => `older-encrypted:${databasePath}?ref=HEAD` });
+            const older = await openEditor(editor.provider, olderVersion());
             older.send({ type: 'requestDatabaseInfo' });
             await older.waitFor('databaseInfo');
             editor.send({ type: 'getTableData', tableName: 'people', key: '', page: 1, pageSize: 10 });
@@ -678,6 +683,29 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             older.close();
             editor.close();
         });
+
+        for (const [what, changeFile] of Object.entries({
+            'is gone': async () => fs.rmSync(databasePath),
+            'has another key': async () => {
+                await encryptDatabase(await createPlainDatabase(), 'another key', SETTINGS,
+                    { queries: [], results: [] }, encryptedPath => fs.copyFileSync(encryptedPath, databasePath));
+            }
+        })) {
+            test(`connects an older version of a file that ${what}`, async () => {
+                const { provider, connect, shownMessages } = activateExtension();
+                const uri = olderVersion();
+                replace(vscode.window, { showOpenDialog: async () => [uri] });
+                await changeFile();
+                const older = await openEditor(provider, uri);
+                await connect();
+                assert.deepStrictEqual(shownErrors, []);
+                assert.strictEqual(shownMessages.pop(), 'Connected to encrypted database successfully!');
+                older.showPeople();
+                await older.waitFor('tableData');
+                assert.deepStrictEqual(older.shownNames(), ['Ann']);
+                older.close();
+            });
+        }
 
         test('says nothing about encryption if something else than a database is replaced by one', async () => {
             fs.writeFileSync(databasePath, 'version https://git-lfs.github.com/spec/v1\n');
