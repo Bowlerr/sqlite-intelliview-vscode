@@ -624,9 +624,10 @@ WHERE column1 = 'value';`;
           endColumn: position.column,
         });
         // Table name completions after FROM, JOIN, INTO, UPDATE, etc.
-        // The first letters of the name can be there already.
+        // The first letters of the name can be there already. A keyword follows
+        // after DESC, ALTER, and an UPDATE as in "DO UPDATE SET" or "AFTER UPDATE ON".
         const tableTriggers =
-          /\b(FROM|JOIN|INTO|UPDATE|TABLE|DESC|DESCRIBE|TRUNCATE|ALTER|REFERENCES)\s+[\w$\u0080-\uffff]*$/i;
+          /\b(FROM|JOIN|INTO|(?<!\b(DO|ON|OF|AFTER|BEFORE)\s+)UPDATE|TABLE|DESCRIBE|TRUNCATE|REFERENCES)\s+[\w$\u0080-\uffff]*$/i;
         if (tableTriggers.test(textUntilPosition)) {
           const tables = Array.isArray(window._sqlAllTables)
             ? window._sqlAllTables

@@ -157,6 +157,19 @@ test('tables are suggested after a word like FROM, also when the first letters a
   assert.deepEqual(suggest('SELECT * FROM authors '), []);
 });
 
+test('no table is suggested where only a keyword can follow, so Enter can\'t write one there', async t => {
+  const { win, suggest } = await startEditor(t, 'null');
+  win._sqlAllTables = ['line_items', 'sessions', 'onboarding', 'tags'];
+  for (const [text, letters] of [
+    ['SELECT * FROM books ORDER BY id DESC', 'li'], ['ALTER', 'ta'], ['INSERT INTO books VALUES (1) ON CONFLICT DO UPDATE', 'se'],
+    ['CREATE TRIGGER a AFTER UPDATE', 'on'], ['CREATE TRIGGER a BEFORE UPDATE', 'on'], ['CREATE TRIGGER a INSTEAD OF UPDATE', 'on'],
+    ['CREATE TABLE a(b REFERENCES c ON UPDATE', 'se'],
+  ]) {
+    for (const end of [' ', '\n', ` ${letters}`, `\n${letters}`, `\n  ${letters}`]) { assert.deepEqual(suggest(text + end), [], text + end); }
+  }
+  for (const text of ['UPDATE ', 'SELECT 1; UPDATE se', 'ALTER TABLE ta', 'SELECT * FROM a_do UPDATE se']) { assert.equal(suggest(text).length, 4, text); }
+});
+
 test('a suggestion takes the place of the letters that are there, also in a name with "$"', async t => {
   const { win, take, wordPattern } = await startEditor(t, 'null');
   win._sqlAllTables = ['authors', 'größen', 'a$b'];
