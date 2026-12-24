@@ -565,25 +565,6 @@ WHERE column1 = 'value';`;
     }
   }
 
-  // When query is executed, show results in modal
-  executeQuery() {
-    if (!this.editor) {
-      return;
-    }
-    const query = this.editor.getValue();
-    if (!query.trim()) {
-      return;
-    }
-    if (window.executeQuery) {
-      // Instead of dispatching event, call VS Code API or backend as before
-      window.executeQuery(query);
-    } else {
-      // Fallback: dispatch event, but modal will be used for results
-      const event = new CustomEvent("executeQuery", { detail: { query } });
-      document.dispatchEvent(event);
-    }
-  }
-
   getValue() {
     return this.editor ? this.editor.getValue() : "";
   }
@@ -598,55 +579,14 @@ WHERE column1 = 'value';`;
 // Export for use in other modules
 window.QueryEditor = QueryEditor;
 
-// Add global executeQuery function for backward compatibility
-window.executeQuery = function (query) {
-  if (window.queryEditor && window.queryEditor.executeQuery) {
-    // If we have a custom query, set it first
-    if (query && typeof query === "string") {
-      window.queryEditor.setValue(query);
-    }
-    window.queryEditor.executeQuery();
-  } else {
-    // Fallback to the original handleExecuteQuery
-    if (typeof handleExecuteQuery === "function") {
-      handleExecuteQuery();
-    }
-  }
-};
-
 // Function to connect existing query buttons to the enhanced editor
+// (events.js runs the query for the Execute button and for Ctrl+Enter)
 function connectQueryButtons() {
   if (window.debug) {
     window.debug.debug(
       "QueryEditor",
       "Connecting query buttons to enhanced editor..."
     );
-  }
-
-  // Execute button
-  const executeBtn = document.getElementById("execute-query");
-  if (executeBtn) {
-    executeBtn.addEventListener("click", () => {
-      if (window.debug) {
-        window.debug.debug("QueryEditor", "Execute button clicked");
-      }
-      if (window.queryEditor && window.queryEditor.executeQuery) {
-        window.queryEditor.executeQuery();
-      } else {
-        if (window.debug) {
-          window.debug.warn(
-            "QueryEditor",
-            "Enhanced query editor not available, using fallback"
-          );
-        }
-        if (typeof handleExecuteQuery === "function") {
-          handleExecuteQuery();
-        }
-      }
-    });
-    if (window.debug) {
-      window.debug.debug("QueryEditor", "Execute button connected");
-    }
   }
 
   // Clear button
