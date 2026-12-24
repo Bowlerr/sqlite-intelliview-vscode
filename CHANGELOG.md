@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- The Schema, Query, Data, and ER Diagram tabs now stay in reach in a narrow editor. They move closer together and then take two rows. Before, the ER Diagram tab could end up outside the page, where it could not be clicked. A wide list of tables now gives way so that the tabs keep some room.
+- High contrast themes now show which tab is active, and give the Generate ER Diagram, Retry, and Try Again buttons a visible edge.
 - Text typed in a cell is now saved to the table it was typed in, even if you open another table or close the tab without pressing Enter. Before, it could be saved to the row with the same key in the other table, or be lost. The message about an invalid escape now also says that the cell was not saved.
 - Text typed in a cell is now saved in full if you double-click another cell of the same table without pressing Enter. Before, it could be lost, the second cell might not open, or only the first letters typed there were saved, because the table was drawn again after the first save. A change to the file by another program no longer interrupts an open cell either.
 - Saving a cell no longer replaces a newer value that another program or a trigger wrote there after the cell was read. The cell stays open and a message says so. The newer value appears when you cancel the edit. As before, what another program writes within about a second before you save can still be lost.
