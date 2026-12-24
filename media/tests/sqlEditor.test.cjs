@@ -9,6 +9,10 @@ const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const shippedWorker = read('monaco-editor/vs/base/worker/workerMain.js');
 const shippedMonaco = read('monaco-editor/vs/editor/editor.main.js');
 
+// Monaco's own pattern for a word: a number, or everything between these characters
+const separators = JSON.parse(shippedMonaco.match(/USUAL_WORD_SEPARATORS=("(?:[^"\\]|\\.)+")/)[1]);
+const monacoWord = new RegExp(`(-?\\d*\\.\\d\\w*)|([^${separators.replace(/./g, '\\$&')}\\s]+)`, 'g');
+
 // VS Code doesn't answer file requests from a worker in a webview, so a worker here can't load any.
 const noFiles = () => { throw new Error('a worker in a webview gets no files'); };
 
@@ -48,7 +52,7 @@ async function startEditor(t, workerCode, { themeKind = 'vscode-dark', themeColo
   };
 
   const askForWorker = () => win.MonacoEnvironment.getWorker('workerMain.js', 'editorWorkerService');
-  const editor = { suggesting: [], commands: {}, changes: [] };
+  const editor = { suggesting: [], wordPattern: monacoWord, commands: {}, changes: [] };
   const monaco = {
     editor: {
       defineTheme(_name, theme) { editor.theme = theme; }, setTheme() {},
@@ -60,6 +64,7 @@ async function startEditor(t, workerCode, { themeKind = 'vscode-dark', themeColo
       },
     },
     languages: {
+      setLanguageConfiguration(_language, { wordPattern }) { editor.wordPattern = wordPattern; },
       registerCompletionItemProvider(_language, provider) { editor.suggesting.push(provider); },
       CompletionItemKind: { Struct: 'table', Field: 'column' }, CompletionItemInsertTextRule: {},
     },
@@ -67,11 +72,17 @@ async function startEditor(t, workerCode, { themeKind = 'vscode-dark', themeColo
   win.require = Object.assign((_modules, loaded) => { win.monaco = monaco; loaded(); }, { config() {} });
   win.eval(read('query-editor-enhanced.js'));
   await new win.QueryEditor().init();
-  /** The names of tables and columns that the page offers at the end of a text. Monaco picks the ones that fit. */
-  const suggest = text => editor.suggesting
+  const offered = text => editor.suggesting
     .flatMap(provider => [...provider.provideCompletionItems({ getValueInRange: () => text }, {}).suggestions])
-    .filter(({ kind }) => kind === 'table' || kind === 'column').map(({ kind, label }) => `${kind} ${label}`);
-  return { ...editor, win, askForWorker, suggest, copies: () => blobs.size };
+    .filter(({ kind }) => kind === 'table' || kind === 'column');
+  /** The names of tables and columns that the page offers at the end of a text. Monaco picks the ones that fit. */
+  const suggest = text => offered(text).map(({ kind, label }) => `${kind} ${label}`);
+  /** The text after taking a suggestion, which Monaco writes over the word before the cursor. */
+  const take = (text, name) => {
+    const word = [...text.matchAll(editor.wordPattern)].find(match => match.index + match[0].length === text.length)?.[0] ?? '';
+    return text.slice(0, text.length - word.length) + offered(text).find(({ label }) => label === name).insertText;
+  };
+  return { ...editor, win, askForWorker, suggest, take, copies: () => blobs.size };
 }
 
 /** Speaks to a worker as Monaco's page side does, and returns a function that calls one of its methods. */
@@ -141,6 +152,18 @@ test('tables are suggested after a word like FROM, also when the first letters a
     assert.deepEqual(suggest(text), ['column name'], text);
   }
   assert.deepEqual(suggest('SELECT * FROM authors '), []);
+});
+
+test('a suggestion takes the place of the letters that are there, also in a name with "$"', async t => {
+  const { win, take, wordPattern } = await startEditor(t, 'null');
+  win._sqlAllTables = ['authors', 'größen', 'a$b'];
+  for (const [letters, name] of [['', 'authors'], ['au', 'authors'], ['grö', 'größen'], ['a$', 'a$b'], ['a$b', 'a$b']]) {
+    assert.equal(take(`SELECT * FROM ${letters}`, name), `SELECT * FROM ${name}`);
+  }
+  // Other than that, a word is what it was.
+  for (const text of ['-1.5', 'ö', '\u00a0', ...Array.from({ length: 128 }, (_, code) => String.fromCharCode(code))]) {
+    assert.equal(text.match(wordPattern)?.[0], text === '$' ? '$' : text.match(monacoWord)?.[0], JSON.stringify(text));
+  }
 });
 
 test('characters that can break a query are marked, but not the letters of a text in quotes', async t => {

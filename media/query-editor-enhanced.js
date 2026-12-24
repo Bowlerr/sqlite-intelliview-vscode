@@ -456,7 +456,14 @@ WHERE column1 = 'value';`;
 
   /** Change what Monaco does by default where it doesn't fit this page. */
   adaptMonacoToPage() {
-    const { editor } = window.monaco;
+    const { editor, languages } = window.monaco;
+
+    // In SQLite, a name can contain "$". Monaco would end the word there and
+    // write a suggestion for "a$" behind these letters instead of over them.
+    // This is Monaco's own pattern for a word, with "$" allowed.
+    languages.setLanguageConfiguration("sql", {
+      wordPattern: /(-?\d*\.\d\w*)|([^\s`~!@#%^&*()\-=+[{\]}\\|;:'",.<>/?]+)/g,
+    });
 
     // Above a text with over 1000 marked characters, Monaco shows a button that
     // stops the marking. It would only change a setting that nothing reads.
