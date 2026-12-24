@@ -141,6 +141,14 @@ test('a row keeps its height while one of its cells is open, so that the rows be
   assert.equal(visible(text), false);
   assert.deepEqual([layoutOf(text), style(cell(5)).padding], before);
   assert.equal(style(cell(5).querySelector('.cell-editing-controls')).position, 'absolute');
+
+  // JSDOM doesn't know that padding-block sets a padding. Of a border between two cells, each has half in it.
+  const edge = (selector, padding, border) => {
+    const { style } = Array.from(win.document.styleSheets[0].cssRules).find(rule => rule.selectorText?.replace(/\s+/g, ' ') === selector);
+    return parseFloat(style.getPropertyValue(padding)) + parseFloat(style.getPropertyValue(border)) / 2;
+  };
+  const closed = edge('.data-table th, .data-table td', 'padding', 'border-bottom'), open = edge('.data-table .data-cell.editing', 'padding-block', 'border');
+  assert.ok(open === closed, `${open}px around the text of an open cell, ${closed}px around that of a closed one`);
 });
 
 test('the editor of a cell stays inside the cell after its column was pinned and unpinned', t => {

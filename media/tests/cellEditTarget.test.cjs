@@ -1104,6 +1104,61 @@ test('refreshing the table shows its current rows once the cell with refused tex
   assert.deepEqual(page.shown(), ['first', 'first 1', 'changed by another program']);
 });
 
+test('a cell of a long table is brought into view again if the rows that are drawn there move it away', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('long');
+  await page.drawnTwice();
+  await page.doubleClick(5);
+  // JSDOM has no layout. The first two times, the rows drawn there are higher than expected and move the cell on.
+  const box = page.panel.querySelector('.table-scroll-container'), places = [100, 150].map(row => (row - 1) * page.window.TABLE_ROW_HEIGHT_DEFAULT);
+  let times = 0;
+  page.window.Element.prototype.scrollIntoView = () => { times++; box.scrollTop = places.shift() ?? box.scrollTop; };
+  page.goToText().dispatchEvent(new page.window.InputEvent('beforeinput', { bubbles: true }));
+  assert.equal(times, 3, 'until the cell stays where it is');
+  assert.deepEqual([page.drawn()[0], page.drawn().includes(150)], [5, true]);
+
+  page.window.Element.prototype.scrollIntoView = () => { times++; box.scrollTop++; };
+  page.goToText().dispatchEvent(new page.window.InputEvent('beforeinput', { bubbles: true }));
+  assert.ok(times < 20, 'but not without an end');
+});
+
+test('a row that is hidden while its cell is saved keeps its own height', async t => {
+  // In JSDOM every row has the height 0, like a row in a browser whose tab of the page is not open.
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1, 0, 'id');
+  page.type('2'); // refused, because row 2 has this key, so the rows are not read again
+  await page.doubleClick(2);
+  page.type('typed');
+  await page.press('Enter');
+  assert.deepEqual(page.editors(), [[1, '2']]);
+  assert.deepEqual(page.shown(), ['first', 'first 1', 'typed']);
+  const { style } = page.panel.querySelector('tr[data-row-index="1"]');
+  assert.deepEqual([style.height, style.getPropertyValue('--cell-visible-lines')], ['', '1']);
+});
+
+test('refreshing the table keeps its page and its place, also with an open cell', async t => {
+  const page = await openDatabase(t);
+  page.extension.pageSize = 100;
+  page.openFromSidebar('long');
+  page.panel.querySelector('[data-action="next"]').click();
+  const box = () => page.panel.querySelector('.table-scroll-container');
+  const place = () => { const { page: number, pageSize, scrollTop } = page.window.getTabViewState('long'); return [number, pageSize, scrollTop]; };
+  await page.drawnTwice();
+  box().scrollTop = 700;
+  refresh(page);
+  assert.deepEqual(place(), [2, 100, 700]);
+
+  await page.doubleClick(110);
+  page.type('typed');
+  box().scrollTop = 800;
+  refresh(page);
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+  assert.equal(page.tables.long[110], 'typed');
+  assert.deepEqual(place(), [2, 100, 800]);
+});
+
 test('refreshing another tab of the page does not ask to finish an edit', async t => {
   const page = await openDatabase(t);
   page.openFromSidebar('first');

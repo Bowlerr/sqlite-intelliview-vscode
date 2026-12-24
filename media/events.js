@@ -319,17 +319,10 @@ function refreshDatabaseView(options = {}) {
     typeof tableName === "string" &&
     tableName &&
     !tableName.startsWith("Results (") &&
-    typeof window.selectTable === "function"
+    typeof window.openTableTab === "function"
   ) {
-    const page =
-      typeof state.currentPage === "number" && state.currentPage > 0
-        ? state.currentPage
-        : 1;
-    const pageSize =
-      typeof state.pageSize === "number" && state.pageSize > 0
-        ? state.pageSize
-        : 100;
-    window.selectTable(tableName, page, pageSize);
+    // Without a page: the table keeps its page and its place. With one, it would start at the top.
+    window.openTableTab(tableName);
 
     // The rows wait until an open cell is saved or cancelled. That cell can be out of view.
     const wrapper = document.querySelector("#data-panel.active .enhanced-table-wrapper");
@@ -3141,7 +3134,16 @@ function initializeTableEvents(tableWrapper) {
  * the caret, maybe under a pinned column. For a paste or cut by the page, it does nothing.
  */
 function showOpenCell(input) {
-  input.closest(".data-cell.editing")?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+  const cell = input.closest(".data-cell.editing");
+  const vs = cell?.closest(".enhanced-table-wrapper").__virtualTableState;
+  // A long table draws other rows then. If they are higher or lower than it expected, they move the
+  // cell out of view again. Each time it comes closer, so a few times are enough.
+  for (let tries = 0; cell && tries < 10; tries++) {
+    const before = vs?.scrollContainer.scrollTop;
+    cell.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    if (!vs || vs.scrollContainer.scrollTop === before) return;
+    virtualRender(vs, { force: false });
+  }
 }
 
 /**
@@ -3532,8 +3534,11 @@ function handleCellUpdateSuccess(message) {
       // a double-click. The rows that are read after each save get their own height again.
       const row = cell.closest("tr");
       const height = row.offsetHeight;
-      row.style.height = `${height}px`;
-      updateRowMultilineForRow(row, height);
+      // A row that is hidden, by another tab or a search, has no height.
+      if (height) {
+        row.style.height = `${height}px`;
+        updateRowMultilineForRow(row, height);
+      }
       setCellContentValue(cellContent, newValue);
     }
 
