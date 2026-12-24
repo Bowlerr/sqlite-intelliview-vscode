@@ -140,7 +140,7 @@ const MULTILINE_ROW_HEIGHT =
   CELL_VERTICAL_PADDING + CELL_LINE_HEIGHT * MULTILINE_VISIBLE_LINES;
 
 function escapeHtmlFast(value) {
-  return String(value).replace(/[&<>"']/g, (ch) => {
+  return String(value).replace(/[&<>"'\r]/g, (ch) => {
     switch (ch) {
       case "&":
         return "&amp;";
@@ -152,6 +152,8 @@ function escapeHtmlFast(value) {
         return "&quot;";
       case "'":
         return "&#39;";
+      case "\r":
+        return "&#13;"; // HTML reads a plain carriage return as a line feed.
       default:
         return ch;
     }
@@ -387,17 +389,14 @@ function updateRowMultilineForTable(table) {
   });
 }
 
-function shouldVirtualizeTable(pageRowCount, columnCount, tableName, options) {
+function shouldVirtualizeTable(pageRowCount, columnCount, options) {
   if (
     !Array.isArray(options?.virtualizeAllowList) &&
     options?.virtualizeAllowList
   ) {
     // ignore invalid allow list
   }
-  if (tableName === "schema") {
-    return false;
-  }
-  if (options && options.virtualize === false) {
+  if (options && (options.isSchemaTable || options.virtualize === false)) {
     return false;
   }
   if (options && options.virtualize === true) {
@@ -425,6 +424,7 @@ function createDataTable(data, columns, tableName = "", options = {}) {
     totalRows = undefined,
     foreignKeys = [], // Add foreign keys to options
     isQueryResult = false, // Whether this is a query result
+    isSchemaTable = false, // The Schema view's own table. It has no name, because a user's table can have any.
     query = null, // Original SQL query for result tabs
     allowEditing = null, // Override editing permission
     allowDeletion = undefined, // Separate from cell editing for virtual tables
@@ -458,12 +458,11 @@ function createDataTable(data, columns, tableName = "", options = {}) {
     ? generateTableId(tableName)
     : `table-${tableName || "query"}-${Date.now()}`;
 
-  // Schema metadata has no paging controls and must always remain complete.
-  const isSchemaTable = tableName === "schema";
   const resultMetadata = isQueryResult && window._resultCache instanceof Map
     ? window._resultCache.get(tableName) : null;
   const savedResultView = resultMetadata && typeof window.getTabViewState === "function"
     ? window.getTabViewState(tableName) : null;
+  // Schema metadata has no paging controls and must always remain complete.
   const maximum = isSchemaTable ? 0 : normalizeTablePageLimit(options.maxTablePageSize ?? PAGINATION_CONFIG.maxTablePageSize);
   const pageSize = isSchemaTable ? Math.max(1, data.length) : effectiveTablePageSize(savedResultView?.pageSize ?? requestedPageSize, maximum);
   const requestedPage = positivePageInteger(savedResultView?.page ?? options.currentPage ?? page) || 1;
@@ -529,7 +528,6 @@ function createDataTable(data, columns, tableName = "", options = {}) {
   const virtualize = shouldVirtualizeTable(
     Array.isArray(pageData) ? pageData.length : 0,
     Array.isArray(columns) ? columns.length : 0,
-    tableName,
     options
   );
 

@@ -248,7 +248,7 @@ class DiagramManager {
             <div class="error-state">
                 <div class="error-icon">⚠️</div>
                 <div class="error-title">Diagram Error</div>
-                <div class="error-message">${message}</div>
+                <div class="error-message">${escapeHtmlFast(message)}</div>
                 <div class="error-actions">
                     <button class="retry-button">Retry</button>
                 </div>
@@ -486,7 +486,7 @@ function showDiagramError(message) {
             <div class="error-state">
                 <div class="error-icon">⚠️</div>
                 <div class="error-title">Error Generating Diagram</div>
-                <div class="error-message">${message}</div>
+                <div class="error-message">${escapeHtmlFast(message)}</div>
                 <div class="error-actions">
                     <button id="retry-diagram-btn" class="retry-button">Try Again</button>
                 </div>

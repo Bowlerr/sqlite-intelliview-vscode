@@ -132,15 +132,6 @@ function handleContextMenu(e) {
     return;
   }
 
-  // Don't show context menu on schema tables (read-only), but allow for query results
-  const table = cell.closest(".data-table");
-  const tableId = table?.id;
-
-  if (tableId && tableId.includes("schema")) {
-    // Allow default context menu for schema tables only
-    return;
-  }
-
   showContextMenuForCell(e, /** @type {HTMLTableCellElement} */ (cell));
 }
 
@@ -155,10 +146,8 @@ function showContextMenuForCell(e, cell) {
     return;
   }
 
-  // Don't show context menu on schema tables (read-only), but allow for query results
-  const table = cell.closest(".data-table");
-  const tableId = table?.id;
-  if (tableId && tableId.includes("schema")) {
+  // Don't show context menu on the Schema view (read-only), but allow for query results
+  if (cell.closest("#schema-content")) {
     return;
   }
 
@@ -191,18 +180,13 @@ function showContextMenuAt(x, y) {
   const isForeignKeyCell =
     currentCell && currentCell.classList.contains("fk-cell");
 
-  // Check if current table is a query result (read-only)
-  const table = currentCell?.closest(".data-table");
-  const tableId = table?.id;
-  const isQueryResultTable = tableId && tableId.includes("query");
-
   // Show/hide delete-row option for read-only tables
   const deleteMenuItem = contextMenu.querySelector(
     '[data-action="delete-row"]'
   );
   if (deleteMenuItem) {
     const wrapper = currentCell?.closest(".enhanced-table-wrapper");
-    if (isQueryResultTable || !tableAllowsRowDeletion(wrapper) || wrapper.dataset.deletePending ||
+    if (!tableAllowsRowDeletion(wrapper) || wrapper.dataset.deletePending ||
         getContextDataRowIndex(currentRow) === null) {
       deleteMenuItem.style.display = "none";
     } else {

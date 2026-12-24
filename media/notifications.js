@@ -63,6 +63,10 @@ function showNotification(message, type = "info", duration = 5000) {
   notification.style.zIndex = "2000";
   notification.setAttribute("role", "alert");
   notification.setAttribute("aria-live", "polite");
+  if (typeof message === "string") {
+    // Text can have any length. The two help messages keep their own size.
+    notification.classList.add("notification-text");
+  }
 
   // Add close button
   const closeBtn = document.createElement("button");
