@@ -359,8 +359,12 @@ WHERE column1 = 'value';`;
             // Monaco places its pop-ups by the size of the whole page, but the
             // panel cuts off what sticks out of it. Fixed ones are not cut off.
             fixedOverflowWidgets: true,
+            // Monaco puts a box around characters that are invisible or look like
+            // others, because they break a query. In quotes, they are just text.
+            unicodeHighlight: { includeStrings: false },
             readOnly: false,
           });
+          this.adaptMonacoToPage();
           this.registerSQLCompletions();
           this.registerSQLSnippets();
           this.registerDynamicCompletions();
@@ -447,6 +451,23 @@ WHERE column1 = 'value';`;
         );
       }
       throw new Error("Monaco Editor require function not available");
+    }
+  }
+
+  /** Change what Monaco does by default where it doesn't fit this page. */
+  adaptMonacoToPage() {
+    const { editor } = window.monaco;
+
+    // Above a text with over 1000 marked characters, Monaco shows a button that
+    // stops the marking. It would only change a setting that nothing reads.
+    for (const kind of ["Ambiguous", "Invisible"]) {
+      editor.registerCommand(
+        `editor.action.unicodeHighlight.disableHighlightingOf${kind}Characters`,
+        () => {
+          const option = `${kind.toLowerCase()}Characters`;
+          this.editor.updateOptions({ unicodeHighlight: { [option]: false } });
+        }
+      );
     }
   }
 

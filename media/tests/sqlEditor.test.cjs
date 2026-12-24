@@ -7,6 +7,7 @@ const { JSDOM } = require('jsdom');
 
 const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const shippedWorker = read('monaco-editor/vs/base/worker/workerMain.js');
+const shippedMonaco = read('monaco-editor/vs/editor/editor.main.js');
 
 // VS Code doesn't answer file requests from a worker in a webview, so a worker here can't load any.
 const noFiles = () => { throw new Error('a worker in a webview gets no files'); };
@@ -47,14 +48,15 @@ async function startEditor(t, workerCode, { themeKind = 'vscode-dark', themeColo
   };
 
   const askForWorker = () => win.MonacoEnvironment.getWorker('workerMain.js', 'editorWorkerService');
-  const editor = { suggesting: [] };
+  const editor = { suggesting: [], commands: {}, changes: [] };
   const monaco = {
     editor: {
       defineTheme(_name, theme) { editor.theme = theme; }, setTheme() {},
+      registerCommand(id, run) { editor.commands[id] = run; },
       create(_container, options) {
         editor.options = options;
         try { editor.worker = askForWorker(); } catch (error) { editor.workerError = error; }
-        return {};
+        return { updateOptions(change) { editor.changes.push(structuredClone(change)); } };
       },
     },
     languages: {
@@ -140,6 +142,22 @@ test('tables are suggested after a word like FROM, also when the first letters a
   }
   assert.deepEqual(suggest('SELECT * FROM authors '), []);
 });
+
+test('characters that can break a query are marked, but not the letters of a text in quotes', async t => {
+  const { options } = await startEditor(t, 'null');
+  // Monaco itself marks characters that are invisible or look like others.
+  assert.deepEqual(structuredClone(options.unicodeHighlight), { includeStrings: false });
+});
+
+for (const kind of ['Ambiguous', 'Invisible']) {
+  test(`the button above a text with very many marked characters stops the marking (${kind.toLowerCase()})`, async t => {
+    const { commands, changes } = await startEditor(t, 'null');
+    const id = `editor.action.unicodeHighlight.disableHighlightingOf${kind}Characters`;
+    assert.ok(shippedMonaco.includes(`"${id}"`), 'the button runs this command of Monaco');
+    commands[id]();
+    assert.deepEqual(changes, [{ unicodeHighlight: { [`${kind.toLowerCase()}Characters`]: false } }]);
+  });
+}
 
 test('the editor\'s pop-ups may reach over the edge of the panel, which would cut them off', async t => {
   const { options } = await startEditor(t, 'null');

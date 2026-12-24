@@ -9,7 +9,7 @@
 ### Fixed
 
 - Suggestions in the SQL editor now show their icons. They were empty squares, because the page did not allow the editor's own icon font.
-- The SQL editor now marks characters that are invisible or easy to confuse, such as a non-breaking space copied from a web page. This needs a web worker, which could never start inside VS Code. The page also logged an error 30 seconds after a database was opened.
+- The SQL editor now marks characters outside quoted text that are invisible or easy to confuse, such as a non-breaking space copied from a web page. This needs a web worker, which could never start inside VS Code. The page also logged an error 30 seconds after a database was opened.
 - The suggestions in the SQL editor and the box with details beside them are now shown in full. The edge of the panel cut them off, in a narrow editor so far that the names could not be read. The text in the box also sat too low.
 - The SQL editor now shows partly transparent colors of the theme. They were bright red, such as the border of the suggestions in most themes and selected text in Monokai. The text of the suggestions has the colors of the theme now, too.
 - The SQL editor can now be read in the light high contrast theme. It had the colors for a black background, so numbers were white on white.
