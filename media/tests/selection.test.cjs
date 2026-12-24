@@ -278,6 +278,17 @@ test('read-only tables cannot delete and real delta messages invalidate destruct
   assert.equal(messages.length, 1);
 });
 
+test('rows that were on their way during a deletion do not stay on screen', t => {
+  const { win, wrapper, messages } = fixture(t);
+  const redrawn = wrapper.cloneNode(true);
+  win.toggleRowSelection(wrapper, 0);
+  win.deleteSelectedRows(wrapper);
+  confirm(win);
+  wrapper.replaceWith(redrawn);
+  win.handleRowsDeletionResult({ ...messages[0], changes: 1 }, true);
+  assert.deepEqual(messages.map(({ type, tableName }) => [type, tableName]), [['deleteRows', 'people'], ['getTableData', 'people']]);
+});
+
 test('late response to a detached table cannot refresh or mutate a different table', t => {
   const { win, wrapper, messages } = fixture(t);
   win.toggleRowSelection(wrapper, 0);

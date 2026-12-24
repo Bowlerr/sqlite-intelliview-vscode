@@ -272,6 +272,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                                 type: 'databaseReloaded',
                                 databasePath: document.uri.fsPath
                             });
+                            // The page of this editor asks for its rows itself.
+                            void this.refreshEditors(databasePath, webviewPanel);
                         });
                     return;
                 case 'executeQuery':

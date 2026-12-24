@@ -339,6 +339,15 @@ suite('Several editors of one database', function () {
         assert.deepStrictEqual(readNames(), ['edited', 'two']);
     });
 
+    test('a reload in one editor shows a change in the others too, even if nothing has reported it', async () => {
+        const [editor, other] = [await open(file()), await open(file())];
+        change("UPDATE people SET name = 'theirs' WHERE id = 2");
+        editor.send({ type: 'reloadDatabase' });
+        assert.deepStrictEqual(names(await other.answer('tableData')), ['one', 'theirs']);
+        reportChange();
+        assert.deepStrictEqual(names(await editor.showTable('people')), ['one', 'theirs']);
+    });
+
     test('editors that are closed while they are being refreshed leave no connection behind', async () => {
         const editors = [await open(file()), await open(file(), 'visits'), await open(file(), 'visits')];
         const connection = provider.findConnection(databasePath);
