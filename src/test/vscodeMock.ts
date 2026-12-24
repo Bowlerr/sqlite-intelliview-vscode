@@ -4,11 +4,13 @@ const moduleWithLoader = Module as unknown as {
     _load: (request: string, parent: unknown, isMain: boolean) => unknown;
 };
 const originalLoad = moduleWithLoader._load;
-/** One object for all modules, so that a test can replace a function to see what is shown. */
+// One object each for all modules, so that a test can replace a function, for example to see what is shown.
+const commands = { executeCommand: async () => undefined };
 const window = {
     showWarningMessage: () => undefined,
     showErrorMessage: () => undefined,
-    showInformationMessage: () => undefined
+    showInformationMessage: () => undefined,
+    tabGroups: {}
 };
 
 moduleWithLoader._load = function loadWithVscodeMock(request: string, parent: unknown, isMain: boolean): unknown {
@@ -20,9 +22,10 @@ moduleWithLoader._load = function loadWithVscodeMock(request: string, parent: un
                 })
             },
             window,
-            commands: { executeCommand: async () => undefined },
+            commands,
             EventEmitter: class { fire() { } },
             ThemeIcon: class { },
+            TabInputCustom: class { },
             TreeItem: class { },
             TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
             env: {

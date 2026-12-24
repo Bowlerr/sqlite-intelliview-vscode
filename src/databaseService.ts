@@ -9,6 +9,7 @@ import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase
 import { hasWalFiles, checkpointWalWithRetry, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
 import { normalizePageSize, normalizeTablePage, readRowLimitSettings, RowLimitReader } from './rowLimits';
 import { isSerializedIntegerIdentityValue, SerializedIntegerIdentityValue } from './integerIdentity';
+import { isUnencryptedDatabase } from './isUnencryptedDatabase';
 
 // For now, we'll use sql.js which works in both Node.js and browser environments
 // Later we can add native sqlite3 support for better performance
@@ -364,6 +365,11 @@ export class DatabaseService {
         return this.lastFileState;
     }
 
+    /** Whether the open database is encrypted in its file, or undefined if none is open */
+    get isEncrypted(): boolean | undefined {
+        return this.db ? this.currentEncryptionKey !== null : undefined;
+    }
+
     async openDatabase(databasePath: string, encryptionKey?: string): Promise<void> {
         // An edit can be waiting for this.
         await finishBeforeClosing(this.readDatabase(databasePath, encryptionKey));
@@ -388,6 +394,11 @@ export class DatabaseService {
             if (!fs.existsSync(databasePath)) {
                 throw new Error(`Database file not found: ${databasePath}`);
             }
+
+            // Another program may have decrypted the file since its key was entered, or may replace it at any time.
+            const enteredKey = encryptionKey;
+            const neededKey = () => isUnencryptedDatabase(databasePath) ? undefined : enteredKey;
+            encryptionKey = neededKey();
 
             // Check for WAL mode and checkpoint if needed
             const walFilesPresent = await hasWalFiles(databasePath);
@@ -440,6 +451,11 @@ export class DatabaseService {
             // Taken before reading, so that a change made while reading counts as new.
             this.lastFileState = readDatabaseFileState(databasePath);
 
+            if (neededKey() !== encryptionKey) {
+                // The file was replaced meanwhile. The new one may have a -wal file of its own, which needs the other program.
+                await this.readDatabase(databasePath, enteredKey);
+                return;
+            }
             // If encryption key is provided, try to decrypt the database
             if (encryptionKey) {
                 ({ data: dataToLoad, settings: encryptedFileSettings } = await this.decryptDatabase(databasePath, encryptionKey));
