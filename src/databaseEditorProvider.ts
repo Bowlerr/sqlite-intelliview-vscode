@@ -440,7 +440,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                                                 <div class="empty-state-icon">📈</div>
                                                 <div class="empty-state-title">Generate ER Diagram</div>
                                                 <div class="empty-state-description">Click "Generate ER Diagram" to visualize the database relationships and structure with D3.js interactive diagrams.</div>
-                                                <button id="generate-diagram" class="primary-button" onclick="window.requestERDiagram && window.requestERDiagram()">Generate ER Diagram</button>
+                                                <button id="generate-diagram" class="primary-button">Generate ER Diagram</button>
                                             </div>
                                         </div>
                                     </div>

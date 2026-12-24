@@ -1521,22 +1521,6 @@ function handleERDiagram(message) {
       addDebugMessage(`Error details: ${message.error || "Unknown error"}`);
     }
 
-    // Update connection state if it's a connection error
-    if (
-      message.error &&
-      (message.error.includes("database is locked") ||
-        message.error.includes("file is not a database") ||
-        message.error.includes("file is encrypted") ||
-        message.error.includes("decrypt"))
-    ) {
-      if (typeof updateState !== "undefined") {
-        updateState({
-          isConnected: false,
-          connectionError: message.error,
-        });
-      }
-    }
-
     // Show error instead of loading
     if (typeof showDiagramError !== "undefined") {
       showDiagramError(message.error || "Unknown error");
