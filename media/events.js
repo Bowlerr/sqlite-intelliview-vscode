@@ -2856,7 +2856,8 @@ function initializeTableEvents(tableWrapper) {
           val !== Number(wrapper.getAttribute("data-current-page")) &&
           typeof window.updateTablePage === "function"
         ) {
-          window.updateTablePage(wrapper, val);
+          // The click that has left the box gives the focus to its target first.
+          setTimeout(() => window.updateTablePage(wrapper, val), 0);
         } else {
           // No other page is asked for. Loading this one again would undo the click that
           // has left the box, so do it only if rows have waited for the box.

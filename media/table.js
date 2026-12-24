@@ -2376,10 +2376,14 @@ function openCellInputs(wrapper) {
 /** Say that an open cell has to be saved or cancelled first, and go there. */
 function askToFinishEditing(wrapper, message) {
   const open = openCellInputs(wrapper);
+  const focused = document.activeElement;
+  // The user can be typing in another open cell than the first one.
   // A row that a search hides must stay hidden, or it could be selected and deleted with the rows found.
-  const input = open.find((candidate) => candidate.closest("tr").style.display !== "none");
+  const input = open.find((candidate) => candidate === focused) ||
+    open.find((candidate) => candidate.closest("tr").style.display !== "none");
   if (typeof showError === "function") showError(open.length && !input ? `${message} The search hides the open cell.` : message);
-  if (!input) return;
+  // Reloading a large database can end while the user is typing in the search box or in another part of VS Code.
+  if (!input || !document.hasFocus() || focused.matches(".search-input")) return;
   input.focus({ preventScroll: true });
   showOpenCell(input);
 }

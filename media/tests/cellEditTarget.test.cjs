@@ -85,6 +85,7 @@ async function openDatabase(t, moreTables = {}) {
     load(lastLoaded.tableName, true, lastLoaded.page);
   };
   win.debug = { debug() {}, info() {}, warn() {}, error() {} };
+  win.document.hasFocus = () => true; // JSDOM says no while no element has the focus
   // JSDOM has no layout and no scrolling, so the tests see only which cells the page brings into view.
   const broughtIntoView = [];
   win.Element.prototype.scrollIntoView = function () { broughtIntoView.push(this); };
@@ -1085,6 +1086,46 @@ for (const [what, act] of Object.entries({
     assert.deepEqual(page.editors(), []);
   });
 }
+
+// The user can have gone on typing elsewhere, above all while a large database was reloaded.
+const reloaded = page => page.window.handleExtensionMessage({ data: { type: 'databaseReloaded' } });
+for (const [what, act] of Object.entries({ 'refreshing the table': refresh, 'the end of a reload': reloaded })) {
+  for (const [where, { go, rest = 'ing on', check }] of Object.entries({
+    'another open cell': { go: async page => { await page.doubleClick(7); page.type('typ'); }, check: page => assert.deepEqual(page.editors(), [[5, 'refused'], [7, 'typing on']]) },
+    'the search box': { go: async page => { page.searchBox().focus(); page.type('l'); }, rest: 'ong', check: page => assert.equal(page.searchBox().value, 'long') },
+  })) {
+    test(`${what} leaves the focus in ${where} while the user is typing there`, async t => {
+      const page = await openDatabase(t);
+      page.openFromSidebar('long');
+      await page.drawnTwice();
+      page.extension.refuses = REFUSAL;
+      await page.doubleClick(5);
+      page.type('refused');
+      await page.leaveBy(() => {});
+      await go(page);
+      const { activeElement } = page.window.document;
+      act(page);
+      assert.equal(page.messages().at(-1), 'Save or cancel the cell edit to see the current rows.');
+      assert.equal(page.window.document.activeElement, activeElement);
+      page.type(rest);
+      check(page);
+    });
+  }
+}
+
+test('the end of a reload does not take the focus from another part of VS Code', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('long');
+  await page.drawnTwice();
+  page.extension.refuses = REFUSAL;
+  await page.doubleClick(5);
+  page.type('refused');
+  await page.leaveBy(() => {});
+  page.window.document.hasFocus = () => false;
+  reloaded(page);
+  assert.equal(page.window.document.activeElement, page.window.document.body);
+  assert.deepEqual(page.broughtIntoView, []);
+});
 
 test('refreshing the table shows its current rows once the cell with refused text is saved', async t => {
   const page = await openDatabase(t);
