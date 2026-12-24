@@ -212,10 +212,11 @@ test('Next preserves dirty edits until the blur save succeeds, without invalidat
   const snapshot = win.__tableDataStash.get(table.dataset.tableId);
   win.toggleRowSelection(table, 0);
   win.startCellEditing(cell);
+  await new Promise(resolve => setTimeout(resolve, 20));
   const input = cell.querySelector('.cell-input');
   input.value = 'unsaved\\nvalue';
   input.dispatchEvent(new win.Event('input', { bubbles: true }));
-  input.dispatchEvent(new win.FocusEvent('focusout', { bubbles: true }));
+  input.blur();
   table.querySelector('.pagination-btn[data-action="next"]').click();
   assert.equal(table.dataset.currentPage, '1');
   assert.equal(snapshot.identitiesInvalid, undefined);
@@ -313,6 +314,8 @@ test('an empty page can return to the first page when its count never arrives', 
 });
 
 const pause = () => new Promise(resolve => setTimeout(resolve, 20));
+/** Wait for something that takes longer on a busy computer. If it never happens, the test goes on and fails. */
+const until = async ready => { for (let i = 0; i < 100 && !ready(); i++) await pause(); };
 const automaticData = (overrides = {}) => ({ success: true, tableName: 'items', data: [[1, 'server'], [2, 'other']], columns: ['id', 'name'], page: 1, pageSize: 100, totalRows: 2, totalRowsKnown: true, editable: true, preserveEditing: true, rowIdentities: [1, 2].map(value => ({ kind: 'primaryKey', parts: [{ column: 'id', value }] })), ...overrides });
 
 test('automatic refresh preserves a dirty editor and its count, then cancel fetches one fresh snapshot', async t => {
@@ -386,6 +389,55 @@ test('a detached saving cell still defers automatic data until its pending reque
   assert.equal(messages.length, 2, 'with no connected editor left to retry, fetch a fresh snapshot');
   assert.equal(messages[1].type, 'getTableData');
 });
+
+test('an automatic refresh waits until the table is no longer being scrolled', async t => {
+  const { win, wrapper, messages, api } = fixture(t);
+  const original = wrapper();
+  const scroller = original.querySelector('.table-scroll-container');
+  await until(() => !scroller.hasAttribute('data-viewstate-restoring-scroll')); // the table goes to its last position first
+  scroller.dispatchEvent(new win.Event('scroll'));
+  api.handleTableData(automaticData());
+  assert.equal(wrapper(), original);
+  await until(() => messages.length);
+  assert.equal(original.dataset.scrolling, undefined, 'not before the scrolling is over');
+  assert.deepEqual(messages.map(({ type, page, pageSize }) => [type, page, pageSize]), [['getTableData', 1, 100]]);
+});
+
+test('rows that are read again do not show the top of a scrolled table first', t => {
+  const { win, wrapper, api } = fixture(t);
+  win.setTabViewState('items', { scrollTop: 500, scrollLeft: 40 });
+  api.handleTableData(automaticData());
+  const { scrollTop, scrollLeft } = wrapper().querySelector('.table-scroll-container');
+  assert.deepEqual([scrollTop, scrollLeft], [500, 40]);
+});
+
+for (const [name, find] of [['page number', ({ wrapper }) => wrapper().querySelector('.page-input')], ['custom page size', ({ custom }) => custom()]]) {
+  test(`a ${name} can be typed while an automatic refresh waits for it`, async t => {
+    const page = fixture(t);
+    const { win, wrapper, messages, key, api } = page;
+    const input = find(page);
+    input.focus();
+    input.value = '7';
+    api.handleTableData(automaticData());
+    assert.equal(win.document.activeElement, input);
+    key(input, 'Enter');
+    assert.deepEqual(messages.map(({ page, pageSize }) => [page, pageSize]), [name === 'page number' ? [7, 100] : [1, 7]]);
+    api.handleTableData(automaticData({ ...messages[0], data: [[1, 'fresh']], totalRows: 1000, preserveEditing: false }));
+    assert.equal(wrapper().querySelector('td[data-column="1"] .cell-content').textContent, 'fresh', 'the rows that were asked for do not wait');
+  });
+
+  test(`rows that waited for the ${name} are read again when nothing was typed in it`, async t => {
+    const page = fixture(t);
+    const { win, messages, api } = page;
+    const input = find(page);
+    input.focus();
+    input.value = '';
+    api.handleTableData(automaticData());
+    win.document.getElementById('outside').focus();
+    await pause();
+    assert.deepEqual(messages.map(({ type, page, pageSize }) => [type, page, pageSize]), [['getTableData', 1, 100]]);
+  });
+}
 
 test('table deletion capability is separate from editability and only omitted capability defaults to editable', t => {
   const { wrapper, api } = fixture(t, { editable: true });

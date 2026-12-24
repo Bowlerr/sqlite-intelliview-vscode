@@ -216,6 +216,21 @@ test('cancel, stale confirmations, and detached snapshots do not submit deletion
   assert.equal(messages.length, 0);
 });
 
+test('rows cannot be deleted while newer ones wait to be shown', t => {
+  const { win, wrapper, messages, errors } = fixture(t);
+  win.toggleRowSelection(wrapper, 0);
+  win.deleteSelectedRows(wrapper);
+  // A press on a cell can be the start of a double-click, so the newer rows wait.
+  wrapper.querySelector('.data-cell').dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true }));
+  win.handleExtensionMessage({ data: { type: 'tableData', success: true, tableName: 'people', preserveEditing: true,
+    columns: ['id', 'name'], data: [[2, 'changed elsewhere'], [1, 'Alice']] } });
+  confirm(win);
+  assert.deepEqual(errors, ['The table changed. Select the rows again before deleting.']);
+  win.deleteSelectedRows(wrapper);
+  assert.match(errors.at(-1), /^Row identities changed or are unavailable/);
+  assert.deepEqual(messages, []);
+});
+
 test('failed request unlocks the table and retains selection for an explicit retry', t => {
   const { win, wrapper, messages, errors } = fixture(t);
   win.toggleRowSelection(wrapper, 0);

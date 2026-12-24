@@ -8,7 +8,19 @@
 
 ### Fixed
 
+- The Schema, Query, Data, and ER Diagram tabs now stay in reach in a narrow editor. They move closer together and then take two rows. Before, the ER Diagram tab could end up outside the page, where it could not be clicked. A wide list of tables now gives way so that the tabs keep some room.
+- High contrast themes now show which tab is active, and give the Generate ER Diagram, Retry, and Try Again buttons a visible edge.
+- Text typed in a cell is now saved to the table it was typed in, even if you open another table or close the tab without pressing Enter. Before, it could be saved to the row with the same key in the other table, or be lost. The message about an invalid escape now also says that the cell was not saved.
+- Text typed in a cell is now saved in full if you double-click another cell of the same table without pressing Enter. Before, it could be lost, the second cell might not open, or only the first letters typed there were saved, because the table was drawn again after the first save. A change to the file by another program no longer interrupts an open cell either.
+- Saving a cell no longer replaces a newer value that another program or a trigger wrote there after the cell was read. The cell stays open and a message says so. The newer value appears when you cancel the edit. As before, what another program writes within about a second before you save can still be lost.
+- A cell whose text could not be saved now stays open when you double-click another cell, so you can still correct the text. Before, the cell closed and the text was lost.
+- After you change the key of a row, you can save another cell in that row right away. Before, this failed while the new key was still being saved, for example in a large database.
+- After you save a cell, the table or view on screen now shows the saved data. Before, one that you opened right after typing could keep its old values, because the cell was saved a moment later. The total number of rows in other tables is also right again when a trigger adds or removes rows, and text that could not be saved no longer stays on screen as if it were stored.
+- A query result that arrives while you type in a cell now waits in its own tab. Before, it closed the cell, and only the letters typed so far were saved.
+- When the rows are read again after a save or a change by another program, the search box, the page number and the custom page size keep the focus and what you typed. A table that you are scrolling no longer jumps, and a scrolled table no longer shows its first rows for a moment.
 - Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
+- The cancel button of a cell no longer saves the text. It did when it was pressed for longer than a moment, pressed near its right edge, or reached with the Tab key. Enter now works on the cancel and save buttons, and Escape cancels from them too. A cell also stays open when another window takes the focus only for an instant.
+- The message for a cell that could not be saved now says "Failed to update cell" once instead of three times, and always gives the whole reason.
 - Starting a cell edit no longer logs a `tables is not defined` error.
 - The ER diagram now shows its Zoom In, Zoom Out, Reset, Fit, and Export PNG buttons. They were always hidden and could not have worked. Fit centers the diagram in an editor of any width, and Export PNG saves the whole diagram in the colors of your theme.
 - The button under an ER diagram error now always tries again. Depending on the error, it did nothing or only repeated the message.
