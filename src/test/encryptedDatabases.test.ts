@@ -8,6 +8,7 @@ import initSqlJs = require('sql.js');
 import { DatabaseEditorProvider } from '../databaseEditorProvider';
 import { DatabaseService } from '../databaseService';
 import { activate, deactivate } from '../extension';
+import { getSqlite3CliInfo } from '../walUtils';
 import { isUnencryptedDatabase } from '../isUnencryptedDatabase';
 import { DatabaseSettings, decryptDatabase, encryptDatabase, finishSqlCipherWork, startSqlCipherWork } from '../sqlcipher';
 import { SqlCipherProgram, waitUntil } from './sqlcipherProgram';
@@ -179,13 +180,18 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
 
     test('opens and saves an unencrypted database without the key that came with it', async () => {
         fs.writeFileSync(databasePath, await createPlainDatabase());
-        // The changes that wait in this file are not for sqlcipher either.
-        fs.writeFileSync(`${databasePath}-wal`, 'changes');
+        // A change that waits in the -wal file is not for sqlcipher either.
+        const sqlite3 = await getSqlite3CliInfo();
+        assert.ok(sqlite3);
+        spawnSync(sqlite3.command, [databasePath], {
+            input: `.dbconfig no_ckpt_on_close on\nPRAGMA journal_mode = WAL;\nUPDATE people SET name = 'Eve' WHERE id = 2;\n`
+        });
+        assert.ok(fs.statSync(`${databasePath}-wal`).size > 0);
         await service.openDatabase(databasePath, KEY);
         await rename('Zoe');
         assert.strictEqual(program.runs, 0);
         assert.strictEqual(fs.readFileSync(databasePath).toString('latin1', 0, 15), 'SQLite format 3');
-        assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
+        assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Eve', 'Cleo']);
     });
 
     test('uses the key for an encrypted database whose first bytes are readable', async () => {
@@ -564,8 +570,10 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             closedEditor.send({ type: 'requestDatabaseInfo' });
             await closedEditor.waitFor('databaseInfo');
             closedEditor.close();
-            fs.writeFileSync(databasePath, await createPlainDatabase());
             const editor = await openEditor(closedEditor.provider);
+            editor.send({ type: 'requestDatabaseInfo', key: '' });
+            await editor.waitFor('error');
+            fs.writeFileSync(databasePath, await createPlainDatabase());
             editor.send({ type: 'requestDatabaseInfo', key: '' });
             await editor.waitFor('databaseInfo');
             assert.deepStrictEqual(shownWarnings, ['people.db is no longer encrypted. Edits are saved unencrypted.']);
@@ -577,11 +585,38 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             editor.send({ type: 'requestDatabaseInfo', key: '' });
             await editor.waitFor('error');
             // While the page asks for the key, another program decrypts the file.
-            fs.writeFileSync(databasePath, await createPlainDatabase());
+            const plain = await createPlainDatabase();
+            fs.writeFileSync(databasePath, plain);
             editor.send({ type: 'requestDatabaseInfo' });
             editor.showPeople();
             await Promise.all(['databaseInfo', 'tableData'].map(type => editor.waitFor(type)));
+            // Then another program writes the file again, and has not finished yet when it is read.
+            fs.writeFileSync(databasePath, plain.subarray(0, 1000));
+            editor.send({ type: 'reloadDatabase' });
+            await editor.waitFor('error', 2);
+            fs.writeFileSync(databasePath, plain);
+            editor.send({ type: 'requestDatabaseInfo' });
+            await editor.waitFor('databaseInfo', 2);
             assert.deepStrictEqual(shownWarnings, ['people.db is not encrypted. Edits are saved unencrypted.']);
+            editor.close();
+        });
+
+        test('says so again if the database was encrypted in between', async () => {
+            const plain = await createPlainDatabase();
+            fs.writeFileSync(databasePath, plain);
+            const closedEditor = await openEditor();
+            closedEditor.send({ type: 'requestDatabaseInfo' });
+            await closedEditor.waitFor('databaseInfo');
+            closedEditor.close();
+            fs.writeFileSync(databasePath, template);
+            const editor = await openEditor(closedEditor.provider);
+            editor.send({ type: 'requestDatabaseInfo', key: '' });
+            await editor.waitFor('error');
+            fs.writeFileSync(databasePath, plain);
+            editor.send({ type: 'requestDatabaseInfo' });
+            await editor.waitFor('databaseInfo');
+            const message = 'people.db is not encrypted. Edits are saved unencrypted.';
+            assert.deepStrictEqual(shownWarnings, [message, message]);
             editor.close();
         });
 
@@ -624,6 +659,28 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             assert.strictEqual(fs.readFileSync(databasePath).toString('latin1', 0, 15), 'SQLite format 3');
             assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Eve', 'Cleo']);
             editor.close();
+        });
+
+        test('waits for an opening before the command looks for changes', async () => {
+            for (const newContent of [undefined, await createPlainDatabase(`UPDATE people SET name = 'Eve' WHERE id = 1;`)]) {
+                program.reset();
+                const editor = await openEditor();
+                const pause = program.pause('after', 1);
+                editor.send({ type: 'requestDatabaseInfo' });
+                await pause.reached();
+                if (newContent) {
+                    fs.writeFileSync(databasePath, newContent);
+                }
+                const check = editor.provider.checkForChanges(databasePath, KEY);
+                pause.end();
+                await check;
+                editor.showPeople();
+                await editor.waitFor('tableData');
+                assert.deepStrictEqual(editor.shownNames(), [newContent ? 'Eve' : 'Ann']);
+                assert.deepStrictEqual(editor.received('error'), []);
+                assert.strictEqual(program.runs, 1);
+                editor.close();
+            }
         });
 
         test('says only in one message that the command opened an unencrypted database', async () => {

@@ -1167,7 +1167,13 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
     // Connection management methods
     private async getOrCreateConnection(databasePath: string, key?: string): Promise<DatabaseService> {
-        const connection = await this.findOrOpenConnection(databasePath, key);
+        const connection = await this.findOrOpenConnection(databasePath, key).catch(error => {
+            if (this.knownEncryption.get(databasePath) === 'unencrypted' && !isUnencryptedDatabase(databasePath)) {
+                // Another file has taken its place. If that one is decrypted as well, the user has to know it.
+                this.knownEncryption.delete(databasePath);
+            }
+            throw error;
+        });
         const known = this.knownEncryption.get(databasePath);
         if (connection.isEncrypted) {
             this.knownEncryption.set(databasePath, 'encrypted');
@@ -1350,7 +1356,13 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
     /** Read a file again with this key if it has changed. No file event tells about that while monitoring is off. */
     public async checkForChanges(databasePath: string, key: string): Promise<void> {
-        if (!this.findOpening(databasePath) && this.hasChangedOnDisk(databasePath)) {
+        const opening = this.findOpening(databasePath);
+        if (opening) {
+            // Its content may be from before the change. The requests that wait for it are answered before the next turn begins.
+            await opening.connection.catch(() => undefined);
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        if (this.hasChangedOnDisk(databasePath)) {
             const sync = this.lastSync.get(databasePath);
             if (sync) {
                 // The page may have asked for its table with an older key, or without one.
