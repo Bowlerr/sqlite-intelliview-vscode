@@ -638,9 +638,8 @@ suite('Changes by another program', function () {
             const files = fs.readdirSync(folder);
             walUtils.getSqlite3CliInfo = async () => ({ command: refusing, source: 'system' });
             await service.updateCellData('people', person(1), 'name', 'edited', 'one');
-            const began = Date.now();
+            walUtils.getSqlite3CliInfo = async () => assert.fail('It was tried again although it can not work');
             await service.updateCellData('people', person(1), 'name', 'edited again', 'edited');
-            assert.ok(Date.now() - began < 1500, 'It was tried again although it can not work');
             assert.deepStrictEqual(fs.readdirSync(folder), files);
             assert.strictEqual(await program.run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited again 2|two 3|three 1 ok');
         });
