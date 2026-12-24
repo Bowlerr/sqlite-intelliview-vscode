@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import { hasChangedSince } from './databaseFileState';
 import { DatabaseService, OutdatedCellError, OutdatedRowError, RowIdentity } from './databaseService';
 import { DatabaseWatcher } from './databaseWatcher';
+import { isUnencryptedDatabase } from './isUnencryptedDatabase';
 import { plainText } from './plainText';
 import type { ExtensionToWebviewMessage, WebviewSettingsPayload } from './webviewMessages';
 import { isWebviewToExtensionMessage } from './webviewMessages';
@@ -25,6 +26,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     private activeConnections: Map<string, DatabaseService> = new Map();
     /** The keys of open files. The page leaves the key out of some requests, which can come while there is no connection. */
     private encryptionKeys: Map<string, string> = new Map();
+    /** What the user knows about the encryption of a database, or takes for granted because the page sent a key */
+    private knownEncryption: Map<string, 'encrypted' | 'key sent' | 'unencrypted'> = new Map();
     /** Connections that are still being opened, with the same keys as activeConnections */
     private openings: Map<string, { dbService: DatabaseService; connection: Promise<DatabaseService> }> = new Map();
     /** Databases that are being read again because of a change by another program */
@@ -249,7 +252,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             }
 
             this.debugLog('onDidReceiveMessage', `Received message type: ${e.type}`);
-            
+            if ('key' in e && e.key && !this.knownEncryption.has(databasePath)) {
+                this.knownEncryption.set(databasePath, 'key sent');
+            }
+
             switch (e.type) {
                 case 'requestDatabaseInfo':
                     this.handleDatabaseInfoRequest(webviewPanel, databasePath, e.key);
@@ -1204,8 +1210,34 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         void vscode.window.showErrorMessage(plainText(`A change to ${path.basename(databasePath)} was not saved. ${reason}`));
     }
 
+    /** Whether the open editors of a database read and save it encrypted, or undefined if they have no connection */
+    public isEncrypted(uri: vscode.Uri): boolean | undefined {
+        return this.findConnection(this.getDatabasePath(uri))?.isEncrypted;
+    }
+
     // Connection management methods
     private async getOrCreateConnection(databasePath: string, key?: string): Promise<DatabaseService> {
+        const connection = await this.findOrOpenConnection(databasePath, key).catch(error => {
+            if (this.knownEncryption.get(databasePath) === 'unencrypted' && fs.existsSync(databasePath) && !isUnencryptedDatabase(databasePath)) {
+                // Another file has taken its place. If that one is decrypted as well, the user has to know it.
+                this.knownEncryption.delete(databasePath);
+            }
+            throw error;
+        });
+        const known = this.knownEncryption.get(databasePath);
+        if (connection.isEncrypted) {
+            this.knownEncryption.set(databasePath, 'encrypted');
+        } else if (connection.isEncrypted === false && known && known !== 'unencrypted' && !this.otherVersions.has(databasePath)) {
+            this.knownEncryption.set(databasePath, 'unencrypted');
+            // The editor goes on without the key, so nothing else would tell. Another version of a file can't be edited.
+            void vscode.window.showWarningMessage(plainText(
+                `${path.basename(databasePath)} is ${known === 'encrypted' ? 'no longer' : 'not'} encrypted. Edits are saved unencrypted.`
+            ));
+        }
+        return connection;
+    }
+
+    private async findOrOpenConnection(databasePath: string, key?: string): Promise<DatabaseService> {
         // Normalize the key to handle undefined, null, and empty string consistently
         const normalizedKey = key || this.encryptionKeys.get(databasePath) || '';
         const connectionKey = `${databasePath}:${normalizedKey}`;
@@ -1227,7 +1259,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         }
         
         // Requests that arrive while the database is being opened share that connection.
-        const opening = this.openings.get(connectionKey) ?? (normalizedKey ? undefined : this.findOpening(databasePath));
+        const keyMatters = normalizedKey && !isUnencryptedDatabase(databasePath);
+        const opening = this.openings.get(connectionKey) ?? (keyMatters ? undefined : this.findOpening(databasePath));
         if (opening) {
             this.debugLog('Connection', 'Waiting for the connection that is being opened');
             return opening.connection;
@@ -1384,6 +1417,34 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     /** Whether a database contains something else than this extension has last read from it or written to it. */
     private hasChangedOnDisk(databasePath: string): boolean {
         return hasChangedSince(this.findConnection(databasePath)?.fileState ?? this.failedFileStates.get(databasePath), databasePath);
+    }
+
+    /** Read a file again with this key if it has changed. No file event tells about that while monitoring is off. */
+    public async checkForChanges(uri: vscode.Uri, key: string): Promise<void> {
+        const databasePath = this.getDatabasePath(uri);
+        const opening = this.findOpening(databasePath);
+        if (opening) {
+            // Its content may be from before the change. The requests that wait for it are answered before the next turn begins.
+            await opening.connection.catch(() => undefined);
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        // Another version of a file never changes.
+        if (this.otherVersions.has(databasePath) || !this.hasChangedOnDisk(databasePath)) {
+            return;
+        }
+        for (const panel of this.getPanels(databasePath)) {
+            const sync = this.lastSync.get(panel);
+            if (sync) {
+                // The page may have asked for its table with an older key, or without one.
+                sync.key = key;
+            }
+        }
+        if (this.isReading(databasePath)) {
+            // The refresh that is under way looks at the file again when it has finished.
+            this.touchedWhileReading.add(databasePath);
+            return;
+        }
+        await this.handleExternalDatabaseChange(databasePath);
     }
 
     public async handleExternalDatabaseChange(databasePath: string) {

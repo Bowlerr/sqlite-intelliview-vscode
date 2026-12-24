@@ -147,6 +147,7 @@ export function activate(context: vscode.ExtensionContext) {
 				const provider = DatabaseEditorProvider.getActiveProvider();
 				let connectedOrOpened = false;
 				if (provider) {
+					await provider.checkForChanges(dbUri, encryptionKey);
 					for (let attempt = 0; attempt < 10; attempt++) {
 						try {
 							const connected = await provider.connectOpenEditor(dbUri, encryptionKey);
@@ -161,8 +162,11 @@ export function activate(context: vscode.ExtensionContext) {
 					}
 				}
 
-				if (connectedOrOpened) {
-					vscode.window.showInformationMessage('Connected to encrypted database successfully!');
+				const isEncrypted = connectedOrOpened ? provider?.isEncrypted(dbUri) : undefined;
+				if (isEncrypted !== undefined) {
+					vscode.window.showInformationMessage(isEncrypted
+						? 'Connected to encrypted database successfully!'
+						: 'This database is not encrypted, so it was opened without the key.');
 				} else {
 					vscode.window.showErrorMessage(
 						'Failed to connect the encrypted database editor webview. Try reopening the database editor and running “Connect with SQLCipher Key” again.'
