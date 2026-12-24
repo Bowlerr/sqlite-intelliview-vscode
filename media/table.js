@@ -2365,12 +2365,14 @@ function tableNavigationBlockedByEdit(wrapper) {
   return true;
 }
 
-/**
- * Say that an open cell has to be saved or cancelled first, and go there. One that has only just lost
- * the focus is saved by itself.
- */
+/** The cells that stay open until they are saved or cancelled. One that has only just lost the focus is saved by itself. */
+function openCellInputs(wrapper) {
+  return Array.from(wrapper.querySelectorAll(".data-cell.editing:not(.saving):not([data-save-due]) .cell-input"));
+}
+
+/** Say that an open cell has to be saved or cancelled first, and go there. */
 function askToFinishEditing(wrapper, message) {
-  const open = Array.from(wrapper.querySelectorAll(".data-cell.editing:not(.saving):not([data-save-due]) .cell-input"));
+  const open = openCellInputs(wrapper);
   // A row that a search hides must stay hidden, or it could be selected and deleted with the rows found.
   const input = open.find((candidate) => candidate.closest("tr").style.display !== "none");
   if (typeof showError === "function") showError(open.length && !input ? `${message} The search hides the open cell.` : message);

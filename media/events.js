@@ -330,6 +330,12 @@ function refreshDatabaseView(options = {}) {
         ? state.pageSize
         : 100;
     window.selectTable(tableName, page, pageSize);
+
+    // The rows wait until an open cell is saved or cancelled. That cell can be out of view.
+    const wrapper = document.querySelector("#data-panel.active .enhanced-table-wrapper");
+    if (wrapper && openCellInputs(wrapper).length) {
+      askToFinishEditing(wrapper, "Save or cancel the cell edit to see the current rows.");
+    }
   }
 }
 

@@ -1036,6 +1036,9 @@ for (const table of ['first', 'long']) {
   });
 }
 
+const refresh = page => page.window.handleGlobalKeyboard(
+  new page.window.KeyboardEvent('keydown', { key: 'R', code: 'KeyR', metaKey: true, shiftKey: true, cancelable: true }));
+
 for (const [what, act] of Object.entries({
   'turning the page': page => page.panel.querySelector('[data-action="next"]').click(),
   'another page size': page => {
@@ -1044,6 +1047,8 @@ for (const [what, act] of Object.entries({
     select.dispatchEvent(new page.window.Event('change', { bubbles: true }));
   },
   'deleting a row': page => page.window.confirmRowDeletion(page.panel.querySelector('.enhanced-table-wrapper'), [0]),
+  'refreshing the table': refresh,
+  'showing the table of a database that was reloaded': page => page.window.handleExtensionMessage({ data: { type: 'databaseReloaded' } }),
 })) {
   test(`${what} has to wait for a cell with refused text, and shows that cell`, async t => {
     const page = await openDatabase(t);
@@ -1080,6 +1085,40 @@ for (const [what, act] of Object.entries({
     assert.deepEqual(page.editors(), []);
   });
 }
+
+test('refreshing the table shows its current rows once the cell with refused text is saved', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.refuses = REFUSAL;
+  await page.doubleClick(1);
+  page.type('refused');
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+  page.tables.first[2] = 'changed by another program';
+  refresh(page);
+  assert.deepEqual(page.shown(), ['first', 'first 1', 'first 2']);
+  assert.equal(page.messages().at(-1), 'Save or cancel the cell edit to see the current rows.');
+
+  await page.press('Escape');
+  await sleep(PRESS_OVER);
+  assert.deepEqual(page.shown(), ['first', 'first 1', 'changed by another program']);
+});
+
+test('refreshing another tab of the page does not ask to finish an edit', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.refuses = REFUSAL;
+  await page.doubleClick(1);
+  page.type('refused');
+  await page.press('Enter');
+  const messages = page.messages().length;
+  page.window.switchTab('schema');
+  page.window.updateState({ activeTab: 'schema' });
+  refresh(page);
+  assert.equal(page.panel.classList.contains('active'), false);
+  assert.equal(page.messages().length, messages);
+  assert.deepEqual(page.editors(), [[1, 'refused']]);
+});
 
 test('turning the page while a cell is being saved does not lead to another one with refused text', async t => {
   const page = await openDatabase(t);
