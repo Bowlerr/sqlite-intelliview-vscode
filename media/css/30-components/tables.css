@@ -303,6 +303,13 @@
   scrollbar-width: thin;
   scrollbar-color: var(--vscode-scrollbarSlider-background)
     var(--vscode-scrollbar-shadow);
+  /* A long table draws its rows again while it is scrolled. If the browser then scrolled
+     along with them, the table would draw them again, and so on without an end. */
+  overflow-anchor: none;
+}
+/* Typing in a cell that was scrolled away brings it back beside the pinned columns, not under them. */
+.table-scroll-container:has(.cell-input:focus) {
+  scroll-padding-left: var(--pinned-columns-width);
 }
 
 /* This bar must stay the same height when a row is selected or a control loses focus.
@@ -904,7 +911,6 @@
   color: var(--vscode-foreground) !important;
   background: var(--sqlite-table-row-background) !important;
   background-color: var(--sqlite-table-row-background) !important;
-  position: static !important;
   /* Remove any transform or pinned-specific styles */
   transform: none !important;
   will-change: auto !important;
@@ -1015,10 +1021,13 @@ body.resizing {
 .data-table .data-cell.editing {
   background: var(--vscode-editor-background);
   border: 2px solid var(--vscode-focusBorder);
-  padding: 0;
+  padding-block: 11.5px; /* 12px without the half pixel that the thicker border takes */
 }
+/* The text keeps its room, so that the row keeps its height while a cell in it is open. Otherwise
+   the rows below move when the first click of a double-click closes the cell, and the second click
+   lands on a different row. */
 .data-table .data-cell.editing .cell-content {
-  display: none;
+  visibility: hidden;
 }
 .data-table .data-cell.editing .cell-editing-controls {
   display: flex !important;

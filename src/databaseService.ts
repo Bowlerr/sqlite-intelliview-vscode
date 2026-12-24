@@ -322,6 +322,11 @@ export class DatabaseService {
         return queued;
     }
 
+    /** Close the database once the edits that were already asked for are saved. */
+    closeAfterEdits(): Promise<void> {
+        return this.enqueueEdit(async () => this.closeDatabase());
+    }
+
     private getSettings() {
         const config = vscode.workspace.getConfiguration('sqliteIntelliView');
         const configuredWalCheckpointMode = config.get<string>('walCheckpointMode', 'full');

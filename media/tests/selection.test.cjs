@@ -16,7 +16,8 @@ function fixture(t, rows = [[2, 'Bob'], [1, 'Alice']], options = {}) {
   const win = dom.window;
   win.TextEncoder = TextEncoder;
   const messages = [], errors = [], copies = [], exports = [];
-  win.vscode = { postMessage: message => messages.push(plain(message)) };
+  // What is typed in an open cell is reported all the time. cellEditTarget.test.cjs covers that.
+  win.vscode = { postMessage: message => message.type === 'openCellChanged' || messages.push(plain(message)) };
   win.getCurrentState = () => ({ selectedTable: tableName });
   win.showError = message => errors.push(message);
   win.showSuccess = () => {};
@@ -63,6 +64,20 @@ test('checkbox, row click, and keyboard checkbox activation each select once', t
   assert.equal(win.getSelectionStore(wrapper).size, 0);
   wrapper.querySelector('.cell-input').click();
   assert.equal(win.getSelectionStore(wrapper).size, 0, 'editing inputs do not select rows');
+});
+
+test('a double-click on a word does not leave its row selected, and dragging over text does not select the row', t => {
+  const { win, wrapper } = fixture(t);
+  let selectedText = '';
+  win.getSelection = () => ({ toString: () => selectedText });
+  const click = detail => wrapper.querySelector('.cell-content').dispatchEvent(new win.MouseEvent('click', { bubbles: true, detail }));
+  click(1);
+  assert.equal(win.getSelectionStore(wrapper).size, 1);
+  selectedText = 'Bob'; // the second press selects it
+  click(2);
+  assert.equal(win.getSelectionStore(wrapper).size, 0);
+  click(1);
+  assert.equal(win.getSelectionStore(wrapper).size, 0);
 });
 
 test('sorting and pinning address data columns after checkbox insertion', t => {

@@ -477,6 +477,109 @@ suite('Stable cell editing', () => {
         ]);
     });
 
+    /** An open editor on a table of names. Its page sends what is typed in an open cell all the time. */
+    async function openEditor() {
+        createDatabase(`
+            CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT CHECK (length(name)<20));
+            INSERT INTO records VALUES (1, 'short');
+        `);
+        await service.openDatabase(databasePath);
+        const [rowIdentity] = (await service.getTableData('records')).rowIdentities;
+        const provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any;
+        provider.getHtmlForWebview = () => '';
+        let receive!: (message: unknown) => void, dispose!: () => void;
+        await provider.resolveCustomEditor({ uri: { fsPath: databasePath } }, {
+            webview: { postMessage: async () => true, onDidReceiveMessage: (handler: typeof receive) => { receive = handler; } },
+            onDidDispose: (handler: typeof dispose) => { dispose = handler; }
+        });
+        const edit = { tableName: 'records', rowIdentity, columnName: 'name', expectedValue: 'short' };
+        return {
+            provider, receive,
+            type: (newValue: string, details = {}) => receive({ type: 'openCellChanged', edit: { ...edit, newValue, ...details } }),
+            cancel: () => receive({ type: 'openCellChanged' }),
+            async save(newValue: string) {
+                receive({ type: 'updateCellData', requestId: 'edit', ...edit, newValue });
+                await new Promise(resolve => setImmediate(resolve)); // VS Code reports one thing at a time
+            },
+            /** Ends when everything is saved that is still to be saved. */
+            async close() {
+                const { saveOpenCell } = provider;
+                let saved: unknown;
+                provider.saveOpenCell = (panel: unknown) => saved = saveOpenCell.call(provider, panel);
+                dispose();
+                await saved;
+                await provider.lastEdits.get(databasePath);
+            }
+        };
+    }
+    type Editor = Awaited<ReturnType<typeof openEditor>>;
+
+    const NOT_SAVED = 'The text you typed in a cell could not be saved when you closed the editor.';
+    for (const [end, close] of Object.entries({
+        'its editor is closed': async (editor: Editor) => editor.close(),
+        'its editor is closed without a connection': async (editor: Editor) => {
+            editor.provider.closeConnection(databasePath);
+            await editor.close();
+            assert.strictEqual(editor.provider.activeConnections.size, 0, 'the connection that was opened for this is closed again');
+        },
+        'VS Code closes': async (editor: Editor) => editor.provider.saveOpenCells()
+    })) {
+        for (const [what, { act, name = 'short', says = [] }] of Object.entries<{ act: (editor: Editor) => unknown; name?: string; says?: string[] }>({
+            'text in an open cell is saved': { act: ({ type }) => { type('ty'); type('typed'); }, name: 'typed' },
+            'text that was cancelled is not saved': { act: ({ type, cancel }) => { type('typed'); cancel(); } },
+            'text that the page has sent to be saved is saved once': { act: ({ type, save }) => { type('typed'); return save('typed'); }, name: 'typed' },
+            'text that the database refuses is reported': { act: ({ type }) => type('much too long for this table'), says: [NOT_SAVED] },
+            'text with an invalid escape is reported': { act: ({ type }) => type('C:\\q', { error: 'Invalid escape' }), says: [NOT_SAVED] },
+            'text does not replace a newer value, and is reported': { act: ({ type }) => type('typed', { expectedValue: 'older' }), says: [NOT_SAVED] }
+        })) {
+            test(`${what} when ${end}`, async () => {
+                const editor = await openEditor();
+                await editor.provider.getOrCreateConnection(databasePath);
+                const { showErrorMessage } = vscode.window, said: string[] = [];
+                Object.assign(vscode.window, { showErrorMessage: (message: string) => { said.push(message); } });
+                try {
+                    await act(editor);
+                    await close(editor);
+                } finally {
+                    Object.assign(vscode.window, { showErrorMessage });
+                }
+                assert.deepStrictEqual(readRows('SELECT name FROM records'), [{ name }]);
+                assert.deepStrictEqual(said, says);
+            });
+        }
+    }
+
+    for (const [what, act] of Object.entries({
+        'was still in an open cell': (editor: Editor) => editor.type('typed'),
+        'was already being saved': (editor: Editor) => editor.save('typed')
+    })) {
+        test(`an editor that is opened again at once shows the text that ${what} when it was closed`, async () => {
+            const editor = await openEditor();
+            const connection = await editor.provider.getOrCreateConnection(databasePath);
+            const saveChangesToFile = connection.saveChangesToFile.bind(connection);
+            connection.saveChangesToFile = async (state: Uint8Array) => {
+                await new Promise(resolve => setTimeout(resolve, 30)); // an encrypted database takes a while
+                await saveChangesToFile(state);
+            };
+            await act(editor);
+            const closed = editor.close();
+            const next = await editor.provider.getOrCreateConnection(databasePath);
+            assert.deepStrictEqual((await next.getTableData('records')).values, [[1, 'typed']]);
+            await closed;
+            next.closeDatabase();
+        });
+    }
+
+    test('accepts the text of an open cell only together with its cell', () => {
+        const edit = { tableName: 'records', rowIdentity: { kind: 'rowid', parts: [{ column: 'rowid', value: 1 }] }, columnName: 'name', newValue: 'typed' };
+        assert.ok(isWebviewToExtensionMessage({ type: 'openCellChanged' }));
+        assert.ok(isWebviewToExtensionMessage({ type: 'openCellChanged', edit }));
+        assert.ok(isWebviewToExtensionMessage({ type: 'openCellChanged', edit: { ...edit, error: 'Invalid escape' } }));
+        for (const invalid of [null, 'typed', { ...edit, rowIdentity: undefined }, { ...edit, tableName: 1 }, { ...edit, error: 1 }]) {
+            assert.ok(!isWebviewToExtensionMessage({ type: 'openCellChanged', edit: invalid }), JSON.stringify(invalid));
+        }
+    });
+
     test('restores deleted rows in memory and on disk when persistence fails', async () => {
         createDatabase(`
             CREATE TABLE records (id INTEGER PRIMARY KEY, value TEXT);

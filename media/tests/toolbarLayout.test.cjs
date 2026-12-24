@@ -130,3 +130,51 @@ test('the cancel button of an open cell ends before the strip that resizes the c
   const room = win.getComputedStyle(cell(5).querySelector('.cell-editing-controls')).paddingRight;
   assert.ok(parseInt(room, 10) > parseInt(strip, 10), `${room} of room for a strip of ${strip}`);
 });
+
+// JSDOM has no layout. These tests check the rules that the layout depends on.
+test('a row keeps its height while one of its cells is open, so that the rows below it do not move', t => {
+  const { win, cell, visible, layoutOf } = fixture(t);
+  const text = 'tr[data-row-index="4"] td[data-column-name="title"] .cell-content';
+  const style = element => win.getComputedStyle(element);
+  const before = [layoutOf(text), style(cell(5)).padding];
+  win.startCellEditing(cell(5));
+  assert.equal(visible(text), false);
+  assert.deepEqual([layoutOf(text), style(cell(5)).padding], before);
+  assert.equal(style(cell(5).querySelector('.cell-editing-controls')).position, 'absolute');
+});
+
+test('the editor of a cell stays inside the cell after its column was pinned and unpinned', t => {
+  const { win, find, cell } = fixture(t);
+  // The editor is as wide as the nearest element around it that has a position. JSDOM does not weigh rules against each other.
+  const positions = () => new Set(Array.from(win.document.styleSheets[0].cssRules)
+    .filter(rule => rule.style?.position && !rule.selectorText.includes('::') && cell(5).matches(rule.selectorText)).map(rule => rule.style.position));
+  win.toggleColumnPin(find('table'), 1);
+  assert.deepEqual(positions(), new Set(['relative', 'sticky']));
+  win.toggleColumnPin(find('table'), 1);
+  assert.deepEqual(positions(), new Set(['relative']));
+});
+
+test('typing in a cell that was scrolled away shows the cell beside the pinned columns, not under them', t => {
+  const { win, wrapper, find, cell } = fixture(t);
+  Object.defineProperty(find('th[data-column="0"]'), 'offsetWidth', { value: 150 });
+  win.toggleColumnPin(find('table'), 0);
+  assert.equal(wrapper.style.getPropertyValue('--pinned-columns-width'), '150px');
+
+  const room = Array.from(win.document.styleSheets[0].cssRules).find(rule => rule.style?.getPropertyValue('scroll-padding-left'));
+  assert.equal(room.style.getPropertyValue('scroll-padding-left'), 'var(--pinned-columns-width)');
+  assert.equal(find('.table-scroll-container').matches(room.selectorText), false);
+  win.startCellEditing(cell(5));
+  const input = cell(5).querySelector('.cell-input');
+  input.focus();
+  assert.equal(find('.table-scroll-container').matches(room.selectorText), true);
+
+  const shown = [];
+  win.Element.prototype.scrollIntoView = function () { shown.push(this); };
+  input.dispatchEvent(new win.InputEvent('beforeinput', { bubbles: true }));
+  assert.deepEqual(shown, [cell(5)]);
+});
+
+test('a long table does not scroll by itself when its rows are drawn again', t => {
+  const { win, find } = fixture(t);
+  assert.equal(win.getComputedStyle(find('.table-scroll-container')).getPropertyValue('overflow-anchor'), 'none');
+});

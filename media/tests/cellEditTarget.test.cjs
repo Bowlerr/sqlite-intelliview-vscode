@@ -46,6 +46,8 @@ async function openDatabase(t, moreTables = {}) {
       tables[tableName][id] = name;
       load(tableName, true, lastLoaded.page);
     },
+    /** What it knows of the text in an open cell. It saves that if the editor is closed. src/test/cellEditing.test.ts checks how. */
+    openCell: undefined,
     /** A big database takes a while to save. Until then, everything the page sends has to wait. */
     waiting: null,
     finish() {
@@ -91,7 +93,11 @@ async function openDatabase(t, moreTables = {}) {
           lastLoaded = message;
           load(message.tableName, message.preserveEditing, message.page);
         }
-        if (message.type === 'updateCellData') save(message);
+        if (message.type === 'openCellChanged') extension.openCell = message.edit;
+        if (message.type === 'updateCellData') {
+          extension.openCell = undefined;
+          save(message);
+        }
       };
       if (extension.waiting) extension.waiting.push(answer);
       else answer();
@@ -99,13 +105,14 @@ async function openDatabase(t, moreTables = {}) {
   });
   win.eval(source);
   await sleep(0);
-  send({ type: 'databaseInfo', success: true, tables: Object.keys(tables).map(name => ({ name })) });
+  const connect = () => send({ type: 'databaseInfo', success: true, tables: Object.keys(tables).map(name => ({ name })) });
+  connect();
 
   const panel = win.document.getElementById('data-content');
   const find = (selector, key, table) => Array.from(win.document.querySelectorAll(selector)).find(element => element.dataset[key] === table);
   const cellIn = (row, column) => panel.querySelector(`tr[data-row-index="${row - 1}"] td[data-column-name="${column}"]`);
   const page = {
-    tables, saves, extension, panel,
+    tables, saves, extension, panel, connect,
     openFromSidebar: table => find('.table-item', 'table', table).click(),
     openTab: table => find('.table-tab', 'tableKey', table).click(),
     openDataTab: () => win.document.querySelector('.tab[data-tab="data"]').click(),
@@ -170,9 +177,9 @@ async function openDatabase(t, moreTables = {}) {
       input.dispatchEvent(new win.Event('input', { bubbles: true }));
     },
     /** Press a key. On a button, a browser turns Enter and Space into a click, unless the page stops the key. */
-    async press(key) {
+    async press(key, details) {
       const target = win.document.activeElement;
-      const goesOn = target.dispatchEvent(new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      const goesOn = target.dispatchEvent(new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...details }));
       if (goesOn && target.matches('button') && ['Enter', ' '].includes(key)) target.click();
       await sleep(20);
     },
@@ -675,3 +682,157 @@ for (const table of ['first', 'second']) {
     assert.deepEqual(page.visible(), [`${table} 2`]);
   });
 }
+
+// Once the editor is closed, its page can't send anything any more.
+for (const [what, { change, text }] of Object.entries({
+  'is typed': { change: page => page.type('C:\\\\new'), text: 'C:\\new' },
+  'is typed and then typed back': { change: page => { page.type('changed'); page.goToText().select(); page.type('first 1'); } },
+  'cannot be saved': { change: page => page.type('C:\\new folder\\q'), text: 'C:\\new folder\\q' },
+  'is cancelled': { change: page => { page.type('changed'); return page.press('Escape'); } },
+  'is saved': { change: page => { page.type('changed'); return page.press('Enter'); } },
+  'was refused with a message': { change: page => { page.type('not an \\escape'); return page.press('Enter'); } },
+})) {
+  test(`the extension knows the text of an open cell, or that there is none, when it ${what}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    assert.equal(page.extension.openCell, undefined);
+    await change(page);
+
+    const { openCell } = page.extension;
+    assert.equal(openCell?.newValue, text);
+    if (!text) return;
+    const { tableName, rowIdentity: { parts: [key] }, columnName, expectedValue } = openCell;
+    assert.deepEqual([tableName, key.column, key.value, columnName, expectedValue], ['first', 'id', 1, 'name', 'first 1']);
+    assert.equal(/Invalid escape/.test(openCell.error), what === 'cannot be saved');
+  });
+}
+
+// The page asks for the rows again when one of these is clicked.
+for (const [what, { readAgain, shows = 'corrected' }] of Object.entries({
+  'the Data tab was opened again': { readAgain: page => page.openDataTab() },
+  'its table was clicked in the sidebar': { readAgain: page => page.openFromSidebar('first'), shows: 'first 1' }, // that opens the first page
+  'its own tab was clicked': { readAgain: page => page.openTab('first') },
+  'another tab was closed': { readAgain: page => page.closeTab('second') },
+  'the database was connected again': { readAgain: page => page.connect() },
+})) {
+  test(`text that was refused can still be corrected after ${what}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('second');
+    page.extension.pageSize = 1;
+    page.openFromSidebar('first');
+    page.panel.querySelector('[data-action="next"]').click();
+    assert.deepEqual(page.shown(), ['first', 'first 2']);
+    page.extension.refuses = REFUSAL;
+    await page.doubleClick(2);
+    page.type('refused');
+    await page.press('Enter');
+    await sleep(PRESS_OVER);
+    await page.leaveBy(() => readAgain(page));
+    assert.deepEqual(page.editors(), [[2, 'refused']]);
+
+    page.extension.refuses = null;
+    page.goToText().select();
+    page.type('corrected');
+    await page.press('Enter');
+    await sleep(PRESS_OVER);
+    assert.deepEqual(page.tables.first, { 1: 'first 1', 2: 'corrected' });
+    assert.deepEqual(page.shown(), ['first', shows]);
+  });
+}
+
+for (const [way, cancel] of Object.entries({
+  Escape: page => page.press('Escape'),
+  'the cancel button': page => page.goToButton('cancel').click(),
+})) {
+  test(`${way} leaves a cell alone that is already being saved, so that it can be edited again afterwards`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('saved');
+    page.extension.waiting = [];
+    await page.press('Enter');
+    await cancel(page);
+    assert.deepEqual(page.editors(), [[1, 'saved']]);
+    await page.doubleClick(1);
+    page.extension.finish();
+    await page.doubleClick(1);
+    page.type('edited again');
+    await page.press('Enter');
+
+    assert.equal(page.tables.first[1], 'edited again');
+    assert.deepEqual(page.messages(), ['Cell updated successfully', 'Cell updated successfully']);
+  });
+}
+
+// Enter confirms Japanese or Chinese text that is being composed, and Escape discards it. In Safari, composing has ended just before.
+for (const [browser, details] of Object.entries({ Chromium: { isComposing: true }, Safari: { keyCode: 229 } })) {
+  test(`Enter and Escape do not end the edit while text is being composed (${browser})`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('東京');
+    await page.press('Enter', details);
+    await page.press('Escape', details);
+    assert.deepEqual(page.editors(), [[1, '東京']]);
+    assert.deepEqual(page.saves, []);
+
+    await page.press('Enter');
+    assert.equal(page.tables.first[1], '東京');
+  });
+}
+
+for (const table of ['first', 'long']) {
+  test(`rows of ${table === 'long' ? 'a long' : 'a'} table stay selected when they are read again after a save, except those that changed`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar(table);
+    await page.drawnTwice();
+    const select = row => page.panel.querySelector(`tr[data-row-index="${row - 1}"] .row-select-checkbox`).click();
+    const selected = () => Array.from(page.panel.querySelectorAll('.row-select-checkbox:checked'), box => Number(box.closest('tr').dataset.rowIndex) + 1);
+    page.tables[table][3] = `${table} 3`;
+    page.openDataTab();
+    await page.drawnTwice();
+    await page.doubleClick(1);
+    page.type('typed');
+    await page.press('Enter');
+    [1, 2, 3].forEach(select);
+    await sleep(PRESS_OVER);
+    await page.drawnTwice();
+    assert.equal(page.shown()[1], 'typed');
+    assert.deepEqual(selected(), [1, 2, 3]);
+    assert.equal(page.panel.querySelector('.selected-info').textContent, '3 selected');
+
+    page.extension.changeFile(table, 2, 'from outside');
+    await page.drawnTwice();
+    assert.deepEqual(selected(), [1, 3]);
+  });
+}
+
+test('a saved row keeps its height until the rows are read again, so that a double-click opens the row it is aimed at', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  const row = () => page.panel.querySelector('tr[data-row-index="0"]');
+  await page.doubleClick(1);
+  Object.defineProperty(row(), 'offsetHeight', { value: 55 });
+  page.type('three lines before, one line now');
+  await page.press('Enter');
+  assert.equal(page.shown()[1], 'three lines before, one line now');
+  assert.equal(row().style.height, '55px');
+
+  await sleep(PRESS_OVER);
+  assert.equal(row().style.height, '');
+});
+
+test('a long table takes the height of its rows from one that the user has not resized', async t => {
+  const page = await openDatabase(t);
+  const win = page.panel.ownerDocument.defaultView;
+  Object.defineProperty(win.HTMLElement.prototype, 'offsetHeight', { get() { return parseInt(this.style.height, 10) || 30; } });
+  page.openFromSidebar('long');
+  await page.drawnTwice();
+  win.setTabViewState('long', { rowHeights: { 0: 160 } });
+  page.openDataTab();
+  await page.drawnTwice();
+
+  assert.equal(page.panel.querySelector('tr[data-row-index="0"]').offsetHeight, 160);
+  assert.equal(page.panel.querySelector('.enhanced-table-wrapper').__virtualTableState.baseRowHeight, 30);
+});

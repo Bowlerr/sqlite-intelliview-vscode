@@ -57,6 +57,15 @@ export interface UpdateCellDataMessage {
     key?: string;
 }
 
+/** What is typed in an open cell and not saved yet. Without an edit, there is no such text any more. */
+export interface OpenCellMessage {
+    type: 'openCellChanged';
+    edit?: Omit<UpdateCellDataMessage, 'type' | 'requestId'> & {
+        /** Why the text can't be saved */
+        error?: string;
+    };
+}
+
 export interface DeleteRowMessage {
     type: 'deleteRow';
     tableName: string;
@@ -92,6 +101,7 @@ export type WebviewToExtensionMessage =
     | GetTableSchemaMessage
     | GetTableDataMessage
     | UpdateCellDataMessage
+    | OpenCellMessage
     | DeleteRowMessage
     | DeleteRowsMessage
     | GenerateERDiagramMessage
@@ -262,6 +272,7 @@ const WEBVIEW_TO_EXTENSION_TYPES = new Set<WebviewToExtensionMessage['type']>([
     'getTableSchema',
     'getTableData',
     'updateCellData',
+    'openCellChanged',
     'deleteRow',
     'deleteRows',
     'generateERDiagram',
@@ -342,6 +353,12 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 hasDefinedProperty(value, 'newValue') &&
                 (value.expectedValue === undefined || isSQLiteValue(value.expectedValue)) &&
                 isOptionalString(value.key)
+            );
+        case 'openCellChanged':
+            return value.edit === undefined || (
+                isRecord(value.edit) &&
+                isOptionalString(value.edit.error) &&
+                isWebviewToExtensionMessage({ ...value.edit, type: 'updateCellData', requestId: '' })
             );
         case 'deleteRow':
             return isString(value.tableName) && hasDefinedProperty(value, 'rowId') && isOptionalString(value.key);

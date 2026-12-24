@@ -550,6 +550,7 @@
         key: state.encryptionKey,
         page: page,
         pageSize: pageSize,
+        preserveEditing: true,
       });
     }
 

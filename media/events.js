@@ -1135,6 +1135,7 @@ function handleDatabaseInfo(message) {
             key: state.encryptionKey || "",
             page,
             pageSize,
+            preserveEditing: true,
           });
         }
       }
@@ -2418,12 +2419,16 @@ function displayTableData(data, columns, tableName, options = {}) {
       ? [search.selectionStart, search.selectionEnd]
       : null;
 
+  const replacedWrapper = elements.dataContent.querySelector(".enhanced-table-wrapper");
   elements.dataContent.innerHTML = table;
 
   // Initialize table features for the new table
   const tableWrapper = elements.dataContent.querySelector(
     ".enhanced-table-wrapper",
   );
+  if (tableWrapper && replacedWrapper?.dataset.table === tableName) {
+    keepRowSelection(tableWrapper, replacedWrapper);
+  }
   if (searchCaret) {
     // Set this first, or the search box visibly shrinks and grows again.
     tableWrapper?.querySelector(".table-controls")?.classList.add("search-is-focused");
@@ -2920,7 +2925,8 @@ function initializeTableEvents(tableWrapper) {
         return;
       }
       if (!target || target.closest("input, button, select, textarea, a, th, .resize-handle, .row-resize-handle, .column-resize-handle, .cell-editing-controls, .editing")) return;
-      if (window.getSelection()?.toString()) return;
+      // A double-click selects a word, but its second click still has to undo what the first one did.
+      if (event.detail !== 2 && window.getSelection()?.toString()) return;
       const row = target.closest("tr.resizable-row");
       if (row) toggleRowSelection(tableWrapper, Number(row.dataset.rowIndex));
     });
@@ -3009,7 +3015,8 @@ function initializeTableEvents(tableWrapper) {
       const cancelBtn = target.closest(".cell-cancel-btn");
       if (cancelBtn) {
         e.stopPropagation();
-        const cell = cancelBtn.closest(".data-cell");
+        // A save that is already running can't be taken back. Its answer closes the cell.
+        const cell = cancelBtn.closest(".data-cell:not(.saving)");
         cancelCellEdit(cell);
       }
     });
@@ -3024,6 +3031,9 @@ function initializeTableEvents(tableWrapper) {
       if (!target.closest(".cell-editing-controls")) {
         return;
       }
+      // While Japanese or Chinese text is composed, these keys belong to the input method.
+      // Safari sends the last one just after composing has ended, with only this key code.
+      if (keyEvent.isComposing || keyEvent.keyCode === 229) return;
 
       if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
         keyEvent.preventDefault();
@@ -3031,7 +3041,7 @@ function initializeTableEvents(tableWrapper) {
         saveCellEdit(cell);
       } else if (keyEvent.key === "Escape") {
         keyEvent.preventDefault();
-        const cell = target.closest(".data-cell");
+        const cell = target.closest(".data-cell:not(.saving)");
         cancelCellEdit(cell);
       }
     });
@@ -3041,7 +3051,13 @@ function initializeTableEvents(tableWrapper) {
       if (!target?.classList.contains("cell-input")) {
         return;
       }
-      target.closest(".data-cell")?.setAttribute("data-edit-dirty", "true");
+      markCellEdited(target.closest(".data-cell"));
+    });
+
+    // Typing in a cell that was scrolled away brings the caret back into view, but no other part
+    // of the cell, and maybe under a pinned column. So show the cell first.
+    tableWrapper.addEventListener("beforeinput", (e) => {
+      e.target.closest(".data-cell.editing")?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
     });
 
     // Plain text is the decoded value for other applications. The private format
@@ -3061,7 +3077,7 @@ function initializeTableEvents(tableWrapper) {
       event.preventDefault();
       if (event.type === "cut" && !target.readOnly && !target.disabled) {
         target.setRangeText("", start, end, "end");
-        target.closest(".data-cell")?.setAttribute("data-edit-dirty", "true");
+        markCellEdited(target.closest(".data-cell"));
       }
     };
     tableWrapper.addEventListener("copy", copyEditorSelection);
@@ -3082,7 +3098,7 @@ function initializeTableEvents(tableWrapper) {
         // Other applications supply ordinary raw clipboard text.
       }
       target.setRangeText(encoded, target.selectionStart ?? 0, target.selectionEnd ?? 0, "end");
-      target.closest(".data-cell")?.setAttribute("data-edit-dirty", "true");
+      markCellEdited(target.closest(".data-cell"));
     });
 
     tableWrapper.addEventListener("focusout", (e) => {
@@ -3182,6 +3198,33 @@ function startCellEditing(cell) {
 }
 
 /**
+ * The page saves a cell when it is left, but not once its editor is closed. So the extension
+ * always knows what is typed in an open cell, and saves it then.
+ */
+function markCellEdited(cell) {
+  cell.setAttribute("data-edit-dirty", "true");
+  const wrapper = cell.closest(".enhanced-table-wrapper");
+  const snapshot = getTableSnapshot(wrapper);
+  const localIndex = Number(cell.closest("tr").dataset.localIndex);
+  const content = cell.querySelector(".cell-content");
+  const edit = {
+    tableName: wrapper.dataset.table,
+    rowIdentity: snapshot?.rowIdentities?.[localIndex],
+    columnName: cell.dataset.columnName,
+    newValue: cell.querySelector(".cell-input").value,
+    expectedValue: snapshot?.pageData?.[localIndex]?.[cell.dataset.column],
+    key: getCurrentState().encryptionKey,
+  };
+  try {
+    edit.newValue = decodeCellText(edit.newValue);
+  } catch (error) {
+    edit.error = error.message;
+  }
+  const isOldText = !edit.error && content.dataset.originalIsNull !== "true" && edit.newValue === getCellOriginalText(content);
+  window.vscode?.postMessage({ type: "openCellChanged", edit: isOldText ? undefined : edit });
+}
+
+/**
  * Save cell edit
  * @param {Element} cell - The cell element being edited
  */
@@ -3217,6 +3260,7 @@ function saveCellEdit(cell) {
     if (typeof showError === "function") {
       showError(`The cell was not saved. ${error.message}`);
     }
+    window.vscode?.postMessage({ type: "openCellChanged" });
     return;
   }
   const cellContent = cell.querySelector(".cell-content");
@@ -3383,6 +3427,9 @@ function cancelCellEdit(cell) {
   if (requestId && win.__pendingCellEdits instanceof Map) {
     win.__pendingCellEdits.delete(requestId);
   }
+  if (cell.getAttribute("data-edit-dirty") === "true") {
+    window.vscode?.postMessage({ type: "openCellChanged" });
+  }
   cell.classList.remove("editing", "saving", "error");
   cell.removeAttribute("data-edit-request-id");
   cell.removeAttribute("data-edit-dirty");
@@ -3469,6 +3516,12 @@ function handleCellUpdateSuccess(message) {
     // Update the cell content
     const cellContent = cell.querySelector(".cell-content");
     if (cellContent) {
+      // A text with more or fewer lines must not move the rows below between the two clicks of
+      // a double-click. The rows that are read after each save get their own height again.
+      const row = cell.closest("tr");
+      const height = row.offsetHeight;
+      row.style.height = `${height}px`;
+      updateRowMultilineForRow(row, height);
       setCellContentValue(cellContent, newValue);
     }
 

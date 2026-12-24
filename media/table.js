@@ -1193,10 +1193,12 @@ function initializeVirtualTable(tableWrapperOrContainer) {
   });
 
   // Measure row height once we have real rows and re-render if needed.
+  // A row that the user made higher or lower says nothing about the others.
   requestAnimationFrame(() => {
-    const firstRow = tbody.querySelector("tr.resizable-row");
-    const measured =
-      firstRow && firstRow instanceof HTMLElement ? firstRow.offsetHeight : 0;
+    const row = Array.from(tbody.querySelectorAll("tr.resizable-row")).find(
+      (candidate) => !candidate.style.height
+    );
+    const measured = row ? row.offsetHeight : 0;
     if (measured && Math.abs(measured - vs.baseRowHeight) > 2) {
       vs.baseRowHeight = measured;
       recomputeVirtualMetrics(vs);
@@ -2115,6 +2117,7 @@ function updatePinnedColumnPositions(table) {
 
   // Update CSS custom properties for advanced positioning
   const tableWrapper = table.closest(".enhanced-table-wrapper");
+  tableWrapper?.style.setProperty("--pinned-columns-width", `${cumulativeWidth}px`);
   if (tableWrapper && pinnedHeaders.length > 0) {
     tableWrapper.style.setProperty(
       "--first-column-width",
@@ -2444,6 +2447,24 @@ function clearSelection(wrapper) {
   if (!wrapper) return;
   getSelectionStore(wrapper).clear();
   updateSelectedUI(wrapper);
+}
+
+/** Select the rows that were selected in the table that this one replaces, unless they have changed. */
+function keepRowSelection(wrapper, replacedWrapper) {
+  const selection = getSelectionStore(replacedWrapper);
+  const before = getTableSnapshot(replacedWrapper);
+  const now = getTableSnapshot(wrapper);
+  if (!selection.size || !before?.rowIdentities || !now?.rowIdentities) return;
+  // Of a blob, the table only shows the size. Comparing the whole of it can take long.
+  const textOf = row => JSON.stringify(row, (_, value) => ArrayBuffer.isView(value) ? value.length : value);
+  const selectedRows = new Map(Array.from(selection, index => index - before.startIndex)
+    .map(index => [JSON.stringify(before.rowIdentities[index]), textOf(before.pageData[index])]));
+  now.rowIdentities.forEach((identity, index) => {
+    const row = identity && selectedRows.get(JSON.stringify(identity));
+    if (row && row === textOf(now.pageData[index])) {
+      getSelectionStore(wrapper).add(now.startIndex + index);
+    }
+  });
 }
 
 /** Logical filtered page, including rows outside the virtual viewport. */
