@@ -13,7 +13,7 @@
 - Saving a cell no longer replaces a newer value that another program or a trigger wrote there after the cell was read. The cell stays open and a message says so. The newer value appears when you cancel the edit.
 - After you save a cell, the table or view on screen now shows the saved data. Before, one that you opened right after typing could keep its old values, because the cell was saved a moment later. The total number of rows in other tables is also right again when a trigger adds or removes rows, and text that could not be saved no longer stays on screen as if it were stored.
 - A query result that arrives while you type in a cell now waits in its own tab. Before, it closed the cell, and only the letters typed so far were saved.
-- When the rows are read again after a save or a change by another program, the search box, the page number and the custom page size keep the focus and what you typed, and a table that you are scrolling no longer jumps.
+- When the rows are read again after a save or a change by another program, the search box, the page number and the custom page size keep the focus and what you typed. A table that you are scrolling no longer jumps, and a scrolled table no longer shows its first rows for a moment.
 - Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
 - Starting a cell edit no longer logs a `tables is not defined` error.
 

@@ -1892,6 +1892,10 @@ function applyTabViewStateToWrapper(tableWrapper, tabKey) {
     }
   };
 
+  // Go there at once too, or the first rows of the table show for an instant.
+  scrollContainer.scrollTop = targetTop;
+  scrollContainer.scrollLeft = targetLeft;
+
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       setTimeout(() => applyScroll(0), 0);

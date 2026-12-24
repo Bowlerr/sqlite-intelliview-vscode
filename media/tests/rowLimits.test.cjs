@@ -313,6 +313,8 @@ test('an empty page can return to the first page when its count never arrives', 
 });
 
 const pause = () => new Promise(resolve => setTimeout(resolve, 20));
+/** Wait for something that takes longer on a busy computer. If it never happens, the test goes on and fails. */
+const until = async ready => { for (let i = 0; i < 100 && !ready(); i++) await pause(); };
 const automaticData = (overrides = {}) => ({ success: true, tableName: 'items', data: [[1, 'server'], [2, 'other']], columns: ['id', 'name'], page: 1, pageSize: 100, totalRows: 2, totalRowsKnown: true, editable: true, preserveEditing: true, rowIdentities: [1, 2].map(value => ({ kind: 'primaryKey', parts: [{ column: 'id', value }] })), ...overrides });
 
 test('automatic refresh preserves a dirty editor and its count, then cancel fetches one fresh snapshot', async t => {
@@ -389,13 +391,23 @@ test('a detached saving cell still defers automatic data until its pending reque
 
 test('an automatic refresh waits until the table is no longer being scrolled', async t => {
   const { win, wrapper, messages, api } = fixture(t);
-  await new Promise(resolve => setTimeout(resolve, 100)); // the table puts itself where it was scrolled to before
   const original = wrapper();
-  original.querySelector('.table-scroll-container').dispatchEvent(new win.Event('scroll'));
+  const scroller = original.querySelector('.table-scroll-container');
+  await until(() => !scroller.hasAttribute('data-viewstate-restoring-scroll')); // the table goes to its last position first
+  scroller.dispatchEvent(new win.Event('scroll'));
   api.handleTableData(automaticData());
   assert.equal(wrapper(), original);
-  await new Promise(resolve => setTimeout(resolve, 450));
+  await until(() => messages.length);
+  assert.equal(original.dataset.scrolling, undefined, 'not before the scrolling is over');
   assert.deepEqual(messages.map(({ type, page, pageSize }) => [type, page, pageSize]), [['getTableData', 1, 100]]);
+});
+
+test('rows that are read again do not show the top of a scrolled table first', t => {
+  const { win, wrapper, api } = fixture(t);
+  win.setTabViewState('items', { scrollTop: 500, scrollLeft: 40 });
+  api.handleTableData(automaticData());
+  const { scrollTop, scrollLeft } = wrapper().querySelector('.table-scroll-container');
+  assert.deepEqual([scrollTop, scrollLeft], [500, 40]);
 });
 
 for (const [name, find] of [['page number', ({ wrapper }) => wrapper().querySelector('.page-input')], ['custom page size', ({ custom }) => custom()]]) {
