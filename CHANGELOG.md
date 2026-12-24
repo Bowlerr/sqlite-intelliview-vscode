@@ -21,6 +21,11 @@
 - Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
 - The cancel button of a cell no longer saves the text. It did when it was pressed for longer than a moment, pressed near its right edge, or reached with the Tab key. Enter now works on the cancel and save buttons, and Escape cancels from them too. A cell also stays open when another window takes the focus only for an instant.
 - The message for a cell that could not be saved now says "Failed to update cell" once instead of three times, and always gives the whole reason.
+- Saving an edit could leave an encrypted (SQLCipher) database empty. Now the new content is checked first, and only a complete one replaces the old. If a save fails, the file stays as it was and a message says so, even if its tab is already closed.
+- Encrypted databases no longer leave decrypted copies in the temporary folder. A copy now exists only while `sqlcipher` reads or writes the database, and only your user account can open it. Earlier versions could leave files named `decrypted_*.db` there. You can delete them after restarting VS Code.
+- An edit to an encrypted database now keeps its `user_version`, `application_id` and WAL mode, and the permissions of the file. Before, it reset them.
+- An encrypted database in WAL mode is no longer reloaded again and again while nobody changes it. If another program changes a large encrypted database every few seconds, the changes now appear while it goes on.
+- A query no longer fails with "Database appears to be encrypted" while the database is being reloaded.
 - Starting a cell edit no longer logs a `tables is not defined` error.
 
 ## [0.5.3] - 2026-12-23

@@ -1,16 +1,14 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { exec, execFile, spawn } from 'child_process';
-import { promisify } from 'util';
 import { randomUUID } from 'crypto';
+import { readDatabaseFileState } from './databaseFileState';
 import { markInternalUpdate } from './databaseWatcher';
+import { replaceFile } from './replaceFile';
+import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing } from './sqlcipher';
 import { hasWalFiles, checkpointWalWithRetry, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
 import { normalizePageSize, normalizeTablePage, readRowLimitSettings, RowLimitReader } from './rowLimits';
 import { isSerializedIntegerIdentityValue, SerializedIntegerIdentityValue } from './integerIdentity';
-
-const execAsync = promisify(exec);
-const execFileAsync = promisify(execFile);
 
 // For now, we'll use sql.js which works in both Node.js and browser environments
 // Later we can add native sqlite3 support for better performance
@@ -119,12 +117,19 @@ export interface Change {
   rowData?: any[];
 }
 
+/** Saves of encrypted databases that have not finished yet, by path. Closing their connection does not stop them. */
+const unfinishedSaves = new Map<string, Promise<void>>();
+
 export class DatabaseService {
     private db: any = null;
     private SQL: any = null;
-    private tempDecryptedPath: string | null = null;
     private currentDatabasePath: string | null = null;
     private currentEncryptionKey: string | null = null;
+    /** What an encrypted file had besides its tables when it was opened. */
+    private encryptedFileSettings: DatabaseSettings | undefined;
+    private lastFileState: string | undefined;
+    /** Counts how often the database was closed, so that an opening notices when it has been overtaken. */
+    private closings = 0;
     private editQueue: Promise<void> = Promise.resolve();
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
@@ -349,13 +354,28 @@ export class DatabaseService {
         }
     }
 
+    /** What the file contained when this connection last read or wrote it, see readDatabaseFileState. */
+    get fileState(): string | undefined {
+        return this.lastFileState;
+    }
+
     async openDatabase(databasePath: string, encryptionKey?: string): Promise<void> {
+        // An edit can be waiting for this.
+        await finishBeforeClosing(this.readDatabase(databasePath, encryptionKey));
+    }
+
+    private async readDatabase(databasePath: string, encryptionKey?: string): Promise<void> {
+        this.closeDatabase();
+        const closings = this.closings;
+        const throwIfClosed = () => {
+            if (this.closings !== closings) {
+                throw new Error('The database was closed before it had finished opening.');
+            }
+        };
         await this.initialize();
-        
-        // Store the database path and encryption key for later use
-        this.currentDatabasePath = databasePath;
-        this.currentEncryptionKey = encryptionKey || null;
-        
+        // An edit may still be on its way to this file, through a connection that is closed by now.
+        await unfinishedSaves.get(databasePath);
+
         try {
             const settings = this.getSettings();
 
@@ -410,12 +430,14 @@ export class DatabaseService {
             }
 
             let dataToLoad: Buffer;
-            let pathToRead = databasePath;
+            let encryptedFileSettings: DatabaseSettings | undefined;
+            throwIfClosed();
+            // Taken before reading, so that a change made while reading counts as new.
+            this.lastFileState = readDatabaseFileState(databasePath);
 
             // If encryption key is provided, try to decrypt the database
             if (encryptionKey) {
-                pathToRead = await this.decryptDatabase(databasePath, encryptionKey);
-                dataToLoad = fs.readFileSync(pathToRead);
+                ({ data: dataToLoad, settings: encryptedFileSettings } = await this.decryptDatabase(databasePath, encryptionKey));
             } else {
                 dataToLoad = fs.readFileSync(databasePath);
                 
@@ -439,75 +461,50 @@ export class DatabaseService {
                 }
             }
             
+            throwIfClosed();
             this.db = new this.SQL.Database(dataToLoad);
             this.currentDatabasePath = databasePath;
             this.currentEncryptionKey = encryptionKey || null;
+            this.encryptedFileSettings = encryptedFileSettings;
             
             // Test the database by running a simple query
             try {
                 this.db.exec("SELECT name FROM sqlite_master LIMIT 1");
+                if (encryptedFileSettings) {
+                    this.db.run(`PRAGMA user_version = ${encryptedFileSettings.userVersion}`);
+                    this.db.run(`PRAGMA application_id = ${encryptedFileSettings.applicationId}`);
+                }
             } catch (error) {
                 throw new Error('Database file appears to be corrupted or invalid');
             }
             
         } catch (error) {
-            this.closeDatabase();
+            // An overtaken opening must not close what has been opened since.
+            if (this.closings === closings) {
+                this.closeDatabase();
+            }
             throw error;
         }
     }
 
-    private async decryptDatabase(databasePath: string, encryptionKey: string): Promise<string> {
+    private async decryptDatabase(databasePath: string, encryptionKey: string): Promise<DecryptedDatabase> {
         try {
-            await this.ensureSqlCipherAvailable();
-
-            // Create a temporary file for the decrypted database
-            const tempDir = require('os').tmpdir();
-            const tempFileName = `decrypted_${Date.now()}_${Math.random().toString(36).substr(2, 9)}.db`;
-            this.tempDecryptedPath = path.join(tempDir, tempFileName);
-
-            // Escape the encryption key to handle special characters
-            const escapedKey = encryptionKey.replace(/'/g, "''");
-
-            const escapedTempPath = this.tempDecryptedPath.replace(/'/g, "''");
-            const sqlCommands = [
-                `PRAGMA key = '${escapedKey}';`,
-                `ATTACH DATABASE '${escapedTempPath}' AS plaintext KEY '';`,
-                `SELECT sqlcipher_export('plaintext');`,
-                `DETACH DATABASE plaintext;`,
-                `.quit`
-            ].join('\n') + '\n';
-
             this.debugLog('Decrypt', 'Attempting to decrypt database with SQLCipher...');
-            await this.runSqlCipher(databasePath, sqlCommands);
-
-            // Verify the decrypted file exists and is valid
-            if (!fs.existsSync(this.tempDecryptedPath)) {
-                throw new Error('Failed to decrypt database. The decrypted file was not created. Please check your encryption key.');
-            }
-
-            const decryptedData = fs.readFileSync(this.tempDecryptedPath);
-            if (decryptedData.length === 0) {
+            const decrypted = await decryptDatabase(databasePath, encryptionKey);
+            if (decrypted.data.length === 0) {
                 throw new Error('Decrypted database is empty. Please check your encryption key.');
             }
 
             // Verify it's a valid SQLite file
-            const header = decryptedData.subarray(0, 16).toString();
+            const header = decrypted.data.subarray(0, 16).toString();
             if (!header.includes('SQLite format 3')) {
                 throw new Error('Decryption failed - output is not a valid SQLite database. Please check your encryption key.');
             }
 
             this.debugLog('Decrypt', 'Database successfully decrypted');
-            return this.tempDecryptedPath;
+            return decrypted;
 
         } catch (error) {
-            // Clean up temp file if it was created
-            if (this.tempDecryptedPath && fs.existsSync(this.tempDecryptedPath)) {
-                try {
-                    fs.unlinkSync(this.tempDecryptedPath);
-                } catch {}
-                this.tempDecryptedPath = null;
-            }
-            
             this.debugError('Decrypt', 'Decryption error:', error);
             
             if (error instanceof Error) {
@@ -521,79 +518,6 @@ export class DatabaseService {
                 throw new Error('Failed to decrypt database. Please check your encryption key.');
             }
         }
-    }
-
-    private async ensureSqlCipherAvailable(): Promise<void> {
-        try {
-            await execFileAsync('sqlcipher', ['-version']);
-        } catch {
-            throw new Error('SQLCipher not found. Please install SQLCipher to decrypt encrypted databases.');
-        }
-    }
-
-    private async runSqlCipher(dbPath: string, sqlCommands: string, timeoutMs: number = 30000): Promise<void> {
-        return new Promise((resolve, reject) => {
-            const sqlcipher = spawn('sqlcipher', [dbPath], {
-                stdio: ['pipe', 'pipe', 'pipe']
-            });
-
-            let stdout = '';
-            let stderr = '';
-            let finished = false;
-
-            const timeout = setTimeout(() => {
-                if (finished) {
-                    return;
-                }
-                finished = true;
-                sqlcipher.kill();
-                reject(new Error(`SQLCipher command timed out after ${timeoutMs / 1000} seconds`));
-            }, timeoutMs);
-
-            sqlcipher.stdout.on('data', (data) => {
-                stdout += data.toString();
-            });
-
-            sqlcipher.stderr.on('data', (data) => {
-                stderr += data.toString();
-            });
-
-            sqlcipher.on('error', (err) => {
-                if (finished) {
-                    return;
-                }
-                finished = true;
-                clearTimeout(timeout);
-                reject(new Error(`Failed to spawn sqlcipher: ${err.message}`));
-            });
-
-            sqlcipher.on('close', (code) => {
-                if (finished) {
-                    return;
-                }
-                finished = true;
-                clearTimeout(timeout);
-                if (code === 0) {
-                    resolve();
-                } else {
-                    reject(new Error(`SQLCipher exited with code ${code}: ${stderr || stdout}`));
-                }
-            });
-
-            sqlcipher.stdin.write(sqlCommands, (err) => {
-                if (err) {
-                    if (finished) {
-                        return;
-                    }
-                    finished = true;
-                    clearTimeout(timeout);
-                    sqlcipher.kill();
-                    reject(new Error(`Failed to write to sqlcipher stdin: ${err.message}`));
-                } else {
-                    sqlcipher.stdin.end();
-                }
-            });
-        });
     }
 
     async getTables(): Promise<TableInfo[]> {
@@ -1058,12 +982,13 @@ export class DatabaseService {
         }
     }
 
-    private captureFileState(): Buffer {
+    /** An encrypted file is replaced as the last step of a save. A failed save has not changed it, so there is nothing to restore. */
+    private captureFileState(): Buffer | undefined {
         if (!this.currentDatabasePath) {
             throw new Error('No database path available for saving');
         }
 
-        return fs.readFileSync(this.currentDatabasePath);
+        return this.currentEncryptionKey ? undefined : fs.readFileSync(this.currentDatabasePath);
     }
 
     private captureConnectionPragmas(): Array<[string, number]> {
@@ -1090,6 +1015,10 @@ export class DatabaseService {
     }
 
     private restoreDatabaseState(databaseState: Uint8Array, fileState?: Buffer): void {
+        if (!this.db) {
+            // The connection was closed during the save.
+            return;
+        }
         const settings = this.captureConnectionPragmas();
         const restoredDatabase = new this.SQL.Database(databaseState);
         try {
@@ -1104,9 +1033,6 @@ export class DatabaseService {
 
         if (this.currentDatabasePath && fileState) {
             fs.writeFileSync(this.currentDatabasePath, fileState);
-        }
-        if (this.tempDecryptedPath) {
-            fs.writeFileSync(this.tempDecryptedPath, Buffer.from(databaseState));
         }
     }
 
@@ -1407,7 +1333,6 @@ export class DatabaseService {
 
         this.debugLog('SaveFile', 'Starting save operation');
         this.debugLog('SaveFile', `Current database path: ${this.currentDatabasePath}`);
-        this.debugLog('SaveFile', `Temp decrypted path: ${this.tempDecryptedPath}`);
 
         try {
             // Reuse the caller's committed export when available.
@@ -1416,22 +1341,20 @@ export class DatabaseService {
             
             this.debugLog('SaveFile', `Exported ${buffer.length} bytes`);
             
-            // Write back to the original file (not the temp decrypted file if using encryption)
             const targetPath = this.currentDatabasePath;
             if (!targetPath) {
                 throw new Error('No database path available for saving');
             }
 
             // If we're working with an encrypted database, we need to re-encrypt
-            if (this.tempDecryptedPath) {
+            if (this.currentEncryptionKey) {
                 this.debugLog('SaveFile', 'Saving to encrypted database');
-                // Write to temp file first, then re-encrypt
-                fs.writeFileSync(this.tempDecryptedPath, buffer);
-                await this.reEncryptDatabase(targetPath);
+                await this.reEncryptDatabase(buffer, this.currentEncryptionKey, targetPath);
             } else {
                 this.debugLog('SaveFile', `Saving to unencrypted database: ${targetPath}`);
                 // Direct write to unencrypted database
                 fs.writeFileSync(targetPath, buffer);
+                this.lastFileState = readDatabaseFileState(targetPath);
             }
             
             this.debugLog('SaveFile', 'Changes saved to database file successfully');
@@ -1443,54 +1366,51 @@ export class DatabaseService {
     }
 
     /**
-     * Re-encrypt the database file after making changes
+     * Re-encrypt the database file after making changes.
+     * The connection can be closed at any time while this is running. The save then finishes without it,
+     * so everything it needs from the open database is read before the first await.
      */
-    private async reEncryptDatabase(originalPath: string): Promise<void> {
-        if (!this.tempDecryptedPath || !this.currentEncryptionKey) {
-            throw new Error('Cannot re-encrypt: missing decrypted file or encryption key');
-        }
-
+    private async reEncryptDatabase(data: Buffer, encryptionKey: string, originalPath: string): Promise<void> {
+        const settings: DatabaseSettings = {
+            walMode: false,
+            ...this.encryptedFileSettings,
+            userVersion: this.readNumber('PRAGMA user_version'),
+            applicationId: this.readNumber('PRAGMA application_id')
+        };
+        this.debugLog('ReEncrypt', 'Re-encrypting database with SQLCipher...');
+        const save = encryptDatabase(data, encryptionKey, settings, this.createCompletenessCheck(), encryptedPath => {
+            replaceFile(encryptedPath, originalPath);
+            this.lastFileState = readDatabaseFileState(originalPath);
+        });
+        const end = save.catch(() => undefined);
+        unfinishedSaves.set(originalPath, end);
         try {
-            await this.ensureSqlCipherAvailable();
-            // Create a new temporary encrypted file
-            const tempDir = require('os').tmpdir();
-            const tempEncryptedFile = path.join(tempDir, `encrypted_${Date.now()}_${Math.random().toString(36).substr(2, 9)}.db`);
-            
-            // Escape the encryption key
-            const escapedKey = this.currentEncryptionKey.replace(/'/g, "''");
-            const escapedTempEncryptedPath = tempEncryptedFile.replace(/'/g, "''");
-            
-            const sqlCommands = [
-                `ATTACH DATABASE '${escapedTempEncryptedPath}' AS encrypted KEY '${escapedKey}';`,
-                `SELECT sqlcipher_export('encrypted');`,
-                `DETACH DATABASE encrypted;`,
-                `.quit`
-            ].join('\n') + '\n';
-            
-            this.debugLog('ReEncrypt', 'Re-encrypting database with SQLCipher...');
-            await this.runSqlCipher(this.tempDecryptedPath, sqlCommands);
-            
-            // Verify the encrypted file was created
-            if (!fs.existsSync(tempEncryptedFile)) {
-                throw new Error('Failed to create re-encrypted database file');
-            }
-            
-            // Replace the original file with the new encrypted version
-            fs.copyFileSync(tempEncryptedFile, originalPath);
-            
-            // Cleanup failure does not invalidate the successfully replaced database.
-            try {
-                fs.unlinkSync(tempEncryptedFile);
-            } catch (error) {
-                this.debugWarn('ReEncrypt', `Failed to remove temporary encrypted file ${tempEncryptedFile}:`, error);
-            }
-            
+            await save;
             this.debugLog('ReEncrypt', 'Database re-encrypted successfully');
-            
         } catch (error) {
             this.debugError('ReEncrypt', 'Re-encryption error:', error);
             throw new Error(`Failed to re-encrypt database: ${error}`);
+        } finally {
+            if (unfinishedSaves.get(originalPath) === end) {
+                unfinishedSaves.delete(originalPath);
+            }
         }
+    }
+
+    /** A complete copy of the open database has as many objects, and as many rows in every table. */
+    private createCompletenessCheck(): CompletenessCheck {
+        // SQLite creates its own objects itself, and virtual tables have no rows of their own.
+        const isUserObject = `name NOT LIKE 'sqlite\\_%' ESCAPE '\\'`;
+        const tables = this.db.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND rootpage > 0 AND ${isUserObject}`);
+        const queries = [
+            `SELECT count(*) FROM sqlite_master WHERE ${isUserObject}`,
+            ...(tables[0]?.values ?? []).map(([name]: [string]) => `SELECT count(*) FROM ${this.quoteIdentifier(name)} NOT INDEXED`)
+        ];
+        return { queries, results: queries.map(query => String(this.readNumber(query))) };
+    }
+
+    private readNumber(query: string): number {
+        return Number(this.db.exec(query)[0].values[0][0]);
     }
 
     async getTableSchema(tableName: string): Promise<QueryResult> {
@@ -1579,6 +1499,7 @@ export class DatabaseService {
     }
 
     closeDatabase(): void {
+        this.closings++;
         if (this.db) {
             this.db.close();
             this.db = null;
@@ -1587,15 +1508,5 @@ export class DatabaseService {
         // Clear stored paths and keys
         this.currentDatabasePath = null;
         this.currentEncryptionKey = null;
-        
-        // Clean up temporary decrypted file
-        if (this.tempDecryptedPath && fs.existsSync(this.tempDecryptedPath)) {
-            try {
-                fs.unlinkSync(this.tempDecryptedPath);
-            } catch (error) {
-                console.warn('Failed to clean up temporary file:', error);
-            }
-            this.tempDecryptedPath = null;
-        }
     }
 }

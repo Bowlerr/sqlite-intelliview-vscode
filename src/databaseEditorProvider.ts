@@ -1,8 +1,10 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import { readDatabaseFileState } from './databaseFileState';
 import { DatabaseService, OutdatedCellError, RowIdentity } from './databaseService';
 import { DatabaseWatcher } from './databaseWatcher';
+import { plainText } from './plainText';
 import type { ExtensionToWebviewMessage, WebviewSettingsPayload } from './webviewMessages';
 import { isWebviewToExtensionMessage } from './webviewMessages';
 import { readRowLimitSettings, RowLimitReader } from './rowLimits';
@@ -20,6 +22,16 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     public static readonly viewType = 'sqlite-intelliview-vscode.databaseEditor';
     private static activeProvider: DatabaseEditorProvider | undefined;
     private activeConnections: Map<string, DatabaseService> = new Map();
+    /** The keys of open files. The page leaves the key out of some requests, which can come while there is no connection. */
+    private encryptionKeys: Map<string, string> = new Map();
+    /** Connections that are still being opened, with the same keys as activeConnections */
+    private openings: Map<string, { dbService: DatabaseService; connection: Promise<DatabaseService> }> = new Map();
+    /** Databases whose files were touched while they were being opened */
+    private touchedWhileOpening: Set<string> = new Set();
+    /** What a database file contained when opening it failed. Trying again only makes sense once it has changed. */
+    private failedFileStates: Map<string, string | undefined> = new Map();
+    /** Editors that were closed. A save can finish after that. */
+    private closedPanels: WeakSet<vscode.WebviewPanel> = new WeakSet();
     /** Track last sync state per database for delta updates */
     private lastSync: Map<string, TableSyncState> = new Map();
     private databaseWatcher: DatabaseWatcher = new DatabaseWatcher();
@@ -154,18 +166,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         // Note: watcher config is snapshotted at open time. If walMonitoring or
         // externalRefreshDebounceMs changes, the watcher must be re-registered to apply it.
         if (settings.walMonitoring) {
-            this.databaseWatcher.addWatcher(uri.fsPath, () => {
-                // On external change, close all in-memory connections for this file
-                this.handleExternalDatabaseChange(uri.fsPath);
-                // Notify the webview for this file if open
-                const panel = this.webviewPanels.get(uri.fsPath);
-                if (panel) {
-                    void this.postWebviewMessage(panel.webview, {
-                        type: 'externalDatabaseChanged',
-                        databasePath: uri.fsPath
-                    });
-                }
-            }, settings.externalRefreshDebounceMs);
+            this.databaseWatcher.addWatcher(uri.fsPath, () => this.handleDatabaseFileEvent(uri.fsPath), settings.externalRefreshDebounceMs);
         }
         return {
             uri,
@@ -173,6 +174,9 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 this.closeConnection(uri.fsPath);
                 this.databaseWatcher.removeWatcher(uri.fsPath);
                 this.webviewPanels.delete(uri.fsPath);
+                this.encryptionKeys.delete(uri.fsPath);
+                this.touchedWhileOpening.delete(uri.fsPath);
+                this.failedFileStates.delete(uri.fsPath);
             }
         };
     }
@@ -271,6 +275,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
         // Handle webview disposal
         webviewPanel.onDidDispose(() => {
+            this.closedPanels.add(webviewPanel);
             this.closeConnection(document.uri.fsPath);
             this.webviewPanels.delete(document.uri.fsPath);
         });
@@ -599,6 +604,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 tableColumns: tableColumns
             });
         } catch (error) {
+            if (this.closedPanels.has(webviewPanel)) {
+                // The file can be open in a new editor by now, which has a connection of its own.
+                return;
+            }
             // Close the connection if it failed
             this.closeConnection(databasePath, key);
             this.postWebviewMessage(webviewPanel.webview, {
@@ -789,6 +798,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         try {
             const dbService = await this.getOrCreateConnection(databasePath, key);
             const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue, expectedValue);
+            if (this.closedPanels.has(webviewPanel)) {
+                this.invalidateCachesForDatabase(databasePath);
+                return;
+            }
 
             // Send success response
             this.postWebviewMessage(webviewPanel.webview, {
@@ -804,6 +817,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             });
         } catch (error) {
             this.debugError('handleCellUpdateRequest', 'Cell update failed:', error);
+            if (this.closedPanels.has(webviewPanel)) {
+                this.reportUnsavedChange(databasePath, error);
+                return;
+            }
             this.postWebviewMessage(webviewPanel.webview, {
                 type: 'cellUpdateError',
                 success: false,
@@ -1021,6 +1038,9 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             // Triggers and foreign-key cascades can change any table. Retire
             // pending reads too, so their old totals cannot refill the cache.
             this.invalidateCachesForDatabase(databasePath);
+            if (this.closedPanels.has(webviewPanel)) {
+                return;
+            }
             const previousSync = this.lastSync.get(databasePath);
             let refreshSync: TableSyncState | undefined;
             if (previousSync) {
@@ -1045,6 +1065,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     refreshSync.pageSize, true, refreshSync, true);
             }
         } catch (error) {
+            if (this.closedPanels.has(webviewPanel)) {
+                this.reportUnsavedChange(databasePath, error);
+                return;
+            }
             this.postWebviewMessage(webviewPanel.webview, {
                 type: 'deleteRowsError', tableName, requestId,
                 message: `Failed to delete selected rows: ${error}`
@@ -1073,6 +1097,9 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
             // Invalidate caches for this table so subsequent reads are fresh.
             this.invalidateCachesForTable(databasePath, tableName);
+            if (this.closedPanels.has(webviewPanel)) {
+                return;
+            }
             
             // Send success response
             this.postWebviewMessage(webviewPanel.webview, {
@@ -1085,6 +1112,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             this.debugLog('DeleteRow', 'Row deletion completed successfully');
         } catch (error) {
             this.debugError('DeleteRow', 'Row deletion failed:', error);
+            if (this.closedPanels.has(webviewPanel)) {
+                this.reportUnsavedChange(databasePath, error);
+                return;
+            }
             this.postWebviewMessage(webviewPanel.webview, {
                 type: 'deleteRowError',
                 success: false,
@@ -1095,10 +1126,16 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         }
     }
 
+    /** The page that asked for the change is gone, so the message goes to the VS Code window. */
+    private reportUnsavedChange(databasePath: string, error: unknown): void {
+        const reason = error instanceof Error ? error.message : String(error);
+        void vscode.window.showErrorMessage(plainText(`A change to ${path.basename(databasePath)} was not saved. ${reason}`));
+    }
+
     // Connection management methods
     private async getOrCreateConnection(databasePath: string, key?: string): Promise<DatabaseService> {
         // Normalize the key to handle undefined, null, and empty string consistently
-        const normalizedKey = key || '';
+        const normalizedKey = key || this.encryptionKeys.get(databasePath) || '';
         const connectionKey = `${databasePath}:${normalizedKey}`;
         
         this.debugLog('Connection', `Getting connection for: ${databasePath}, key: ${normalizedKey ? '[PROVIDED]' : '[EMPTY]'}`);
@@ -1118,27 +1155,55 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             }
         }
         
+        // Requests that arrive while the database is being opened share that connection.
+        const opening = this.openings.get(connectionKey) ?? (normalizedKey ? undefined : this.findOpening(databasePath));
+        if (opening) {
+            this.debugLog('Connection', 'Waiting for the connection that is being opened');
+            return opening.connection;
+        }
+
         this.debugLog('Connection', 'Creating new connection');
         const dbService = new DatabaseService(this.readRowLimit);
-        await dbService.openDatabase(databasePath, normalizedKey || undefined);
-        this.activeConnections.set(connectionKey, dbService);
-        
-        return dbService;
-    }
-    
-    private async ensureConnection(databasePath: string, key?: string): Promise<DatabaseService> {
-        const normalizedKey = key || '';
-        const connectionKey = `${databasePath}:${normalizedKey}`;
-        let connection = this.activeConnections.get(connectionKey);
-        
-        if (!connection) {
-            // Create new connection
-            connection = new DatabaseService(this.readRowLimit);
-            await connection.openDatabase(databasePath, normalizedKey || undefined);
-            this.activeConnections.set(connectionKey, connection);
-        }
-        
+        const connection = this.openConnection(dbService, databasePath, connectionKey, normalizedKey || undefined);
+        this.openings.set(connectionKey, { dbService, connection });
         return connection;
+    }
+
+    private async openConnection(dbService: DatabaseService, databasePath: string, connectionKey: string, key?: string): Promise<DatabaseService> {
+        const isCurrent = () => this.openings.get(connectionKey)?.dbService === dbService;
+        try {
+            await dbService.openDatabase(databasePath, key);
+            if (!isCurrent()) {
+                throw new Error('The database was closed.');
+            }
+            this.activeConnections.set(connectionKey, dbService);
+            this.encryptionKeys.set(databasePath, key ?? '');
+            this.failedFileStates.delete(databasePath);
+            return dbService;
+        } catch (error) {
+            if (isCurrent()) {
+                this.failedFileStates.set(databasePath, dbService.fileState);
+                throw error;
+            }
+            // closeConnection has ended this opening. After a reload there is a newer connection to use instead.
+            const newerConnection = this.activeConnections.get(connectionKey) ?? this.openings.get(connectionKey)?.connection;
+            if (!newerConnection) {
+                throw error;
+            }
+            return newerConnection;
+        } finally {
+            if (isCurrent()) {
+                this.openings.delete(connectionKey);
+            }
+            if (!this.findOpening(databasePath) && this.touchedWhileOpening.delete(databasePath)) {
+                // The requests that waited for this connection are answered before the next turn begins.
+                setImmediate(() => this.handleDatabaseFileEvent(databasePath));
+            }
+        }
+    }
+
+    private findOpening(databasePath: string) {
+        return Array.from(this.openings).find(([connectionKey]) => connectionKey.startsWith(`${databasePath}:`))?.[1];
     }
 
     private closeConnection(databasePath: string, key?: string): void {
@@ -1161,6 +1226,13 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 }
             }
             keysToDelete.forEach(key => this.activeConnections.delete(key));
+            for (const [connectionKey, { dbService }] of this.openings) {
+                if (connectionKey.startsWith(`${databasePath}:`)) {
+                    // Its result would be out of date, or nobody would ever close it.
+                    dbService.closeDatabase();
+                    this.openings.delete(connectionKey);
+                }
+            }
             if (!this.webviewPanels.has(databasePath)) {
                 this.lastSync.delete(databasePath);
             } else {
@@ -1174,6 +1246,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             connection.closeDatabase();
         }
         this.activeConnections.clear();
+        for (const { dbService } of this.openings.values()) {
+            dbService.closeDatabase();
+        }
+        this.openings.clear();
         this.lastSync.clear();
     }
 
@@ -1186,6 +1262,41 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         this.databaseWatcher.disposeAll();
         this.webviewPanels.clear();
         this.closeAllConnections();
+    }
+
+    /** Something has touched the files of a database. That can also have been this extension, which creates and deletes a -wal file by reading. */
+    private handleDatabaseFileEvent(databasePath: string): void {
+        if (this.findOpening(databasePath)) {
+            // Show what is being read before looking at the file again. If every change started a new
+            // opening instead, a large database that changes often would never be shown at all.
+            this.touchedWhileOpening.add(databasePath);
+            return;
+        }
+        if (!this.hasChangedOnDisk(databasePath)) {
+            this.debugLog('DatabaseChange', `Nothing new in ${databasePath}`);
+            return;
+        }
+        // On external change, close all in-memory connections for this file
+        void this.handleExternalDatabaseChange(databasePath);
+        // Notify the webview for this file if open
+        const panel = this.webviewPanels.get(databasePath);
+        if (panel) {
+            void this.postWebviewMessage(panel.webview, {
+                type: 'externalDatabaseChanged',
+                databasePath
+            });
+        }
+    }
+
+    /** Whether a database contains something else than this extension has last read from it or written to it. */
+    private hasChangedOnDisk(databasePath: string): boolean {
+        let knownState = this.failedFileStates.get(databasePath);
+        for (const [connectionKey, connection] of this.activeConnections) {
+            if (connectionKey.startsWith(`${databasePath}:`)) {
+                knownState = connection.fileState;
+            }
+        }
+        return readDatabaseFileState(databasePath) !== knownState;
     }
 
     public async handleExternalDatabaseChange(databasePath: string) {
