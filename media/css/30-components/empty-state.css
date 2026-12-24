@@ -26,7 +26,6 @@
   font-size: 1em;
   line-height: 1.5;
   max-width: 400px;
-  opacity: 0.85;
   overflow-wrap: anywhere;
 }
 
@@ -57,6 +56,12 @@
 #data-content {
   position: relative;
 }
+/* The panels clip what doesn't fit, so a long message has to scroll by itself. */
+#schema-content > .empty-state,
+#data-content > .empty-state {
+  min-height: 0;
+  overflow-y: auto;
+}
 .section:has(.table-item:hover) {
   overflow: visible;
   z-index: auto;
@@ -86,5 +91,13 @@
   .empty-state-description {
     font-size: 0.9em;
     max-width: 300px;
+  }
+}
+@media (max-height: 400px) {
+  .empty-state {
+    padding-top: 16px;
+  }
+  .empty-state-icon {
+    display: none;
   }
 }

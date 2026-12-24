@@ -11,6 +11,10 @@
 - Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
 - Starting a cell edit no longer logs a `tables is not defined` error.
 - Opening a table that can't be loaded, such as an FTS5 full-text table, now says so in the Data tab and gives the reason. The previous table's rows used to stay on screen under the new tab, where Delete Selected still deleted from the previous table.
+- If another program deletes the open table or makes it unreadable, the Data tab now says so too. The old rows used to stay, with editing and Delete Selected still on.
+- If only one page of a table can't be loaded, the page on screen now stays in use. Its rows couldn't be edited any more, and Next skipped the failed page.
+- When the file changes, the open table is now updated even if its rows can't be counted.
+- Switching tables right after scrolling no longer loses the scroll position.
 
 ## [0.5.3] - 2026-12-23
 

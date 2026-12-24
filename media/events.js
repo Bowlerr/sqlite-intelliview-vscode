@@ -74,11 +74,12 @@ function handleError(message) {
     elements.connectBtn.innerHTML = "Connect with Key";
   }
 
+  if (message.failedTable) {
+    handleTableLoadError(message);
+    return;
+  }
   if (typeof showError !== "undefined") {
     showError(message.message);
-  }
-  if (message.failedTable) {
-    displayTableLoadError(message.failedTable, message.reason || message.message);
   }
 }
 
@@ -1330,6 +1331,7 @@ function handleTableData(message) {
       });
     }
 
+    rereadTable = null;
     const pagination = acceptTablePagination(message);
     const wrapper = displayTableData(message.data, message.columns, message.tableName, {
       ...pagination,
@@ -2431,6 +2433,59 @@ function displayTableData(data, columns, tableName, options = {}) {
   return tableWrapper;
 }
 
+/** The table for which a failed read was followed by another one. */
+let rereadTable = null;
+
+/**
+ * The rows of a table could not be read. Fall back to a page that can be, or
+ * say in the data panel that the table could not be loaded.
+ * @param {Object} message - Error message with `failedTable`
+ */
+function handleTableLoadError({ failedTable: tableName, message, reason }) {
+  // If the second read fails too, the first failure has already been reported.
+  if (rereadTable !== tableName) showError(message);
+  rereadTable = null;
+
+  // The user may have opened something else before the failure arrived.
+  const state = getCurrentState();
+  if (tableName !== (state.activeTable || state.selectedTable)) return;
+
+  const wrapper = getRenderedDataTableWrapper();
+  if (wrapper?.dataset.table === tableName) {
+    if (tableHasUnsettledEdits(wrapper)) {
+      // Read the table again when the edit is finished.
+      wrapper.dataset.refreshAfterEdit = "true";
+      return;
+    }
+    const snapshot = getTableSnapshot(wrapper);
+    const shown = snapshot?.options;
+    const pageTurnFailed = shown &&
+      (Number(wrapper.dataset.currentPage) !== shown.page || Number(wrapper.dataset.pageSize) !== shown.pageSize);
+    // An empty page past the end is no page to go back to.
+    if (pageTurnFailed && snapshot.pageData.length) {
+      // Reading the page on screen again also makes it the one that the extension
+      // reloads when the file changes.
+      wrapper.dataset.currentPage = String(shown.page);
+      wrapper.dataset.pageSize = String(shown.pageSize);
+      captureCurrentDataViewState();
+      rereadTable = tableName;
+      requestTableSnapshot(wrapper);
+      return;
+    }
+    if (snapshot) snapshot.identitiesInvalid = true;
+  }
+
+  // The tab may remember a page that can't be read, although the first one can.
+  const { page, pageSize } = getTabViewState(tableName);
+  const defaultPageSize = effectiveTablePageSize();
+  if (page > 1 || effectiveTablePageSize(pageSize) > defaultPageSize) {
+    rereadTable = tableName;
+    window.selectTable(tableName, 1, Math.min(pageSize, defaultPageSize));
+    return;
+  }
+  displayTableLoadError(tableName, reason || message);
+}
+
 /**
  * Say in the data panel that the open table could not be loaded. Otherwise the
  * previous table's rows stay under the new tab, where Delete Selected still
@@ -2440,16 +2495,7 @@ function displayTableData(data, columns, tableName, options = {}) {
  */
 function displayTableLoadError(tableName, reason) {
   const { dataContent } = getAllDOMElements();
-  const state = getCurrentState();
-  // The user may have opened something else before the failure arrived.
-  if (!dataContent || tableName !== (state.activeTable || state.selectedTable)) {
-    return;
-  }
-  // The table's own rows can stay. If only turning a page failed, they and
-  // their paging controls are still right.
-  if (getRenderedDataTableWrapper()?.dataset.table === tableName) {
-    return;
-  }
+  if (!dataContent) return;
   dataContent.innerHTML = `
     <div class="empty-state">
       <div class="empty-state-icon">⚠️</div>
@@ -2597,7 +2643,8 @@ function initializeTableEvents(tableWrapper) {
         }
         scrollTimer = setTimeout(() => {
           const tableKey = tableWrapper.getAttribute("data-table");
-          if (!tableKey || typeof window.setTabViewState !== "function") {
+          // Rows that were replaced meanwhile report 0. Leaving the table has saved the position.
+          if (!scrollContainer.isConnected || !tableKey || typeof window.setTabViewState !== "function") {
             return;
           }
           window.setTabViewState(
