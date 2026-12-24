@@ -700,8 +700,9 @@ suite('Changes by another program', function () {
                 assert.strictEqual(await start(key).run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|edited too 3|three 1 ok');
                 if (when === 'right before a save') {
                     const oldFile = new Program(key ? 'sqlcipher' : sqlite3, path.join(folder, 'old.sqlite'), key);
-                    assert.strictEqual(await oldFile.run('SELECT * FROM people'), '1|one 2|two 3|three', 'the old file stays as it was');
+                    const people = await oldFile.run('SELECT * FROM people');
                     await oldFile.close();
+                    assert.strictEqual(people, '1|one 2|two 3|three', 'the old file stays as it was');
                 }
             });
         }
@@ -931,14 +932,14 @@ suite('Changes by another program', function () {
                 error.message === 'This may be a different row by now: its "title" is "Pay rent", and this cell holds "by me". Nothing was saved.');
         });
 
-        for (const [type, key, newKey] of [['TEXT', 'a', 'b'], ['INTEGER', 1, 2]] as const) {
+        for (const [type, key, newKey] of [['TEXT PRIMARY KEY NOT NULL', 'a', 'b'], ['TEXT PRIMARY KEY', 'a', 'b'], ['INTEGER PRIMARY KEY', 1, 2]] as const) {
             for (const [what, { changes, refusal }] of Object.entries({
                 'has added a row with it': { changes: `INSERT INTO settings VALUES ('${newKey}','same')`, refusal: /UNIQUE constraint failed/ },
-                'has replaced the row by one with it': { changes: `DELETE FROM settings; INSERT INTO settings VALUES ('${newKey}','other')`, refusal: /this row was changed or deleted meanwhile/ }
+                'has replaced the row by one with it': { changes: `DELETE FROM settings; INSERT INTO settings VALUES ('${newKey}','other')`, refusal: /this row was changed or deleted meanwhile|This may be a different row by now/ }
             })) {
                 test(`a new key is not taken for saved because another program ${what} (${type})`, async () => {
                     const program = start();
-                    await program.run(`CREATE TABLE settings(key ${type} PRIMARY KEY NOT NULL, value); INSERT INTO settings VALUES ('${key}','same')`);
+                    await program.run(`CREATE TABLE settings(key ${type}, value); INSERT INTO settings VALUES ('${key}','same')`);
                     await service.openDatabase(databasePath);
                     const { rowIdentities: [shown], values: [shownRow] } = await service.getTableData('settings');
                     let current = '';

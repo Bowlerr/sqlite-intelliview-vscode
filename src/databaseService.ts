@@ -1149,12 +1149,13 @@ export class DatabaseService {
 
     /** Whether an earlier attempt of an edit is in the file, although it failed. */
     private isSaved(attempt: CellUpdateResult, tableName: string, definition: TableIdentityDefinition, identity: RowIdentity, columnName: string): boolean {
-        if (JSON.stringify(attempt.identity.parts) === JSON.stringify(identity.parts)) {
+        if (![...definition.columns, ...definition.nullableKey ?? []].includes(columnName)) {
             return !this.findObjection(tableName, definition, attempt.identity, columnName, attempt.value, attempt.row);
         }
         // Another program can have added a row with the new key as well. Then the old one is still there, or the rest of the row is different.
+        const isOldRowGone = JSON.stringify(attempt.identity.parts) === JSON.stringify(identity.parts) || !this.readShownRow(tableName, identity);
         const row = this.readShownRow(tableName, attempt.identity)?.row;
-        return !this.readShownRow(tableName, identity) && !!row?.every((value, index) => this.isShownAs(value, attempt.row?.[index]));
+        return isOldRowGone && !!row?.every((value, index) => this.isShownAs(value, attempt.row?.[index]));
     }
 
     private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue: unknown, expectedRow: unknown[] | undefined, attempts: CellUpdateResult[]): Promise<CellUpdateResult> {
