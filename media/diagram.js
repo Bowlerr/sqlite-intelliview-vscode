@@ -22,8 +22,8 @@ class D3ERDiagram {
     this.simulation = null;
     this.zoom = null;
     this.data = null;
-    // Where the running movement of the view ends
-    this.target = null;
+    // The running movement of the view, with the view it ends with
+    this.movement = null;
     // The view that shows the whole diagram, once it was fitted
     this.fittedView = null;
 
@@ -714,18 +714,20 @@ class D3ERDiagram {
 
   // The view, or the one that the running movement ends with, so that quick presses add up
   currentView() {
-    return this.target || d3.zoomTransform(this.svg.node());
+    return this.movement?.view || d3.zoomTransform(this.svg.node());
   }
 
   moveTo(view, duration) {
-    this.target = view;
+    // An object of its own, because two movements can end with the same view, as two presses of Reset do
+    const movement = { view };
+    this.movement = movement;
     this.svg
       .transition()
       .duration(duration)
       .call(this.zoom.transform, view)
       .on("end.view interrupt.view cancel.view", () => {
-        if (this.target === view) {
-          this.target = null;
+        if (this.movement === movement) {
+          this.movement = null;
         }
       });
   }
@@ -819,6 +821,10 @@ class D3ERDiagram {
       })
     );
     try {
+      // The page stands still while a large picture is made, so let it show the pressed button first.
+      await new Promise((resolve) => {
+        requestAnimationFrame(() => setTimeout(resolve));
+      });
       await img.decode();
       const ctx = canvas.getContext("2d");
       ctx.fillStyle = background;

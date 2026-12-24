@@ -269,12 +269,8 @@ class DiagramManager {
     // Unlike disabled, this leaves the keyboard focus on the button.
     button.setAttribute("aria-disabled", "true");
     try {
-      // The page stands still while a large picture is made, so show the button's new state first.
-      await new Promise((resolve) => {
-        requestAnimationFrame(() => setTimeout(resolve));
-      });
       await this.currentDiagram.exportAsPNG();
-      // Presses from that time come before this timer.
+      // Presses that had to wait until the page was free come before this timer.
       await new Promise((resolve) => setTimeout(resolve));
     } finally {
       button.removeAttribute("aria-disabled");

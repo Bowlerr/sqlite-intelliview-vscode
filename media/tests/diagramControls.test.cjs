@@ -222,6 +222,12 @@ test('quick presses add up', async t => {
   button('Zoom In').click();
   pass(400);
   isFitted('Zoom Out during the movement of Fit, then Zoom In');
+  for (const name of ['Reset', 'Reset', 'Zoom In']) {
+    button(name).click();
+    pass(100);
+  }
+  pass(400);
+  near(view().k, 1.5, 'Zoom In after two quick presses of Reset');
 });
 
 test('a press goes on from the view that the wheel has left', async t => {
@@ -481,6 +487,16 @@ test('Export PNG saves the whole diagram in the colors of the theme, wherever th
   assert.equal(picture.style.getPropertyValue('--vscode-foreground').trim(), 'rgb(4, 5, 6)');
   assert.equal(picture.style.getPropertyValue('--vscode-font-family').trim(), '"Some Font", serif');
   assert.notEqual(find('.main-group').getAttribute('transform'), null, 'the page keeps its own view');
+});
+
+test('Export PNG saves the diagram as it was at the press, even if another tab is opened at once', async t => {
+  const { win, button, openTab, pass } = await openDiagram(t), watched = watchExport(win);
+  button('Export PNG').click();
+  openTab('data');
+  pass(60);
+  await settled();
+  assert.equal(watched.picture.getAttribute('viewBox'), '60 10 480 280');
+  assert.equal(watched.saved.length, 1);
 });
 
 test('a very large diagram is exported at a size that a canvas can hold', async t => {
