@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
+const { inspect } = require('node:util');
 const { JSDOM } = require('jsdom');
 
 const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
@@ -18,7 +19,7 @@ const diagram = {
   tables: [{ name: 'authors', columns: [id] }, { name: 'books', columns: [id, { name: 'author_id', type: 'INTEGER' }] }],
   relationships: [{ table: 'books', foreignKeys: [{ column: 'author_id', referencedTable: 'authors', referencedColumn: 'id' }] }],
 };
-const actions = ['Zoom In', 'Zoom Out', 'Reset', 'Fit', 'Export PNG'];
+const actions = ['Refresh', 'Zoom In', 'Zoom Out', 'Reset', 'Fit', 'Export PNG'];
 
 /**
  * Open the page on a connected database. JSDOM has no layout: `panel` is the size of the drawing's panel, which a test can
@@ -34,6 +35,8 @@ async function openPage(t, { panel = { width: 1000, height: 700 }, bounds = { x:
   win.addEventListener('error', event => { errors.push(event.message); event.preventDefault(); });
   // The page watches its body for changes. Closing the window sets that off when the document is already gone.
   win.MutationObserver = class { observe() {} };
+  // As in a browser, the page has the focus also when nothing on it has.
+  win.document.hasFocus = () => true;
   win.debug = { debug() {}, info() {}, warn() {}, error() {} };
   win.performance.now = () => Date.now();
   win.TextEncoder = TextEncoder;
@@ -58,7 +61,7 @@ async function openPage(t, { panel = { width: 1000, height: 700 }, bounds = { x:
       if (size !== this.known) { this.known = size; this.report(); }
     }
   };
-  win.acquireVsCodeApi = () => ({ getState() {}, setState() {}, postMessage: ({ type }) => requests.push(type) });
+  win.acquireVsCodeApi = () => ({ getState() {}, setState() {}, postMessage: message => requests.push(message) });
   win.eval(source);
   await settled();
 
@@ -86,7 +89,8 @@ async function openPage(t, { panel = { width: 1000, height: 700 }, bounds = { x:
   return {
     win, errors, find, send, pass, view, place, observers,
     openTab: name => find(`.tab[data-tab="${name}"]`).click(),
-    asked: () => requests.filter(type => type === 'generateERDiagram').length,
+    asked: () => requests.filter(({ type }) => type === 'generateERDiagram').length,
+    keys: () => requests.filter(({ type }) => type === 'generateERDiagram').map(({ key }) => key),
     button: name => Array.from(win.document.querySelectorAll('.diagram-control-btn')).find(button => button.textContent === name),
     /** The labels of the diagram's buttons that are not hidden, in order. */
     shown: () => Array.from(win.document.querySelectorAll('.diagram-control-btn')).filter(button => {
@@ -400,14 +404,21 @@ for (const [what, fail] of Object.entries({
   'the drawing fails': ({ win }) => win.diagramManager.showError('no drawing'),
   'the extension reports an error': ({ send }) => send({ type: 'erDiagram', success: false, error: 'no such table' }),
   'the database was locked': ({ send }) => send({ type: 'erDiagram', success: false, error: 'database is locked' }),
+  'Refresh fails': ({ button, send }) => { button('Refresh').click(); send({ type: 'erDiagram', success: false, error: 'no such table' }); },
+  'there is no connection for Refresh': ({ win, button }) => {
+    win.updateState({ isConnected: false });
+    button('Refresh').click();
+    win.updateState({ isConnected: true });
+  },
 })) {
   test(`the button under the message makes the diagram again when ${what}`, async t => {
     const page = await openDiagram(t), first = page.win.diagramManager.currentDiagram;
     first.fitToViewport = () => assert.fail('the first diagram is fitted after it was replaced');
     fail(page);
     assert.equal(page.find('#diagram-container [onclick]'), null);
+    const before = page.asked();
     page.find('.retry-button').click();
-    assert.equal(page.asked(), 2);
+    assert.equal(page.asked(), before + 1);
     page.send(diagram);
     page.pass(200);
     assert.deepEqual(page.shown(), actions);
@@ -416,6 +427,102 @@ for (const [what, fail] of Object.entries({
     assert.equal(page.observers.size, 1, 'only the new diagram is watched');
   });
 }
+
+test('Refresh reads the tables again and draws a new diagram, fitted like the first one', async t => {
+  const { win, errors, observers, send, pass, isFitted, asked, button, shown } = await openDiagram(t);
+  const tables = () => Array.from(win.document.querySelectorAll('.node-title'), title => title.textContent);
+  pass(4200);
+  button('Zoom In').click();
+  pass(400);
+  button('Refresh').click();
+  assert.equal(asked(), 2);
+  assert.deepEqual(shown(), [], 'while it is being made');
+  send({ ...diagram, tables: [...diagram.tables, { name: 'loans', columns: [id] }] });
+  pass(200);
+  assert.deepEqual(tables(), ['authors', 'books', 'loans']);
+  assert.deepEqual(shown(), actions);
+  pass(4200);
+  isFitted('the automatic fit');
+  assert.equal(observers.size, 1, 'only the new diagram is watched');
+  assert.deepEqual(errors, []);
+});
+
+test('a second answer takes the place of the first', async t => {
+  const { win, errors, observers, send, pass, shown } = await openDiagram(t);
+  send(diagram);
+  const { currentDiagram: second } = win.diagramManager;
+  pass(40);
+  send(diagram);
+  pass(4200);
+  assert.equal(second.svg, null, 'a diagram that is replaced before it is drawn stays undrawn');
+  assert.deepEqual(shown(), actions);
+  assert.equal(observers.size, 1, 'only the new diagram is watched');
+  assert.deepEqual(errors, []);
+});
+
+test('nothing of the old diagram is left while Refresh waits for the answer', async t => {
+  const { win, errors, find, pass, button } = await openDiagram(t);
+  let moves = 0;
+  win.diagramManager.currentDiagram.simulation.on('tick.test', () => { moves++; });
+  pass(100);
+  assert.notEqual(moves, 0, 'the tables are still moving to their places');
+  find('.node').dispatchEvent(new win.MouseEvent('mouseenter'));
+  assert.notEqual(find('.diagram-tooltip'), null, 'the pointer is on a table');
+  button('Refresh').click();
+  moves = 0;
+  pass(4200);
+  assert.equal(moves, 0);
+  assert.equal(find('.diagram-tooltip'), null);
+  assert.deepEqual(errors, []);
+});
+
+test('the keyboard focus stays on Refresh, unless the user has gone elsewhere', async t => {
+  for (const [what, leave, stays] of [
+    ['waiting for the diagram', () => {}, true],
+    ['trying again after an error', ({ find, send }) => {
+      send({ type: 'erDiagram', success: false, error: 'no such table' });
+      find('.retry-button').focus();
+      find('.retry-button').click();
+    }, true],
+    ['on another tab', ({ find }) => find('.tab[data-tab="schema"]').focus(), false],
+    ['on something that is gone by now', ({ find }) => { const tab = find('.tab[data-tab="schema"]'); tab.focus(); tab.blur(); }, false],
+    ['pressing Generate after there were no tables', ({ find, send }) => {
+      send({ ...diagram, tables: [] });
+      find('#generate-diagram').focus();
+      find('#generate-diagram').click();
+    }, false],
+    ['in another part of VS Code', ({ win }) => { win.document.hasFocus = () => false; }, false],
+  ]) {
+    await t.test(what, async t => {
+      const page = await openDiagram(t), { win, send, pass, button } = page;
+      assert.equal(win.document.activeElement, win.document.body, 'the first diagram doesn\'t take it');
+      button('Refresh').focus();
+      button('Refresh').click();
+      leave(page);
+      send(diagram);
+      pass(200);
+      assert.equal(win.document.activeElement === button('Refresh'), stays);
+    });
+  }
+});
+
+test('every request for a diagram has the key of the database, and the log never shows it', async t => {
+  const { win, find, send, pass, openTab, button, keys } = await openPage(t), key = 'typed by the user', log = [];
+  for (const level of Object.keys(win.debug)) win.debug[level] = (...parts) => log.push(inspect(parts, { depth: 5 }));
+  find('#encryption-key').value = key;
+  find('#connect-btn').click();
+  send({ type: 'databaseInfo', success: true, tables: diagram.tables });
+  openTab('diagram');
+  find('#generate-diagram').click();
+  send({ type: 'erDiagram', success: false, error: 'no such table' });
+  find('.retry-button').click();
+  send(diagram);
+  pass(200);
+  button('Refresh').click();
+  assert.deepEqual(keys(), [key, key, key], 'Generate, Try Again and Refresh');
+  assert.equal(log.filter(line => /ER diagram with encryption key.*PROVIDED/s.test(line)).length, 3);
+  assert.deepEqual(log.filter(line => line.includes(key)), []);
+});
 
 test('a database without tables gets a message instead of an empty drawing with buttons', async t => {
   const { find, send, pass, openTab, shown, asked, errors } = await openPage(t);
@@ -489,15 +596,20 @@ test('Export PNG saves the whole diagram in the colors of the theme, wherever th
   assert.notEqual(find('.main-group').getAttribute('transform'), null, 'the page keeps its own view');
 });
 
-test('Export PNG saves the diagram as it was at the press, even if another tab is opened at once', async t => {
-  const { win, button, openTab, pass } = await openDiagram(t), watched = watchExport(win);
-  button('Export PNG').click();
-  openTab('data');
-  pass(60);
-  await settled();
-  assert.equal(watched.picture.getAttribute('viewBox'), '60 10 480 280');
-  assert.equal(watched.saved.length, 1);
-});
+for (const [what, next] of Object.entries({
+  'another tab is opened': ({ openTab }) => openTab('data'),
+  'Refresh is pressed': ({ button }) => button('Refresh').click(),
+})) {
+  test(`Export PNG saves the diagram as it was at the press, even if ${what} at once`, async t => {
+    const page = await openDiagram(t), watched = watchExport(page.win);
+    page.button('Export PNG').click();
+    next(page);
+    page.pass(60);
+    await settled();
+    assert.equal(watched.picture.getAttribute('viewBox'), '60 10 480 280');
+    assert.equal(watched.saved.length, 1);
+  });
+}
 
 test('a very large diagram is exported at a size that a canvas can hold', async t => {
   const page = await openDiagram(t, { bounds: { x: 0, y: 0, width: 16304, height: 4016 } });

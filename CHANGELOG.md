@@ -11,6 +11,8 @@
 - The Schema, Query, Data, and ER Diagram tabs now stay in reach in a narrow editor. They move closer together and then take two rows. Before, the ER Diagram tab could end up outside the page, where it could not be clicked. A wide list of tables now gives way so that the tabs keep some room.
 - High contrast themes now show which tab is active, and give the Generate ER Diagram, Retry, and Try Again buttons a visible edge.
 - The ER diagram now shows its Zoom In, Zoom Out, Reset, Fit, and Export PNG buttons, in a bar above the drawing. They were always hidden and could not have worked. Export PNG saves the whole diagram in the colors of your theme.
+- A new Refresh button above the ER diagram draws it again with the tables as they are now. Before, a table that was added later appeared only after you closed the file and opened it again.
+- The ER diagram of an encrypted database no longer fails with "Database appears to be encrypted" after another program has changed the file.
 - The ER diagram now stays fitted when the editor gets narrower or lower, until you zoom or move it. Before, tables ended up outside the page. A diagram that is drawn while another tab is open is now fitted when you come back.
 - Tables and lines in the ER diagram now keep their colors after the pointer has moved over a table.
 - For a database without tables, the ER Diagram tab now says so. Before, it stayed empty.
