@@ -288,6 +288,15 @@ suite('Stable cell editing', function () {
         ]);
     });
 
+    test('edits a table with as many columns as SQLite allows', async () => {
+        createDatabase(`CREATE TABLE wide(id INTEGER PRIMARY KEY, ${Array.from({ length: 1999 }, (_, index) => `c${index}`).join(', ')});
+            INSERT INTO wide(id, c0) VALUES (1, 'before')`);
+        await service.openDatabase(databasePath);
+        const { rowIdentities, values } = await service.getTableData('wide');
+        await service.updateCellData('wide', rowIdentities[0]!, 'c0', 'after', 'before', values[0]);
+        assert.deepStrictEqual(readRows('SELECT c0 FROM wide'), [{ c0: 'after' }]);
+    });
+
     test('uses rowid when a declared primary key permits null values', async () => {
         createDatabase(`
             CREATE TABLE nullable_keys (code TEXT PRIMARY KEY, value TEXT);

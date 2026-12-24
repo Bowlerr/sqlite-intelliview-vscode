@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { isDeepStrictEqual } from 'util';
 import * as vscode from 'vscode';
 import { randomUUID } from 'crypto';
 import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readSavedFileState } from './databaseFileState';
@@ -114,6 +115,14 @@ export interface CellUpdateResult {
     identity: RowIdentity;
     value: SQLiteValue;
     isLargeInteger: boolean;
+}
+
+/** What an edit tried to save. It can be in the file although it failed: if the program ended before it could say that it is saved. */
+interface EditAttempt {
+    /** DatabaseService.revision at that time */
+    revision: number;
+    result: CellUpdateResult;
+    row: Array<SQLiteValue | bigint> | undefined;
 }
 
 interface TableIdentityDefinition {
@@ -1039,7 +1048,25 @@ export class DatabaseService {
      * @param expectedRow What the user sees in the whole row, for a table whose rows are numbered by SQLite.
      */
     async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown, expectedRow?: unknown[]): Promise<CellUpdateResult> {
-        return this.editCurrentFile(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue, expectedRow));
+        const attempts: EditAttempt[] = [];
+        return this.editCurrentFile(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue, expectedRow, attempts));
+    }
+
+    /** Whether the file, which was read again since that attempt, holds the row as the attempt has left it. */
+    private isSaved(attempt: EditAttempt, tableName: string): boolean {
+        return attempt.revision !== this.revision && isDeepStrictEqual(this.readRow(tableName, '*', attempt.result.identity), attempt.row);
+    }
+
+    /** What the database holds in these columns of a row. */
+    private readRow(tableName: string, columns: string, identity: RowIdentity): Array<SQLiteValue | bigint> | undefined {
+        const whereClause = this.identityWhereClause(identity.parts.map(part => part.column));
+        const stmt = this.db.prepare(`SELECT ${columns} FROM ${this.quoteIdentifier(tableName)} WHERE ${whereClause}`);
+        try {
+            stmt.bind(this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value))));
+            return stmt.step() ? this.readStatementRow(stmt, true) : undefined;
+        } finally {
+            stmt.free();
+        }
     }
 
     /** Whether the row holds a text in one of these columns that no other row has there. */
@@ -1059,7 +1086,7 @@ export class DatabaseService {
     }
 
     /** Refuse an edit if the user sees something else than the database holds. */
-    private checkShownValues(tableName: string, identity: RowIdentity, nullableKey: string[], whereClause: string, identityValues: SQLiteValue[], columnName: string, newValue: unknown, expectedValue: unknown, expectedRow?: unknown[]): void {
+    private checkShownValues(tableName: string, identity: RowIdentity, nullableKey: string[], whereClause: string, identityValues: SQLiteValue[], columnName: string, expectedValue: unknown, expectedRow?: unknown[]): void {
         const lookup = this.db.prepare(`SELECT * FROM ${this.quoteIdentifier(tableName)} WHERE ${whereClause}`);
         try {
             lookup.bind(identityValues);
@@ -1101,9 +1128,7 @@ export class DatabaseService {
                     );
                 }
             }
-            // The cell can already hold the new value, for example because the first try was saved, but the program ended before it could say so.
-            const isAlreadySaved = ['string', 'number'].includes(typeof row[edited]) && String(row[edited]) === String(newValue);
-            if (!isCellShown && !isAlreadySaved) {
+            if (!isCellShown) {
                 throw new OutdatedCellError(`This cell was changed to ${describeValue(row[edited], isLargeInteger(edited))} meanwhile.`,
                     row[edited], isLargeInteger(edited));
             }
@@ -1112,7 +1137,7 @@ export class DatabaseService {
         }
     }
 
-    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown, expectedRow?: unknown[]): Promise<CellUpdateResult> {
+    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue: unknown, expectedRow: unknown[] | undefined, attempts: EditAttempt[]): Promise<CellUpdateResult> {
         if (!this.db) {
             throw new Error('Database not opened');
         }
@@ -1139,13 +1164,18 @@ export class DatabaseService {
             throw new Error('The selected row identity is incomplete or no longer matches the table schema. Refresh the table and try again.');
         }
 
+        const savedAttempt = attempts.find(attempt => this.isSaved(attempt, tableName));
+        if (savedAttempt) {
+            return savedAttempt.result;
+        }
+
         const processedValue = this.processEditedValue(newValue);
         const whereClause = this.identityWhereClause(definition.columns);
         const updateQuery = `UPDATE ${this.quoteIdentifier(tableName)} SET ${this.quoteIdentifier(columnName)} = ? WHERE ${whereClause}`;
         const identityValues = this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value)));
         const parameters = [processedValue, ...identityValues];
         if (expectedValue !== undefined) {
-            this.checkShownValues(tableName, identity, definition.nullableKey ?? [], whereClause, identityValues, columnName, newValue, expectedValue, expectedRow);
+            this.checkShownValues(tableName, identity, definition.nullableKey ?? [], whereClause, identityValues, columnName, expectedValue, expectedRow);
         }
         let stmt: any = null;
         let transactionOpen = false;
@@ -1183,17 +1213,15 @@ export class DatabaseService {
             // stored value and keys before committing so the UI does not retain
             // stale INTEGER metadata after a text edit (or vice versa).
             const readbackColumns = [columnName, ...definition.columns].map(column => this.quoteIdentifier(column)).join(', ');
-            stmt = this.db.prepare(`SELECT ${readbackColumns} FROM ${this.quoteIdentifier(tableName)} WHERE ${whereClause}`);
-            stmt.bind(this.identityParameters(nextIdentity.parts.map(part => this.deserializeIdentityValue(part.value))));
-            if (!stmt.step()) {
+            const storedRow = this.readRow(tableName, readbackColumns, nextIdentity);
+            if (!storedRow) {
                 throw new Error('The updated row identity changed unexpectedly. The update was rolled back; refresh the table and try again.');
             }
-            const storedRow = this.readStatementRow(stmt, true);
-            stmt.free();
-            stmt = null;
             nextIdentity.parts = definition.columns.map((column, index) => ({ column, value: this.serializeIdentityValue(storedRow[index + 1]) }));
             const storedValue = this.serializeResultRow([storedRow[0]], 0, {})[0];
             const isLargeInteger = typeof storedRow[0] === 'bigint' && !Number.isSafeInteger(Number(storedRow[0]));
+            const result = { changes, identity: nextIdentity, value: storedValue, isLargeInteger };
+            attempts.push({ revision: this.revision, result, row: this.readRow(tableName, '*', nextIdentity) });
 
             this.db.run('COMMIT');
             transactionOpen = false;
@@ -1203,12 +1231,7 @@ export class DatabaseService {
             await this.saveChangesToFile(databaseStateAfterUpdate);
             persistenceComplete = true;
 
-            return {
-                changes,
-                identity: nextIdentity,
-                value: storedValue,
-                isLargeInteger
-            };
+            return result;
         } catch (error) {
             if (stmt) {
                 stmt.free();

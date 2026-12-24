@@ -291,7 +291,7 @@ suite('Changes by another program', function () {
                 assert.strictEqual(await read(), '0 ok');
             });
 
-            test('what was saved is not called refused if the program ended before it could say so', async function () {
+            test('what was saved is neither called refused nor done twice if the program ended before it could say so', async function () {
                 if (!canReplacePages(key ? 'sqlcipher' : sqlite3)) {
                     this.skip(); // The extension overwrites the file itself then.
                 }
@@ -304,13 +304,19 @@ suite('Changes by another program', function () {
                         };
                     }
                 };
+                await program.run(`CREATE TRIGGER edited AFTER UPDATE ON people BEGIN
+                        UPDATE people SET name = upper(name) WHERE id = new.id; INSERT INTO visits VALUES (NULL); END;
+                    CREATE TRIGGER deleted AFTER DELETE ON people BEGIN INSERT INTO visits VALUES (NULL); END`);
                 endAfterSaving();
-                await service.updateCellData('people', person(1), 'name', 'edited', 'one');
-                assert.strictEqual(await read(), '1|edited 2|two 3|three 0 ok');
+                const { identity, value } = await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+                assert.deepStrictEqual([value, await read()], ['EDITED', '1|EDITED 2|two 3|three 1 ok']);
                 endAfterSaving();
-                await assert.rejects(service.deleteRows('people', [person(1), person(2)], [[1, 'edited'], [2, 'two']]), (error: Error) =>
+                const { identity: moved } = await service.updateCellData('people', identity, 'id', '7', 1);
+                assert.deepStrictEqual([moved.parts, await read()], [person(7).parts, '2|two 3|three 7|EDITED 2 ok']);
+                endAfterSaving();
+                await assert.rejects(service.deleteRows('people', [moved, person(2)], [[7, 'EDITED'], [2, 'two']]), (error: Error) =>
                     error.message === 'The selected rows no longer exist. The table shows the current rows.');
-                assert.strictEqual(await read(), '3|three 0 ok');
+                assert.strictEqual(await read(), '3|three 4 ok');
             });
 
             test('a program that writes while an edit is being saved either has to wait or is heard', async () => {
