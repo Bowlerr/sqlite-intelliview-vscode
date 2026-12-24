@@ -134,6 +134,7 @@ test('batch deletion sends complete typed identities once and refreshes the orig
   win.deleteSelectedRows(wrapper);
   assert.equal(messages.length, 1);
   assert.deepEqual(messages[0].rowIdentities, ids);
+  assert.deepEqual(messages[0].expectedRows, [[1, 'one'], [2, 'two']], 'the extension compares them with the current rows');
   assert.equal(messages[0].type, 'deleteRows');
   assert.equal(wrapper.querySelector('.row-select-checkbox').disabled, true);
   win.startCellEditing(wrapper.querySelector('.data-cell'));

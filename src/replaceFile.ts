@@ -3,15 +3,18 @@ import * as os from 'os';
 import * as path from 'path';
 
 /**
- * Gives a file the content of another, finished one. The file is overwritten and not exchanged for the new
+ * Gives a file new content. The file is overwritten and not exchanged for the new
  * one: programs that have it open would go on using the old file, and it would lose its permissions,
  * attributes and links.
  * If writing fails, for example because the disk is full, the file gets its previous content back. If that
  * fails too, for example because the drive was unplugged, a copy of that content is kept in the temp folder.
  * Only a crash at that very moment can leave the file incomplete without one.
  */
-export function replaceFile(source: string, target: string): void {
-    const content = fs.readFileSync(source);
+export function replaceFile(content: Buffer, target: string): void {
+    if (content.length === 0) {
+        // Every database that can be edited has content. Another program must have emptied the new file.
+        throw new Error('The new content is empty');
+    }
     const file = fs.openSync(target, 'r+');
     try {
         const previousContent = fs.readFileSync(file);

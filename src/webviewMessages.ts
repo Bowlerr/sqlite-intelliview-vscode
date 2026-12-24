@@ -54,6 +54,8 @@ export interface UpdateCellDataMessage {
     newValue: unknown;
     /** What the page shows in the cell. Nothing is saved if the database holds something else by now. */
     expectedValue?: unknown;
+    /** For a row that is found by a number from SQLite: what the page shows in it. */
+    expectedRow?: unknown[];
     key?: string;
 }
 
@@ -69,6 +71,8 @@ export interface DeleteRowsMessage {
     tableName: string;
     requestId: string;
     rowIdentities: RowIdentity[];
+    /** What the page shows in these rows. */
+    expectedRows?: unknown[][];
     key?: string;
 }
 
@@ -207,6 +211,10 @@ function isSQLiteValue(value: unknown): boolean {
     );
 }
 
+function isRow(value: unknown): value is unknown[] {
+    return Array.isArray(value) && value.every(isSQLiteValue);
+}
+
 function isRowIdentity(value: unknown): value is RowIdentity {
     if (!isRecord(value) || (value.kind !== 'primaryKey' && value.kind !== 'rowid') || !Array.isArray(value.parts)) {
         return false;
@@ -341,6 +349,7 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 isString(value.columnName) &&
                 hasDefinedProperty(value, 'newValue') &&
                 (value.expectedValue === undefined || isSQLiteValue(value.expectedValue)) &&
+                (value.expectedRow === undefined || isRow(value.expectedRow)) &&
                 isOptionalString(value.key)
             );
         case 'deleteRow':
@@ -350,7 +359,9 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 isString(value.tableName) && value.tableName.length > 0 &&
                 isString(value.requestId) && value.requestId.length > 0 &&
                 Array.isArray(value.rowIdentities) && value.rowIdentities.length > 0 &&
-                value.rowIdentities.every(isRowIdentity) && isOptionalString(value.key)
+                value.rowIdentities.every(isRowIdentity) && isOptionalString(value.key) &&
+                (value.expectedRows === undefined || (Array.isArray(value.expectedRows) &&
+                    value.expectedRows.length === value.rowIdentities.length && value.expectedRows.every(isRow)))
             );
         case 'downloadBlob':
             return (

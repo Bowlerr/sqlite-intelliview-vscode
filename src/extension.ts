@@ -149,7 +149,7 @@ export function activate(context: vscode.ExtensionContext) {
 				if (provider) {
 					for (let attempt = 0; attempt < 10; attempt++) {
 						try {
-							const connected = await provider.connectOpenEditor(dbUri.fsPath, encryptionKey);
+							const connected = await provider.connectOpenEditor(dbUri, encryptionKey);
 							if (connected) {
 								connectedOrOpened = true;
 								break;

@@ -10,14 +10,28 @@ const window = {
     showErrorMessage: () => undefined,
     showInformationMessage: () => undefined
 };
+const fileSystems = new Map<string, { readFile(uri: unknown): Promise<Uint8Array> }>();
+let vscode: unknown;
 
 moduleWithLoader._load = function loadWithVscodeMock(request: string, parent: unknown, isMain: boolean): unknown {
     if (request === 'vscode') {
-        return {
+        return vscode ??= {
+            RelativePattern: class { constructor(readonly baseUri: unknown, readonly pattern: string) { } },
             workspace: {
                 getConfiguration: () => ({
                     get: (_name: string, defaultValue: unknown) => defaultValue
-                })
+                }),
+                createFileSystemWatcher: () => ({
+                    onDidChange: () => undefined,
+                    onDidCreate: () => undefined,
+                    onDidDelete: () => undefined,
+                    dispose: () => undefined
+                }),
+                registerFileSystemProvider: (scheme: string, provider: { readFile(uri: unknown): Promise<Uint8Array> }) => {
+                    fileSystems.set(scheme, provider);
+                    return { dispose: () => fileSystems.delete(scheme) };
+                },
+                fs: { readFile: async (uri: { scheme: string }) => fileSystems.get(uri.scheme)!.readFile(uri) }
             },
             window,
             commands: { executeCommand: async () => undefined },

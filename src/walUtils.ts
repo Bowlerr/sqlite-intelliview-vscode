@@ -128,6 +128,14 @@ function getBundledSqlite3Path(): string | null {
 }
 
 export async function getSqlite3CliInfo(): Promise<Sqlite3CliInfo | null> {
+    sqlite3Cli ??= await findSqlite3Cli();
+    return sqlite3Cli;
+}
+
+/** Kept once it is found, because every save uses it. */
+let sqlite3Cli: Sqlite3CliInfo | null = null;
+
+async function findSqlite3Cli(): Promise<Sqlite3CliInfo | null> {
     const bundledPath = getBundledSqlite3Path();
     if (bundledPath) {
         try {
@@ -147,15 +155,25 @@ export async function getSqlite3CliInfo(): Promise<Sqlite3CliInfo | null> {
     }
 }
 
+/** Returns the file that a symbolic link leads to. SQLite keeps the other files of a database beside that one. */
+export function followLink(dbPath: string): string {
+    try {
+        return fs.lstatSync(dbPath).isSymbolicLink() ? fs.realpathSync(dbPath) : dbPath;
+    } catch {
+        return dbPath;
+    }
+}
+
 /**
  * Get the file paths for WAL and SHM files associated with a database.
  * @param dbPath Path to the database file
  * @returns Object containing walPath and shmPath
  */
 export function getWalFilePaths(dbPath: string): WalFilePaths {
+    const filePath = followLink(dbPath);
     return {
-        walPath: `${dbPath}-wal`,
-        shmPath: `${dbPath}-shm`
+        walPath: `${filePath}-wal`,
+        shmPath: `${filePath}-shm`
     };
 }
 

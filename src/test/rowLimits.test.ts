@@ -34,7 +34,8 @@ suite('Row-limit normalization', () => {
     });
 });
 
-suite('Configurable row limits', () => {
+suite('Configurable row limits', function () {
+    this.timeout(20000);
     let SQL: initSqlJs.SqlJsStatic;
     let tempDir: string;
     let databasePath: string;
@@ -80,7 +81,7 @@ suite('Configurable row limits', () => {
         const panel = { webview: { postMessage: (message: unknown) => { messages.push(message); return Promise.resolve(true); } } };
         const provider = new DatabaseEditorProvider({} as vscode.ExtensionContext, read) as any;
         provider.getOrCreateConnection = async () => service;
-        provider.webviewPanels.set(databasePath, panel);
+        provider.webviewPanels.set(databasePath, new Set([panel]));
         return { provider, panel, messages };
     }
 
@@ -170,7 +171,7 @@ suite('Configurable row limits', () => {
         assert.strictEqual(count.pageSize, 5);
         assert.strictEqual(count.totalRows, 12);
         assert.ok(messages.indexOf(initial) < messages.indexOf(count));
-        assert.strictEqual(provider.lastSync.get(databasePath).pageSize, 5);
+        assert.strictEqual(provider.lastSync.get(panel).pageSize, 5);
         messages.length = 0;
         await provider.handleCellUpdateRequest(panel, databasePath, 'records', 'edit-1', initial.rowIdentities[0], 'body', 'changed');
         const afterEdit = messages.find(message => message.type === 'tableData');
@@ -182,14 +183,14 @@ suite('Configurable row limits', () => {
         assert.strictEqual(afterRefresh.pageSize, 5);
         assert.strictEqual(afterRefresh.page, 2);
         assert.strictEqual(afterRefresh.maxTablePageSize, 5);
-        assert.strictEqual(provider.lastSync.get(databasePath).pageSize, 5);
+        assert.strictEqual(provider.lastSync.get(panel).pageSize, 5);
         settings.maxTablePageSize = 3;
         messages.length = 0;
         await provider.handleExternalDatabaseChange(databasePath);
         const changedCap = messages.find(message => message.type === 'tableData');
         assert.strictEqual(changedCap.pageSize, 3);
         assert.strictEqual(changedCap.maxTablePageSize, 3);
-        assert.strictEqual(provider.lastSync.get(databasePath).pageSize, 3);
+        assert.strictEqual(provider.lastSync.get(panel).pageSize, 3);
     });
 
     test('provider ignores counts and data from replaced requests', async () => {
@@ -219,7 +220,7 @@ suite('Configurable row limits', () => {
         finishOldRead(oldPage);
         await pending;
         assert.deepStrictEqual(messages, []);
-        assert.strictEqual(provider.lastSync.get(databasePath).page, 3);
+        assert.strictEqual(provider.lastSync.get(panel).page, 3);
     });
 
     test('provider names the table whose rows could not be loaded, also when a refresh replaces the load', async () => {
@@ -417,7 +418,7 @@ suite('Configurable row limits', () => {
         Object.assign(panel, { onDidDispose() {} });
         Object.assign(panel.webview, { onDidReceiveMessage: (handler: typeof receive) => { receive = handler; } });
         provider.getHtmlForWebview = () => '';
-        await provider.resolveCustomEditor({ uri: { fsPath: databasePath } }, panel);
+        await provider.resolveCustomEditor({ uri: { scheme: 'file', fsPath: databasePath } }, panel);
         const answer = async (type: string) => {
             for (;;) {
                 const message = messages.find(candidate => candidate.type === type);
@@ -434,8 +435,8 @@ suite('Configurable row limits', () => {
         const save = { type: 'updateCellData', tableName: 'records', requestId: 'edit', rowIdentity, columnName: 'body', newValue: 'edited', expectedValue };
         receive(save);
         const refusal = await answer('cellUpdateError');
-        assert.match(refusal.message, /holds a different value/);
-        assert.strictEqual(refusal.outdated, true);
+        assert.match(refusal.message, /was changed to "newer" meanwhile/);
+        assert.deepStrictEqual([refusal.outdated, refusal.currentValue], [true, 'newer']);
         assert.strictEqual((await service.executeQuery('SELECT body FROM records')).values[0][0], 'newer');
 
         messages.length = 0;

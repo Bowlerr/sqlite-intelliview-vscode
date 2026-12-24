@@ -2617,6 +2617,7 @@ function confirmRowDeletion(wrapper, indices) {
     window.vscode.postMessage({
       type: "deleteRows", tableName: wrapper.dataset.table,
       rowIdentities: JSON.parse(fingerprint), requestId, key: state.encryptionKey || "",
+      expectedRows: indices.map(index => snapshot.pageData[index - snapshot.startIndex]),
     });
   };
   if (typeof showEnhancedConfirmDialog === "function") {

@@ -3028,7 +3028,10 @@ function initializeTableEvents(tableWrapper) {
       if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
         keyEvent.preventDefault();
         const cell = target.closest(".data-cell");
-        saveCellEdit(cell);
+        // Holding the key down does not answer a question that has only just appeared.
+        if (!keyEvent.repeat || !cell.hasAttribute("data-outdated")) {
+          saveCellEdit(cell);
+        }
       } else if (keyEvent.key === "Escape") {
         keyEvent.preventDefault();
         const cell = target.closest(".data-cell");
@@ -3089,7 +3092,7 @@ function initializeTableEvents(tableWrapper) {
       const target = e.target instanceof HTMLElement ? e.target : null;
       const cell = target
         ?.closest(".cell-editing-controls")
-        ?.closest(".data-cell.editing:not(.saving)");
+        ?.closest(".data-cell.editing:not(.saving):not([data-outdated])");
       if (!cell) {
         return;
       }
@@ -3268,6 +3271,7 @@ function saveCellEdit(cell) {
   // Show saving state. Text typed from now on would be lost when the cell closes.
   cell.classList.add("saving");
   cell.classList.remove("error");
+  cell.removeAttribute("data-outdated");
   /** @type {HTMLInputElement} */ (input).readOnly = true;
   win.__cellEditSequence = Number(win.__cellEditSequence || 0) + 1;
   const requestId = `cell-edit-${Date.now()}-${win.__cellEditSequence}`;
@@ -3295,6 +3299,8 @@ function saveCellEdit(cell) {
       columnName: columnName,
       newValue: newValue,
       expectedValue: stashedTable.pageData?.[localIndex]?.[columnIndex],
+      // Once another program has changed the file, the number of this row can belong to another one.
+      expectedRow: rowIdentity.revision === undefined ? undefined : stashedTable.pageData?.[localIndex],
       key: currentState.encryptionKey,
     });
   } else {
@@ -3361,7 +3367,7 @@ function refreshTableAfterEdit(wrapper) {
     const active = state.activeTable || state.selectedTable;
     if (active && active !== wrapper.dataset.table) return;
     // The read can fail, so cells can still be edited until the new rows are there: a save is
-    // refused if its cell has changed. Rows can't be deleted, because nothing compares them.
+    // refused if its cell has changed. Rows can't be deleted until then.
     const snapshot = getTableSnapshot(wrapper);
     if (snapshot) snapshot.outdated = true;
     delete wrapper.dataset.refreshAfterEdit;
@@ -3387,6 +3393,7 @@ function cancelCellEdit(cell) {
   cell.removeAttribute("data-edit-request-id");
   cell.removeAttribute("data-edit-dirty");
   cell.removeAttribute("data-save-due");
+  cell.removeAttribute("data-outdated");
   const input = cell.querySelector(".cell-input");
   if (input) {
     /** @type {HTMLInputElement} */ (input).value = "";
@@ -3394,13 +3401,8 @@ function cancelCellEdit(cell) {
   refreshTableAfterEdit(cell.closest(".enhanced-table-wrapper"));
 }
 
-/**
- * Handle successful cell update
- * @param {Object} message - Success message from backend
- */
-function handleCellUpdateSuccess(message) {
-  const { requestId, newValue, rowIdentity } = message;
-
+/** Find the cell of an answered save, and its place in the rows that the page keeps. */
+function takeSavedCell(requestId) {
   const pending = takePendingCellEdit(requestId);
   const cell = pending?.cell || findPendingEditCell(requestId);
   const tableId =
@@ -3424,25 +3426,22 @@ function handleCellUpdateSuccess(message) {
   const tableStash = /** @type {any} */ (window).__tableDataStash;
   const stashedTable =
     tableId && tableStash instanceof Map ? tableStash.get(tableId) : null;
-  if (
-    rowIdentity &&
-    stashedTable &&
-    Array.isArray(stashedTable.rowIdentities) &&
-    Number.isInteger(localIndex)
-  ) {
-    stashedTable.rowIdentities[localIndex] = rowIdentity;
-  }
+  return { cell, wrapper, stashedTable, localIndex, columnIndex, rowIdentity: pending?.rowIdentity };
+}
+
+/** Show the value that the database holds, and keep it for the next time the row is drawn. */
+function storeCellValue({ cell, wrapper, stashedTable, localIndex, columnIndex }, value, isLargeInteger) {
   if (
     stashedTable &&
     Array.isArray(stashedTable.pageData) &&
     Array.isArray(stashedTable.pageData[localIndex]) &&
     Number.isInteger(columnIndex)
   ) {
-    stashedTable.pageData[localIndex][columnIndex] = newValue;
-    if (typeof message.newValueIsLargeInteger === "boolean") {
+    stashedTable.pageData[localIndex][columnIndex] = value;
+    if (typeof isLargeInteger === "boolean") {
       const setStorageType = (map, rowIndex) => {
         const columns = new Set(map[rowIndex] || []);
-        if (message.newValueIsLargeInteger) columns.add(columnIndex);
+        if (isLargeInteger) columns.add(columnIndex);
         else columns.delete(columnIndex);
         if (columns.size) map[rowIndex] = Array.from(columns);
         else delete map[rowIndex];
@@ -3462,20 +3461,40 @@ function handleCellUpdateSuccess(message) {
     Array.isArray(virtualState.pageData[localIndex]) &&
     Number.isInteger(columnIndex)
   ) {
-    virtualState.pageData[localIndex][columnIndex] = newValue;
+    virtualState.pageData[localIndex][columnIndex] = value;
   }
+  const cellContent = cell?.isConnected && cell.querySelector(".cell-content");
+  if (cellContent) {
+    setCellContentValue(cellContent, value);
+  }
+}
+
+/**
+ * Handle successful cell update
+ * @param {Object} message - Success message from backend
+ */
+function handleCellUpdateSuccess(message) {
+  const { requestId, newValue, rowIdentity } = message;
+
+  const saved = takeSavedCell(requestId);
+  const { cell, wrapper, stashedTable, localIndex } = saved;
+  if (
+    rowIdentity &&
+    stashedTable &&
+    Array.isArray(stashedTable.rowIdentities) &&
+    Number.isInteger(localIndex)
+  ) {
+    stashedTable.rowIdentities[localIndex] = rowIdentity;
+  }
+  storeCellValue(saved, newValue, message.newValueIsLargeInteger);
+  const virtualState = /** @type {any} */ (wrapper)?.__virtualTableState;
 
   if (cell && cell.isConnected) {
-    // Update the cell content
-    const cellContent = cell.querySelector(".cell-content");
-    if (cellContent) {
-      setCellContentValue(cellContent, newValue);
-    }
-
     // Remove editing state
     cell.classList.remove("editing", "saving", "error");
     cell.removeAttribute("data-edit-request-id");
     cell.removeAttribute("data-edit-dirty");
+    cell.removeAttribute("data-outdated");
 
     // Show success feedback
     cell.style.backgroundColor = "var(--vscode-list-activeSelectionBackground)";
@@ -3506,35 +3525,55 @@ function handleCellUpdateError(message) {
   const { requestId } = message;
 
   // Find the cell that failed to update
-  const pending = takePendingCellEdit(requestId);
-  const cell = pending?.cell || findPendingEditCell(requestId);
+  const refused = takeSavedCell(requestId);
+  const { cell } = refused;
+  const wrapper = cell?.closest(".enhanced-table-wrapper") || refused.wrapper;
+  const replaceable = message.currentValue !== undefined;
+  const rowIdentities = getTableSnapshot(wrapper)?.rowIdentities;
 
   if (cell) {
+    const input = /** @type {HTMLInputElement} */ (cell.querySelector(".cell-input"));
     cell.classList.remove("saving");
-    cell.classList.add("error");
     cell.removeAttribute("data-edit-request-id");
-    /** @type {HTMLInputElement} */ (cell.querySelector(".cell-input")).readOnly = false;
+    input.readOnly = false;
+
+    // The row got a new key while this request waited. With the old one, it found no row, or another one.
+    const rowIdentity = rowIdentities?.[refused.localIndex];
+    if (rowIdentity && JSON.stringify(rowIdentity) !== JSON.stringify(refused.rowIdentity)) {
+      saveCellEdit(cell);
+      return;
+    }
+
+    cell.classList.add("error");
+    if (replaceable) {
+      // From now on, Enter replaces the value that the message names, and Escape shows it.
+      storeCellValue(refused, message.currentValue, message.currentValueIsLargeInteger);
+      if (message.rowIdentity && rowIdentities) rowIdentities[refused.localIndex] = message.rowIdentity;
+      cell.setAttribute("data-outdated", "true");
+      if (document.activeElement === document.body) input.focus();
+    }
 
     // Keep editing mode active so user can retry
     setTimeout(() => {
-      cell.classList.remove("error");
+      if (!cell.hasAttribute("data-outdated")) cell.classList.remove("error");
     }, 3000);
-  }
-  const wrapper = cell?.closest(".enhanced-table-wrapper") ||
-    Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
-      .find(candidate => candidate.dataset.tableId === pending?.tableId);
-  // If the row's key was saved while this request waited, the row was not found. Try the new key.
-  const rowIdentity = getTableSnapshot(wrapper)?.rowIdentities?.[pending?.localIndex];
-  if (cell && rowIdentity && JSON.stringify(rowIdentity) !== JSON.stringify(pending.rowIdentity)) {
-    saveCellEdit(cell);
-    return;
   }
   // If the cell shows an older value, the rows are read again once it is closed.
   if (wrapper && message.outdated) wrapper.dataset.refreshAfterEdit = "true";
   refreshTableAfterEdit(wrapper);
 
   if (typeof showError !== "undefined") {
-    showError(`Failed to update cell: ${message.message}`);
+    // After a click on another cell, the keys go there.
+    const [press, again] = cell?.contains(document.activeElement)
+      ? ["Press", " again"] : ["Go back to the cell and press", ""];
+    const whatNow = message.rowIdentity
+      ? `${press} Enter${again} to save anyway, or Escape to see the current rows.`
+      : replaceable
+        ? `${press} Enter${again} to replace it, or Escape to keep it.`
+        : `${press} Escape to see the current rows.`;
+    showError(message.outdated && cell?.isConnected
+      ? `${message.message} ${whatNow}`
+      : `Failed to update cell: ${message.message}`);
   }
 }
 

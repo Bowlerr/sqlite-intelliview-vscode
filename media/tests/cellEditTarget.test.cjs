@@ -21,7 +21,11 @@ const PRESS_OVER = 750;
 const LEFT_CELL_SAVED = 200;
 /** Why the database or the extension refuses a save. src/test/cellEditing.test.ts checks that the page gets exactly these texts. */
 const REFUSAL = 'CHECK constraint failed: low<high AND length(name)<20';
-const NEWER_VALUE = 'The database now holds a different value in this cell. Cancel your change to see it, then edit it again.';
+const newerValue = name => `This cell was changed to "${name}" meanwhile. Nothing was saved.`;
+/** How the page shows that while the cell is open. */
+const question = name => `${newerValue(name)} Press Enter again to replace it, or Escape to keep it.`;
+/** Another row can have got the number of the deleted one. */
+const anotherRow = name => `This may be a different row by now: its "title" is "${name}". Nothing was saved.`;
 
 /** Open the page on two tables with the same keys and columns, one with only its visible rows in the page, and one that cannot be loaded. */
 async function openDatabase(t, moreTables = {}) {
@@ -41,6 +45,8 @@ async function openDatabase(t, moreTables = {}) {
     pageSize: 1000,
     /** What the database changes by itself when a name is saved. */
     trigger: () => {},
+    /** The title of the row that was put in place of the one on screen. */
+    replacedBy: null,
     /** Another program changes a name. */
     changeFile(tableName, id, name) {
       tables[tableName][id] = name;
@@ -64,7 +70,7 @@ async function openDatabase(t, moreTables = {}) {
     if (reason) return send({ type: 'error', message: `Failed to load table data: Error: ${reason}` });
     const all = Object.keys(rows).map(Number), ids = all.slice((number - 1) * pageSize, number * pageSize);
     send({ type: 'tableData', success: true, tableName, columns: ['id', 'name'], data: ids.map(id => [id, rows[id]]),
-      rowIdentities: ids.map(value => ({ kind: 'primaryKey', parts: [{ column: 'id', value }] })),
+      rowIdentities: ids.map(value => ({ revision: 1, kind: 'primaryKey', parts: [{ column: 'id', value }] })),
       page: number, pageSize, totalRows: all.length, totalRowsKnown: true, editable: true, deletable: true, preserveEditing });
   };
   const save = ({ tableName, requestId, rowIdentity, columnName, newValue, expectedValue }) => {
@@ -72,9 +78,18 @@ async function openDatabase(t, moreTables = {}) {
     const rows = tables[tableName], isKey = columnName === 'id', id = rowIdentity.parts[0].value, value = isKey ? Number(newValue) : newValue;
     const refused = !rows ? `Table ${tableName} no longer exists.` : typeof rows === 'string' ? rows : !(id in rows) ? 'No row was updated.'
       : isKey && value in rows ? 'UNIQUE constraint failed: id' : extension.refuses;
-    const outdated = !refused && expectedValue !== undefined && expectedValue !== (isKey ? id : rows[id]);
-    const reason = outdated ? NEWER_VALUE : refused;
-    if (reason) return send({ type: 'cellUpdateError', success: false, tableName, requestId, message: reason, outdated });
+    if (refused) return send({ type: 'cellUpdateError', success: false, tableName, requestId, message: refused, outdated: false });
+    const currentValue = isKey ? id : rows[id];
+    if (extension.replacedBy && rowIdentity.revision) {
+      send({ type: 'cellUpdateError', success: false, tableName, requestId, message: anotherRow(extension.replacedBy), outdated: true,
+        currentValue, currentValueIsLargeInteger: false, rowIdentity: { kind: rowIdentity.kind, parts: rowIdentity.parts } });
+      return load(lastLoaded.tableName, true, lastLoaded.page);
+    }
+    if (expectedValue !== undefined && expectedValue !== currentValue) {
+      send({ type: 'cellUpdateError', success: false, tableName, requestId, message: newerValue(currentValue), outdated: true,
+        currentValue, currentValueIsLargeInteger: false });
+      return load(lastLoaded.tableName, true, lastLoaded.page);
+    }
     rows[isKey ? value : id] = isKey ? rows[id] : value;
     if (isKey) delete rows[id];
     extension.trigger(rows);
@@ -136,7 +151,7 @@ async function openDatabase(t, moreTables = {}) {
       const cell = cellIn(row, column);
       cell.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true }));
       win.document.activeElement.blur();
-      if (cell.matches('.editing')) cell.querySelector('.cell-input').focus();
+      (cell.matches('.editing') ? cell.querySelector('.cell-input') : cell).focus();
     },
     /** Double-click it in this time. The second press takes half of it, and a browser drops the double-click if the cell is replaced meanwhile. */
     async doubleClick(row, ms = 0, column = 'name') {
@@ -170,9 +185,9 @@ async function openDatabase(t, moreTables = {}) {
       input.dispatchEvent(new win.Event('input', { bubbles: true }));
     },
     /** Press a key. On a button, a browser turns Enter and Space into a click, unless the page stops the key. */
-    async press(key) {
+    async press(key, repeat = false) {
       const target = win.document.activeElement;
-      const goesOn = target.dispatchEvent(new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      const goesOn = target.dispatchEvent(new win.KeyboardEvent('keydown', { key, repeat, bubbles: true, cancelable: true }));
       if (goesOn && target.matches('button') && ['Enter', ' '].includes(key)) target.click();
       await sleep(20);
     },
@@ -461,8 +476,9 @@ test('a refused cell stays open to be corrected, and one that is being saved tak
 });
 
 // A row is found by its key. The page learns a new key only from the answer to its save.
-for (const [outcome, { key, leave = () => {}, rows, open = [], shows = Object.values(rows) }] of Object.entries({
+for (const [outcome, { key, leave = () => {}, trigger = () => {}, rows, open = [], shows = Object.values(rows) }] of Object.entries({
   'has been saved': { key: '10', rows: { 2: 'first 2', 10: 'typed here' } },
+  'has been saved, and another row has got the old one': { key: '10', trigger: rows => { rows[1] = 'another row'; }, rows: { 1: 'another row', 2: 'first 2', 10: 'typed here' } },
   'has been saved, with a query result open': { key: '10', leave: page => page.openQueryResult(), rows: { 2: 'first 2', 10: 'typed here' }, shows: ['result 1'] },
   'has been refused': { key: '2', rows: { 1: 'typed here', 2: 'first 2' }, open: [[1, '2']] },
 })) {
@@ -471,6 +487,7 @@ for (const [outcome, { key, leave = () => {}, rows, open = [], shows = Object.va
     page.openFromSidebar('first');
     await page.doubleClick(1, 0, 'id');
     page.type(key);
+    page.extension.trigger = trigger;
     page.extension.waiting = [];
     await page.doubleClick(1);
     page.type('typed here');
@@ -612,10 +629,11 @@ for (const table of ['first', 'long']) {
       page.type('typed here');
       await page.press('Enter');
       assert.equal(page.tables[table][1], 'changed elsewhere');
-      assert.deepEqual(page.messages(), [`Failed to update cell: ${NEWER_VALUE}`]);
+      assert.deepEqual(page.messages(), [question('changed elsewhere')]);
       assert.deepEqual(page.editors(), [[1, 'typed here']]);
 
       await page.press('Escape');
+      assert.deepEqual(page.shown().slice(0, 2), [table, 'changed elsewhere']);
       await sleep(PRESS_OVER);
       assert.deepEqual(page.shown().slice(0, 2), [table, 'changed elsewhere']);
       await page.drawnTwice();
@@ -624,8 +642,161 @@ for (const table of ['first', 'long']) {
       await page.press('Enter');
       assert.equal(page.tables[table][1], 'typed again');
     });
+
+    test(`Enter replaces the newer value in ${table === 'long' ? 'a long' : 'a'} table once the user knows it, written there by ${how}`, async t => {
+      const page = await openDatabase(t);
+      page.openFromSidebar(table);
+      await sleep(100);
+      await page.doubleClick(1);
+      change(page, 'changed elsewhere');
+      page.type('typed here');
+      await page.press('Enter');
+      page.tables[table][1] = 'changed once more';
+      await page.press('Enter');
+      assert.deepEqual(page.messages(), [question('changed elsewhere'), question('changed once more')]);
+      page.type(' and there');
+      await page.press('Enter');
+
+      assert.equal(page.tables[table][1], 'typed here and there');
+      assert.deepEqual(page.editors(), []);
+      await sleep(PRESS_OVER);
+      assert.deepEqual(page.shown().slice(0, 2), [table, 'typed here and there']);
+      assert.equal(page.messages().at(-1), 'Cell updated successfully');
+    });
   }
 }
+
+for (const [key, name] of [['Enter', 'typed here'], ['Escape', 'todo']]) {
+  test(`a row that may be another one is only changed after a question, and ${key} ${key === 'Enter' ? 'changes' : 'keeps'} it`, async t => {
+    const page = await openDatabase(t);
+    page.tables.first[1] = 'todo';
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.extension.replacedBy = 'Pay rent';
+    page.type('typed here');
+    await page.press('Enter');
+    page.click(2);
+    await sleep(LEFT_CELL_SAVED);
+    assert.deepEqual([page.tables.first[1], page.editors()], ['todo', [[1, 'typed here']]]);
+    assert.deepEqual(page.messages(), [`${anotherRow('Pay rent')} Press Enter again to save anyway, or Escape to see the current rows.`]);
+
+    page.click(1);
+    await page.press(key);
+    await sleep(PRESS_OVER);
+    assert.deepEqual(page.tables.first, { 1: name, 2: 'first 2' });
+    assert.deepEqual(page.shown(), ['first', name, 'first 2']);
+    assert.deepEqual(page.editors(), []);
+  });
+}
+
+test('only the user decides about a newer value: neither a click elsewhere nor a key that is still held down does', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed here');
+  page.tables.first[1] = 'changed elsewhere';
+  await page.press('Enter');
+  await page.press('Enter', true);
+  page.click(2);
+  await sleep(LEFT_CELL_SAVED);
+  await page.doubleClick(2);
+  page.type('typed second');
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+
+  assert.deepEqual(page.tables.first, { 1: 'changed elsewhere', 2: 'typed second' });
+  assert.deepEqual(page.messages(), [question('changed elsewhere'), 'Cell updated successfully']);
+  assert.deepEqual(page.editors(), [[1, 'typed here']]);
+  assert.ok(page.panel.querySelector('.data-cell.editing').matches('.error'), 'the cell stays marked');
+
+  page.click(1);
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+  assert.deepEqual(page.tables.first, { 1: 'typed here', 2: 'typed second' });
+  assert.deepEqual(page.shown(), ['first', 'typed here', 'typed second']);
+  assert.equal(page.panel.querySelector('.error'), null);
+});
+
+test('after a click on another cell, the question about a newer value says where to answer it', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed here');
+  page.tables.first[1] = 'changed elsewhere';
+  page.click(2);
+  await sleep(LEFT_CELL_SAVED);
+  assert.deepEqual(page.messages(), [`${newerValue('changed elsewhere')} Go back to the cell and press Enter to replace it, or Escape to keep it.`]);
+  await page.press('Enter');
+  assert.deepEqual([page.tables.first[1], page.editors()], ['changed elsewhere', [[1, 'typed here'], [2, 'first 2']]]);
+
+  page.click(1);
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+  assert.deepEqual(page.tables.first, { 1: 'typed here', 2: 'first 2' });
+  assert.deepEqual(page.shown(), ['first', 'typed here', 'first 2']);
+  assert.deepEqual(page.editors(), []);
+});
+
+test('a newer value is reported without asking when another table was opened, because the cell is gone', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed here');
+  page.tables.first[1] = 'changed elsewhere';
+  await page.leaveBy(() => page.openFromSidebar('second'));
+  assert.deepEqual(page.messages(), [`Failed to update cell: ${newerValue('changed elsewhere')}`]);
+  assert.deepEqual(page.shown(), SECOND);
+  page.openFromSidebar('first');
+  assert.deepEqual(page.shown(), ['first', 'changed elsewhere', 'first 2']);
+});
+
+test('a refusal for another reason ends the choice about a newer value', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed here');
+  page.tables.first[1] = 'changed elsewhere';
+  await page.press('Enter');
+  page.extension.refuses = REFUSAL;
+  await page.press('Enter');
+  assert.deepEqual(page.messages(), [question('changed elsewhere'), `Failed to update cell: ${REFUSAL}`]);
+  page.extension.refuses = null;
+  page.type(', then corrected');
+  page.click(2);
+  await sleep(LEFT_CELL_SAVED);
+  assert.deepEqual(page.tables.first, { 1: 'typed here, then corrected', 2: 'first 2' });
+});
+
+for (const [key, name] of [['Enter', 'typed here'], ['Escape', 'first 1']]) {
+  test(`a half-typed cell stays open when another program changes the file, and ${key} still ${key === 'Enter' ? 'saves' : 'cancels'} it`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('typed ');
+    page.extension.changeFile('first', 2, 'changed elsewhere');
+    await sleep(LEFT_CELL_SAVED);
+    assert.deepEqual([page.saves, page.editors()], [[], [[1, 'typed ']]]);
+    page.type('here');
+    await page.press(key);
+    await sleep(PRESS_OVER);
+    assert.deepEqual(page.saves, key === 'Enter' ? ['first'] : []);
+    assert.deepEqual(page.tables.first, { 1: name, 2: 'changed elsewhere' });
+    assert.deepEqual(page.shown(), ['first', name, 'changed elsewhere']);
+    assert.deepEqual(page.editors(), []);
+  });
+}
+
+test('a value that became NULL is shown as such after Escape', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed here');
+  page.tables.first[1] = null;
+  await page.press('Enter');
+  assert.deepEqual(page.editors(), [[1, 'typed here']]);
+  await page.press('Escape');
+  assert.deepEqual(page.shown(), ['first', 'NULL', 'first 2']);
+});
 
 test('a cell stays open in a table that is called schema, although the Schema view has a table too', async t => {
   const page = await openDatabase(t, { schema: { 1: 'schema 1', 2: 'schema 2' } });
@@ -763,28 +934,31 @@ for (const [reason, { text, refuses = null, message }] of Object.entries({
   });
 }
 
-test('a cell of a long table that was scrolled away keeps its text when another program changed the same cell, and shows the new value after Escape', async t => {
-  const page = await openDatabase(t);
-  page.openFromSidebar('long');
-  await page.scrollTo(100);
-  await page.doubleClick(102);
-  page.type('typed here');
-  await sleep(PRESS_OVER);
-  page.extension.changeFile('long', 102, 'changed elsewhere');
-  await page.scrollTo(250);
-  page.extension.changeFile('long', 103, 'also changed');
-  await page.press('Enter');
-  await page.scrollTo(100);
-  assert.equal(page.tables.long[102], 'changed elsewhere');
-  assert.deepEqual(page.editors(), [[102, 'typed here']]);
-  assert.equal(page.messages().length, 1);
-  page.panel.querySelector('.data-cell.editing .cell-input').focus();
-  await page.press('Escape');
-  await sleep(600);
-  await page.scrollTo(100);
-  const shown = row => page.panel.querySelector(`tr[data-row-index="${row - 1}"] td[data-column-name="name"] .cell-content`).textContent;
-  assert.deepEqual([shown(102), shown(103)], ['changed elsewhere', 'also changed']);
-});
+for (const [key, name] of [['Enter', 'typed here'], ['Escape', 'changed elsewhere']]) {
+  test(`a cell of a long table that was scrolled away keeps its text when another program changed the same cell, and ${key} ${key === 'Enter' ? 'replaces' : 'shows'} the new value`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('long');
+    await page.scrollTo(100);
+    await page.doubleClick(102);
+    page.type('typed here');
+    await sleep(PRESS_OVER);
+    page.extension.changeFile('long', 102, 'changed elsewhere');
+    await page.scrollTo(250);
+    page.extension.changeFile('long', 103, 'also changed');
+    await page.press('Enter');
+    await page.scrollTo(100);
+    assert.equal(page.tables.long[102], 'changed elsewhere');
+    assert.deepEqual(page.editors(), [[102, 'typed here']]);
+    assert.deepEqual(page.messages(), [question('changed elsewhere')]);
+    await page.press(key);
+    await sleep(600);
+    await page.scrollTo(100);
+    const shown = row => page.panel.querySelector(`tr[data-row-index="${row - 1}"] td[data-column-name="name"] .cell-content`).textContent;
+    assert.deepEqual([shown(102), shown(103)], [name, 'also changed']);
+    assert.equal(page.tables.long[102], name);
+    assert.deepEqual(page.editors(), []);
+  });
+}
 
 for (const [action, act] of Object.entries({
   'sorting the table': page => page.sortByName(),

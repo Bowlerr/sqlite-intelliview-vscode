@@ -2,11 +2,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { randomUUID } from 'crypto';
-import { readDatabaseFileState } from './databaseFileState';
-import { markInternalUpdate } from './databaseWatcher';
+import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readSavedFileState } from './databaseFileState';
+import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages } from './databaseLock';
 import { replaceFile } from './replaceFile';
 import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing } from './sqlcipher';
-import { hasWalFiles, checkpointWalWithRetry, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
+import { hasWalFiles, checkpointWalWithRetry, getWalFilePaths, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
 import { normalizePageSize, normalizeTablePage, readRowLimitSettings, RowLimitReader } from './rowLimits';
 import { isSerializedIntegerIdentityValue, SerializedIntegerIdentityValue } from './integerIdentity';
 
@@ -68,6 +68,8 @@ export interface RowIdentityPart {
 export interface RowIdentity {
     kind: 'primaryKey' | 'rowid';
     parts: RowIdentityPart[];
+    /** Only for a number from SQLite, which can belong to another row once another program has changed the file: DatabaseService.revision. */
+    revision?: number;
 }
 
 export interface EditableTableData extends QueryResult {
@@ -85,8 +87,24 @@ export interface PaginatedTableData extends EditableTableData {
     maxTablePageSize: number;
 }
 
-/** The cell no longer holds the value that the page shows. */
-export class OutdatedCellError extends Error {}
+function describeValue(value: SQLiteValue, isLargeInteger = false): string {
+    return value === null ? 'NULL'
+        : value instanceof Uint8Array ? 'a BLOB'
+        : typeof value === 'string' && !isLargeInteger ? `"${value.replace(/^(.{60}).+$/su, '$1…')}"`
+        : String(value);
+}
+
+/** The cell no longer holds the value that the page shows, or its row may be another one. */
+export class OutdatedCellError extends Error {
+    /** @param identity Only if the row may be another one: with this identity, it is edited all the same. */
+    constructor(reason: string, readonly value: SQLiteValue, readonly isLargeInteger: boolean, readonly identity?: RowIdentity) {
+        super(`${reason} Nothing was saved.`);
+    }
+}
+
+/** A row no longer holds the values that the page shows. */
+export class OutdatedRowError extends Error {}
+const NO_SUCH_ROW = 'No row was updated, because this row was changed or deleted meanwhile.';
 
 export interface CellUpdateResult {
     changes: number;
@@ -98,6 +116,10 @@ export interface CellUpdateResult {
 interface TableIdentityDefinition {
     kind: 'primaryKey' | 'rowid';
     columns: string[];
+    /** SQLite numbers the rows. A new row can get the number of a deleted one. */
+    isNumbered: boolean;
+    /** The primary key of a table that needs the rowid, because the key can be NULL in several rows. */
+    nullableKey?: string[];
 }
 
 interface TableEditability {
@@ -117,8 +139,21 @@ export interface Change {
   rowData?: any[];
 }
 
-/** Saves of encrypted databases that have not finished yet, by path. Closing their connection does not stop them. */
-const unfinishedSaves = new Map<string, Promise<void>>();
+/** Edits that have not finished yet, by path. Closing their connection does not stop them. */
+const unfinishedEdits = new Map<string, Promise<void>>();
+
+/** Makes the next opening of a database wait for an edit. */
+function announceEdit(databasePath: string, edit: Promise<unknown>): void {
+    const end = Promise.allSettled([unfinishedEdits.get(databasePath), edit]).then(() => {
+        if (unfinishedEdits.get(databasePath) === end) {
+            unfinishedEdits.delete(databasePath);
+        }
+    });
+    unfinishedEdits.set(databasePath, end);
+}
+
+/** Counts how often a database file was read. */
+let readings = 0;
 
 export class DatabaseService {
     private db: any = null;
@@ -128,13 +163,20 @@ export class DatabaseService {
     /** What an encrypted file had besides its tables when it was opened. */
     private encryptedFileSettings: DatabaseSettings | undefined;
     private lastFileState: string | undefined;
+    /** Keeps other programs out during an edit, unless the database is encrypted or there is no sqlite3 program. */
+    private lock: DatabaseLock | undefined;
+    private canLock = true;
+    /** Tells what was read from the file before another program changed it from what was read afterwards. */
+    revision = 0;
     /** Counts how often the database was closed, so that an opening notices when it has been overtaken. */
     private closings = 0;
     private editQueue: Promise<void> = Promise.resolve();
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
+    /** @param readOnlyReason Why nothing can be edited or deleted, if that is so for the whole database. */
     constructor(private readonly readRowLimit: RowLimitReader = (setting, defaultValue) =>
-        vscode.workspace.getConfiguration('sqliteIntelliView').get(setting, defaultValue)) { }
+        vscode.workspace.getConfiguration('sqliteIntelliView').get(setting, defaultValue),
+        private readonly readOnlyReason?: string) { }
 
     private debugLog(component: string, message: string, ...args: any[]): void {
         if (this.isDevelopment) {
@@ -322,9 +364,128 @@ export class DatabaseService {
     }
 
     private enqueueEdit<T>(operation: () => Promise<T>): Promise<T> {
-        const queued = this.editQueue.then(operation, operation);
+        const queued = finishBeforeClosing(this.editQueue.then(operation, operation));
         this.editQueue = queued.then(() => undefined, () => undefined);
         return queued;
+    }
+
+    /** Edit what the file holds now, which can be more than this connection has read. */
+    private editCurrentFile<T>(edit: () => Promise<T>): Promise<T> {
+        const editUnlessInUse = () => this.retryAfterOutsideChange(async attempt => {
+            if (this.readOnlyReason) {
+                throw new Error(this.readOnlyReason);
+            }
+            if (!this.db || !this.currentDatabasePath) {
+                throw new Error('Database not opened');
+            }
+            // SQLCipher takes a while to read and write a file. So an encrypted database is only locked to
+            // save it, unless another program has changed it again each time.
+            this.lock = this.currentEncryptionKey && attempt < 3 ? undefined : await this.lockFile(this.currentDatabasePath, this.currentEncryptionKey);
+            try {
+                await this.takeInOutsideChanges(this.currentDatabasePath);
+                return await edit();
+            } finally {
+                await this.lock?.release();
+                this.lock = undefined;
+            }
+        });
+        const queued = this.enqueueEdit(() => editUnlessInUse().catch(async error => {
+            const sqlite3 = canMeanNoLocks(error) && this.canLock && !this.currentEncryptionKey && await getSqlite3CliInfo();
+            if (!sqlite3 || !this.currentDatabasePath || await canLockFilesBeside(sqlite3.command, this.currentDatabasePath)) {
+                throw error;
+            }
+            this.canLock = false;
+            return editUnlessInUse();
+        }));
+        if (this.currentDatabasePath) {
+            announceEdit(this.currentDatabasePath, queued);
+        }
+        return queued;
+    }
+
+    /** Read the file again if another program has changed it. Edits that were asked for before come first. */
+    readOutsideChanges(): Promise<void> {
+        return this.enqueueEdit(() => this.retryAfterOutsideChange(async () => {
+            if (!this.currentDatabasePath || hasChangedSince(this.lastFileState, this.currentDatabasePath)) {
+                await this.reload();
+            }
+        }));
+    }
+
+    /** Start again if another program changes the file at the same moment. */
+    private async retryAfterOutsideChange<T>(work: (attempt: number) => Promise<T>): Promise<T> {
+        const patience = Date.now() + 2000;
+        for (let attempt = 1; ; attempt++) {
+            try {
+                return await work(attempt);
+            } catch (error) {
+                // A single attempt can take longer if the database is encrypted.
+                if (!(error instanceof FileChangedError) || !this.db || (attempt >= 3 && Date.now() > patience)) {
+                    throw error;
+                }
+            }
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+    }
+
+    /** Returns nothing if there is no sqlite3 program that can do this. An encrypted database can't be used without its program anyway. */
+    private async lockFile(databasePath: string, encryptionKey: string | null, forOverwriting = false): Promise<DatabaseLock | undefined> {
+        if (encryptionKey) {
+            return lockDatabase('sqlcipher', databasePath, encryptionKey, forOverwriting);
+        }
+        const sqlite3 = this.canLock && await getSqlite3CliInfo();
+        return sqlite3 ? lockDatabase(sqlite3.command, databasePath, null, forOverwriting).catch(error => {
+            if (!canDoWithoutLock(error)) {
+                throw error;
+            }
+            this.debugWarn('Lock', 'Editing without a lock:', error);
+            return undefined;
+        }) : undefined;
+    }
+
+    private async takeInOutsideChanges(databasePath: string): Promise<void> {
+        if (!this.lock && this.currentEncryptionKey && hasPendingChanges(databasePath)) {
+            // SQLite brings the main file up to date when it locks a database.
+            await (await this.lockFile(databasePath, this.currentEncryptionKey))?.release();
+        }
+        if (isUnchangedSince(this.lastFileState, databasePath)) {
+            return;
+        }
+        if (hasPendingChanges(databasePath)) {
+            throw new FileChangedError();
+        }
+        await this.reload();
+    }
+
+    /** Replace what is in memory by what the file holds now. If that fails, what is in memory stays. */
+    private async reload(): Promise<void> {
+        if (!this.db || !this.currentDatabasePath) {
+            throw new Error('Database not opened');
+        }
+        const state = readDatabaseFileState(this.currentDatabasePath);
+        const current = new DatabaseService(this.readRowLimit);
+        try {
+            await current.readDatabase(this.currentDatabasePath, this.currentEncryptionKey ?? undefined);
+        } catch (error) {
+            // If another program was writing just then, only a part of its change has been read.
+            throw readDatabaseFileState(this.currentDatabasePath) === state ? asFileChangedError(error) : new FileChangedError();
+        }
+        if (!this.db) {
+            current.closeDatabase();
+            throw new Error('Database not opened');
+        }
+        this.applyConnectionPragmas(this.captureConnectionPragmas(), current.db);
+        this.db.close();
+        this.db = current.db;
+        this.currentEncryptionKey = current.currentEncryptionKey;
+        this.encryptedFileSettings = current.encryptedFileSettings;
+        this.lastFileState = current.lastFileState;
+        this.revision = current.revision;
+    }
+
+    /** Close the database once the edits that were already asked for are saved. */
+    closeAfterEdits(): void {
+        void this.enqueueEdit(async () => this.closeDatabase());
     }
 
     private getSettings() {
@@ -360,11 +521,11 @@ export class DatabaseService {
     }
 
     async openDatabase(databasePath: string, encryptionKey?: string): Promise<void> {
-        // An edit can be waiting for this.
-        await finishBeforeClosing(this.readDatabase(databasePath, encryptionKey));
+        // An edit can be waiting for this. An earlier one may still be on its way to the file, through a connection that is closed by now.
+        await finishBeforeClosing(this.readDatabase(databasePath, encryptionKey, unfinishedEdits.get(databasePath)));
     }
 
-    private async readDatabase(databasePath: string, encryptionKey?: string): Promise<void> {
+    private async readDatabase(databasePath: string, encryptionKey?: string, earlierEdits?: Promise<void>): Promise<void> {
         this.closeDatabase();
         const closings = this.closings;
         const throwIfClosed = () => {
@@ -373,8 +534,7 @@ export class DatabaseService {
             }
         };
         await this.initialize();
-        // An edit may still be on its way to this file, through a connection that is closed by now.
-        await unfinishedSaves.get(databasePath);
+        await earlierEdits;
 
         try {
             const settings = this.getSettings();
@@ -432,8 +592,9 @@ export class DatabaseService {
             let dataToLoad: Buffer;
             let encryptedFileSettings: DatabaseSettings | undefined;
             throwIfClosed();
-            // Taken before reading, so that a change made while reading counts as new.
-            this.lastFileState = readDatabaseFileState(databasePath);
+            // Taken before reading, so that a change made while reading counts as new. In the middle
+            // of a transaction, the file can hold a part of its changes, so it has to be read again.
+            this.lastFileState = isPartlyChanged(databasePath) ? undefined : readDatabaseFileState(databasePath);
 
             // If encryption key is provided, try to decrypt the database
             if (encryptionKey) {
@@ -466,6 +627,7 @@ export class DatabaseService {
             this.currentDatabasePath = databasePath;
             this.currentEncryptionKey = encryptionKey || null;
             this.encryptedFileSettings = encryptedFileSettings;
+            this.revision = ++readings;
             
             // Test the database by running a simple query
             try {
@@ -580,8 +742,9 @@ export class DatabaseService {
         return { columns, values, ...(largeIntegerColumns ? { largeIntegerColumns } : {}) };
     }
 
-    async executeUserQuery(query: string): Promise<UserQueryResult> {
-        return this.readQuery(query, readRowLimitSettings(this.readRowLimit).queryMaxRows);
+    /** Finds what the edits, and the changes by other programs that were noticed before, have left. */
+    executeUserQuery(query: string): Promise<UserQueryResult> {
+        return this.enqueueEdit(() => this.readQuery(query, readRowLimitSettings(this.readRowLimit).queryMaxRows));
     }
 
     private async readQuery(query: string, maxRows: number): Promise<UserQueryResult> {
@@ -718,7 +881,8 @@ export class DatabaseService {
             return {
                 definition: {
                     kind: 'primaryKey',
-                    columns: primaryKeyColumns.map(column => column.name)
+                    columns: primaryKeyColumns.map(column => column.name),
+                    isNumbered: primaryKeyIsRowidAlias
                 },
                 deleteError
             };
@@ -743,7 +907,9 @@ export class DatabaseService {
         return {
             definition: {
                 kind: 'rowid',
-                columns: [rowidAlias]
+                columns: [rowidAlias],
+                isNumbered: true,
+                nullableKey: primaryKeyColumns.map(column => column.name)
             },
             deleteError
         };
@@ -790,11 +956,13 @@ export class DatabaseService {
             if (definition.kind === 'rowid') {
                 return {
                     kind: 'rowid',
-                    parts: [{ column: definition.columns[0], value: this.serializeIdentityValue(row[0]) }]
+                    parts: [{ column: definition.columns[0], value: this.serializeIdentityValue(row[0]) }],
+                    revision: this.revision
                 };
             }
 
             return {
+                ...(definition.isNumbered ? { revision: this.revision } : {}),
                 kind: 'primaryKey',
                 parts: definition.columns.map(column => {
                     const columnIndex = columns.indexOf(column);
@@ -811,10 +979,10 @@ export class DatabaseService {
             values,
             ...(Object.keys(largeIntegerColumns).length ? { largeIntegerColumns } : {}),
             rowIdentities,
-            editable: definition !== null,
-            editError: editability.reason,
-            deletable: definition !== null && !editability.deleteError,
-            deleteError: editability.deleteError || editability.reason
+            editable: definition !== null && !this.readOnlyReason,
+            editError: this.readOnlyReason || editability.reason,
+            deletable: definition !== null && !editability.deleteError && !this.readOnlyReason,
+            deleteError: this.readOnlyReason || editability.deleteError || editability.reason
         };
     }
 
@@ -841,12 +1009,83 @@ export class DatabaseService {
         throw new Error('The edited value is not a supported SQLite value.');
     }
 
-    /** @param expectedValue What the user sees in the cell. Nothing is saved if the database holds something else by now. */
-    async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown): Promise<CellUpdateResult> {
-        return this.enqueueEdit(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue));
+    /** The page got its values as JSON, which knows no infinity and no negative zero. */
+    private isShownAs(stored: SQLiteValue, shown: unknown): boolean {
+        return stored instanceof Uint8Array && shown instanceof Uint8Array
+            ? Buffer.compare(stored, shown) === 0
+            : JSON.stringify(stored) === JSON.stringify(shown);
     }
 
-    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown): Promise<CellUpdateResult> {
+    /**
+     * @param expectedValue What the user sees in the cell. Nothing is saved if the database holds something else by now.
+     * @param expectedRow What the user sees in the whole row, for a table whose rows are numbered by SQLite.
+     */
+    async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown, expectedRow?: unknown[]): Promise<CellUpdateResult> {
+        return this.editCurrentFile(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue, expectedRow));
+    }
+
+    /** Whether the row holds a text in one of these columns that no other row has there. */
+    private hasTextOfItsOwn(tableName: string, columns: string[], whereClause: string, identityValues: SQLiteValue[]): boolean {
+        const table = this.quoteIdentifier(tableName);
+        return columns.some(name => {
+            const column = this.quoteIdentifier(name);
+            // Only the other program may know the collation of the column.
+            const others = this.db.prepare(`SELECT 1 FROM ${table} WHERE ${column} = (SELECT ${column} FROM ${table} WHERE ${whereClause}) COLLATE BINARY AND NOT (${whereClause}) LIMIT 1`);
+            try {
+                others.bind([...identityValues, ...identityValues]);
+                return !others.step();
+            } finally {
+                others.free();
+            }
+        });
+    }
+
+    /** Refuse an edit if the user sees something else than the database holds. */
+    private checkShownValues(tableName: string, identity: RowIdentity, nullableKey: string[], whereClause: string, identityValues: SQLiteValue[], columnName: string, expectedValue: unknown, expectedRow?: unknown[]): void {
+        const lookup = this.db.prepare(`SELECT * FROM ${this.quoteIdentifier(tableName)} WHERE ${whereClause}`);
+        try {
+            lookup.bind(identityValues);
+            if (!lookup.step()) {
+                throw new OutdatedRowError(NO_SUCH_ROW);
+            }
+            const columns: string[] = lookup.getColumnNames();
+            const edited = columns.indexOf(columnName);
+            const largeIntegerColumns: Record<number, number[]> = {};
+            const row = this.serializeResultRow(this.readStatementRow(lookup, true), 0, largeIntegerColumns);
+            const isLargeInteger = (index: number) => largeIntegerColumns[0]?.includes(index) ?? false;
+            const isCellShown = this.isShownAs(row[edited], expectedValue);
+            if (identity.kind === 'rowid' && identity.revision !== this.revision && expectedRow) {
+                // By now, the rowid can belong to another row. Only a key without NULL, or else the whole row, tells.
+                const key = nullableKey.map(column => columns.indexOf(column));
+                const hasKey = key.length > 0 && key.every(index => expectedRow[index] !== null);
+                const isSameRow = row.length === expectedRow.length &&
+                    row.every((value, index) => hasKey && !key.includes(index) || this.isShownAs(value, expectedRow[index]));
+                if (!isSameRow) {
+                    throw new OutdatedRowError(NO_SUCH_ROW);
+                }
+            } else if (identity.revision !== undefined && identity.revision !== this.revision && expectedRow) {
+                // The key can belong to another row too. An old text that only this row has shows that it is still the same one.
+                const changed = [...columns.keys()].filter(index => index !== edited && index < expectedRow.length && !this.isShownAs(row[index], expectedRow[index]));
+                const oldTexts = columns.filter((_name, index) => row[index] && typeof row[index] === 'string' && row[index] === expectedRow[index]);
+                if (changed.length > 0 && !this.hasTextOfItsOwn(tableName, oldTexts, whereClause, identityValues)) {
+                    const telling = changed.find(index => typeof row[index] === 'string') ?? changed[0];
+                    throw new OutdatedCellError(
+                        `This may be a different row by now: its "${columns[telling]}" is ${describeValue(row[telling], isLargeInteger(telling))}` +
+                            `${isCellShown ? '' : `, and this cell holds ${describeValue(row[edited], isLargeInteger(edited))}`}.`,
+                        row[edited], isLargeInteger(edited), { kind: identity.kind, parts: identity.parts }
+                    );
+                }
+            }
+            if (!isCellShown) {
+                throw new OutdatedCellError(`This cell was changed to ${describeValue(row[edited], isLargeInteger(edited))} meanwhile.`,
+                    row[edited], isLargeInteger(edited));
+            }
+        } finally {
+            lookup.free();
+        }
+    }
+
+    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown, expectedRow?: unknown[]): Promise<CellUpdateResult> {
         if (!this.db) {
             throw new Error('Database not opened');
         }
@@ -879,24 +1118,13 @@ export class DatabaseService {
         const identityValues = this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value)));
         const parameters = [processedValue, ...identityValues];
         if (expectedValue !== undefined) {
-            const lookup = this.db.prepare(`SELECT ${this.quoteIdentifier(columnName)} FROM ${this.quoteIdentifier(tableName)} WHERE ${whereClause}`);
-            try {
-                lookup.bind(identityValues);
-                // The page got its value as JSON, which knows no infinity and no negative zero.
-                if (lookup.step() &&
-                    JSON.stringify(this.serializeResultRow(this.readStatementRow(lookup, true), 0, {})[0]) !== JSON.stringify(expectedValue)) {
-                    throw new OutdatedCellError('The database now holds a different value in this cell. Cancel your change to see it, then edit it again.');
-                }
-            } finally {
-                lookup.free();
-            }
+            this.checkShownValues(tableName, identity, definition.nullableKey ?? [], whereClause, identityValues, columnName, expectedValue, expectedRow);
         }
         let stmt: any = null;
         let transactionOpen = false;
         let committed = false;
         let persistenceComplete = false;
         let databaseStateBeforeUpdate: Uint8Array | undefined;
-        let fileStateBeforeUpdate: Buffer | undefined;
 
         try {
             databaseStateBeforeUpdate = this.exportDatabaseState();
@@ -916,6 +1144,7 @@ export class DatabaseService {
             }
 
             const nextIdentity: RowIdentity = {
+                ...(definition.isNumbered ? { revision: this.revision } : {}),
                 kind: identity.kind,
                 parts: identity.parts.map(part => ({
                     column: part.column,
@@ -939,7 +1168,6 @@ export class DatabaseService {
             const storedValue = this.serializeResultRow([storedRow[0]], 0, {})[0];
             const isLargeInteger = typeof storedRow[0] === 'bigint' && !Number.isSafeInteger(Number(storedRow[0]));
 
-            fileStateBeforeUpdate = this.captureFileState();
             this.db.run('COMMIT');
             transactionOpen = false;
             committed = true;
@@ -947,9 +1175,6 @@ export class DatabaseService {
             const databaseStateAfterUpdate = this.exportDatabaseState();
             await this.saveChangesToFile(databaseStateAfterUpdate);
             persistenceComplete = true;
-            if (this.currentDatabasePath) {
-                markInternalUpdate(this.currentDatabasePath);
-            }
 
             return {
                 changes,
@@ -973,22 +1198,13 @@ export class DatabaseService {
             }
             if (restoreSnapshot && databaseStateBeforeUpdate) {
                 try {
-                    this.restoreDatabaseState(databaseStateBeforeUpdate, fileStateBeforeUpdate);
+                    this.restoreDatabaseState(databaseStateBeforeUpdate);
                 } catch (restoreError) {
                     throw new Error(`${error}. Failed to restore the previous database state: ${restoreError}`);
                 }
             }
             throw error;
         }
-    }
-
-    /** An encrypted file is replaced as the last step of a save. A failed save has not changed it, so there is nothing to restore. */
-    private captureFileState(): Buffer | undefined {
-        if (!this.currentDatabasePath) {
-            throw new Error('No database path available for saving');
-        }
-
-        return this.currentEncryptionKey ? undefined : fs.readFileSync(this.currentDatabasePath);
     }
 
     private captureConnectionPragmas(): Array<[string, number]> {
@@ -1014,7 +1230,7 @@ export class DatabaseService {
         }
     }
 
-    private restoreDatabaseState(databaseState: Uint8Array, fileState?: Buffer): void {
+    private restoreDatabaseState(databaseState: Uint8Array): void {
         if (!this.db) {
             // The connection was closed during the save.
             return;
@@ -1030,10 +1246,7 @@ export class DatabaseService {
         const modifiedDatabase = this.db;
         this.db = restoredDatabase;
         modifiedDatabase?.close();
-
-        if (this.currentDatabasePath && fileState) {
-            fs.writeFileSync(this.currentDatabasePath, fileState);
-        }
+        // The file needs nothing: a save that fails leaves it as it was.
     }
 
     private guardDeletionIdentities(tableName: string, columns: string[], parameters: unknown[][]): () => void {
@@ -1073,9 +1286,12 @@ export class DatabaseService {
         };
     }
 
-    /** Delete a complete selection in one transaction/write; return selected identities removed, excluding extra trigger deletions. */
-    async deleteRows(tableName: string, identities: RowIdentity[]): Promise<number> {
-        return this.enqueueEdit(async () => {
+    /**
+     * Delete a complete selection in one transaction/write; return selected identities removed, excluding extra trigger deletions.
+     * @param expectedRows What the user sees in the selected rows. Nothing is deleted if one of them holds something else by now.
+     */
+    async deleteRows(tableName: string, identities: RowIdentity[], expectedRows?: unknown[][]): Promise<number> {
+        return this.editCurrentFile(async () => {
             if (!this.db) {
                 throw new Error('Database not opened');
             }
@@ -1108,9 +1324,8 @@ export class DatabaseService {
             const where = this.identityWhereClause(definition.columns);
             const query = `DELETE FROM ${this.quoteIdentifier(tableName)} WHERE ${where}`;
             const identityColumns = definition.columns.map(column => this.quoteIdentifier(column)).join(', ');
-            const lookup = `SELECT ${identityColumns} FROM ${this.quoteIdentifier(tableName)} WHERE ${where}`;
+            const lookup = `SELECT ${identityColumns}, * FROM ${this.quoteIdentifier(tableName)} WHERE ${where}`;
             const snapshot = this.exportDatabaseState();
-            let fileSnapshot: Buffer | undefined;
             let transactionOpen = false;
             let committed = false;
             let statement: any;
@@ -1123,12 +1338,16 @@ export class DatabaseService {
                 // Validate the whole selection before triggers can remove or
                 // create later targets. Canonical stored keys also detect
                 // aliases caused by column affinity or case-insensitive keys.
-                for (const values of parameters) {
+                for (const [index, values] of parameters.entries()) {
                     lookupStatement.bind(values);
-                    if (!lookupStatement.step()) {
-                        throw new Error('A selected row changed or was deleted. The entire selection was rolled back; refresh the table and try again.');
+                    const found = lookupStatement.step();
+                    const storedRow = found ? this.readStatementRow(lookupStatement, true) : [];
+                    const shownRow = expectedRows?.[index];
+                    if (!found || (shownRow && (storedRow.length !== shownRow.length + definition.columns.length ||
+                        !this.serializeResultRow(storedRow.slice(definition.columns.length), 0, {}).every((value, column) => this.isShownAs(value, shownRow[column]))))) {
+                        throw new OutdatedRowError('A selected row was changed or deleted meanwhile. Nothing was deleted, and the table shows the current rows.');
                     }
-                    const storedIdentity = JSON.stringify(this.readStatementRow(lookupStatement, true).map(value => this.serializeIdentityValue(value)));
+                    const storedIdentity = JSON.stringify(storedRow.slice(0, definition.columns.length).map(value => this.serializeIdentityValue(value)));
                     if (lookupStatement.step()) {
                         throw new Error('A selected identity matches more than one row. The entire selection was rolled back.');
                     }
@@ -1160,7 +1379,6 @@ export class DatabaseService {
                 lookupStatement.free();
                 lookupStatement = undefined;
                 removeGuards();
-                fileSnapshot = this.captureFileState();
                 this.db.run('COMMIT');
                 transactionOpen = false;
                 committed = true;
@@ -1178,22 +1396,19 @@ export class DatabaseService {
                 }
                 if (restoreSnapshot) {
                     try {
-                        this.restoreDatabaseState(snapshot, fileSnapshot);
+                        this.restoreDatabaseState(snapshot);
                     } catch (restoreError) {
-                        throw new Error(`Failed to delete rows: ${error}. Failed to restore the previous database state: ${restoreError}`);
+                        throw new Error(`${error}. Failed to restore the previous database state: ${restoreError}`);
                     }
                 }
-                throw new Error(`Failed to delete rows: ${error}`);
-            }
-            if (this.currentDatabasePath) {
-                markInternalUpdate(this.currentDatabasePath);
+                throw error;
             }
             return parameters.length;
         });
     }
 
     async deleteRow(tableName: string, rowIdentifier: any): Promise<void> {
-        return this.enqueueEdit(() => this.deleteRowSerialized(tableName, rowIdentifier));
+        return this.editCurrentFile(() => this.deleteRowSerialized(tableName, rowIdentifier));
     }
 
     private async deleteRowSerialized(tableName: string, rowIdentifier: any): Promise<void> {
@@ -1214,7 +1429,6 @@ export class DatabaseService {
         let committed = false;
         let persistenceComplete = false;
         let databaseStateBeforeDelete: Uint8Array | undefined;
-        let fileStateBeforeDelete: Buffer | undefined;
         
         try {
             let deleteQuery: string;
@@ -1283,7 +1497,6 @@ export class DatabaseService {
             
             this.debugLog('DeleteRow', `Rows remaining in table: ${rowCount}`);
             
-            fileStateBeforeDelete = this.captureFileState();
             this.db.run('COMMIT');
             transactionOpen = false;
             committed = true;
@@ -1291,10 +1504,6 @@ export class DatabaseService {
             const databaseStateAfterDelete = this.exportDatabaseState();
             await this.saveChangesToFile(databaseStateAfterDelete);
             persistenceComplete = true;
-            // Mark as internal update so watcher ignores this event
-            if (this.currentDatabasePath) {
-                markInternalUpdate(this.currentDatabasePath);
-            }
             
             this.debugLog('DeleteRow', 'Row deletion completed successfully');
             
@@ -1313,13 +1522,13 @@ export class DatabaseService {
             }
             if (restoreSnapshot && databaseStateBeforeDelete) {
                 try {
-                    this.restoreDatabaseState(databaseStateBeforeDelete, fileStateBeforeDelete);
+                    this.restoreDatabaseState(databaseStateBeforeDelete);
                 } catch (restoreError) {
-                    throw new Error(`Failed to delete row: ${error}. Failed to restore the previous database state: ${restoreError}`);
+                    throw new Error(`${error}. Failed to restore the previous database state: ${restoreError}`);
                 }
             }
             this.debugError('DeleteRow', 'Failed to delete row:', error);
-            throw new Error(`Failed to delete row: ${error}`);
+            throw error;
         }
     }
 
@@ -1346,31 +1555,69 @@ export class DatabaseService {
                 throw new Error('No database path available for saving');
             }
 
-            // If we're working with an encrypted database, we need to re-encrypt
-            if (this.currentEncryptionKey) {
-                this.debugLog('SaveFile', 'Saving to encrypted database');
-                await this.reEncryptDatabase(buffer, this.currentEncryptionKey, targetPath);
-            } else {
-                this.debugLog('SaveFile', `Saving to unencrypted database: ${targetPath}`);
-                // Direct write to unencrypted database
-                fs.writeFileSync(targetPath, buffer);
-                this.lastFileState = readDatabaseFileState(targetPath);
+            // The connection can be closed at any time while this is running. The save then finishes
+            // without it, so everything it needs from the open database is read before the first await.
+            const connection = this.db;
+            const knownState = this.lastFileState;
+            const isUnchanged = () => isUnchangedSince(knownState, targetPath);
+            const save = this.currentEncryptionKey
+                ? this.reEncryptDatabase(buffer, this.currentEncryptionKey, targetPath, isUnchanged, this.lock)
+                : this.writeDatabase(targetPath, null, isUnchanged, this.lock, () => replacePages(fs.readFileSync(targetPath), buffer), () => buffer);
+            const savedState = await save;
+            if (this.db === connection) {
+                this.lastFileState = savedState;
             }
-            
+
             this.debugLog('SaveFile', 'Changes saved to database file successfully');
             
         } catch (error) {
             this.debugError('SaveFile', 'Failed to save changes to file:', error);
-            throw new Error(`Failed to save changes: ${error}`);
+            throw error instanceof FileChangedError ? error : new Error(`Failed to save changes: ${error}`);
         }
     }
 
     /**
-     * Re-encrypt the database file after making changes.
-     * The connection can be closed at any time while this is running. The save then finishes without it,
-     * so everything it needs from the open database is read before the first await.
+     * Saves through SQLite, or overwrites the file if that does not work.
+     * Returns the state of the file, unless another program has changed it again already.
+     * @param pages The statements that change the locked database
+     * @param content The whole file for the other way
      */
-    private async reEncryptDatabase(data: Buffer, encryptionKey: string, originalPath: string): Promise<void> {
+    private async writeDatabase(databasePath: string, encryptionKey: string | null, isUnchanged: () => boolean, lock: DatabaseLock | undefined, pages: () => string[], content: () => Buffer): Promise<string | undefined> {
+        if (lock) {
+            try {
+                if (!isUnchanged()) {
+                    throw new FileChangedError();
+                }
+                return await lock.save(pages());
+            } catch (error) {
+                if (!canOverwriteInstead(error)) {
+                    throw error;
+                }
+                // Some folders are write-protected, and an old SQLite can't replace pages.
+                this.debugWarn('SaveFile', 'Overwriting the file:', error);
+            } finally {
+                await lock.release();
+            }
+        }
+
+        const lockForOverwriting = await this.lockFile(databasePath, encryptionKey, true);
+        try {
+            // In WAL mode there is a -shm file as long as a program has the database open.
+            const isInUse = !lockForOverwriting &&
+                (hasOpenTransaction(databasePath) || fs.existsSync(getWalFilePaths(databasePath).shmPath));
+            if (isInUse || !isUnchanged()) {
+                throw new FileChangedError();
+            }
+            const newContent = content();
+            replaceFile(newContent, databasePath);
+            return readSavedFileState(databasePath, newContent);
+        } finally {
+            await lockForOverwriting?.release();
+        }
+    }
+
+    /** Re-encrypt the database file after making changes. Returns the state of the file that it has written. */
+    private async reEncryptDatabase(data: Buffer, encryptionKey: string, originalPath: string, isUnchanged: () => boolean, lock?: DatabaseLock): Promise<string | undefined> {
         const settings: DatabaseSettings = {
             walMode: false,
             ...this.encryptedFileSettings,
@@ -1378,22 +1625,17 @@ export class DatabaseService {
             applicationId: this.readNumber('PRAGMA application_id')
         };
         this.debugLog('ReEncrypt', 'Re-encrypting database with SQLCipher...');
-        const save = encryptDatabase(data, encryptionKey, settings, this.createCompletenessCheck(), encryptedPath => {
-            replaceFile(encryptedPath, originalPath);
-            this.lastFileState = readDatabaseFileState(originalPath);
-        });
-        const end = save.catch(() => undefined);
-        unfinishedSaves.set(originalPath, end);
+        let savedState: string | undefined;
         try {
-            await save;
+            await encryptDatabase(data, encryptionKey, settings, this.createCompletenessCheck(), async encryptedPath => {
+                savedState = await this.writeDatabase(originalPath, encryptionKey, isUnchanged, lock ?? await this.lockFile(originalPath, encryptionKey),
+                    () => copyPages(encryptedPath), () => fs.readFileSync(encryptedPath));
+            });
             this.debugLog('ReEncrypt', 'Database re-encrypted successfully');
+            return savedState;
         } catch (error) {
             this.debugError('ReEncrypt', 'Re-encryption error:', error);
-            throw new Error(`Failed to re-encrypt database: ${error}`);
-        } finally {
-            if (unfinishedSaves.get(originalPath) === end) {
-                unfinishedSaves.delete(originalPath);
-            }
+            throw error instanceof FileChangedError ? error : new Error(`Failed to re-encrypt database: ${error}`);
         }
     }
 

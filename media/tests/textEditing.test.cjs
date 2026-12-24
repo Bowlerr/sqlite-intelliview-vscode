@@ -56,6 +56,20 @@ test('the reported newline, carriage return and backslashes survive rendering an
   } finally { dom.window.close(); }
 });
 
+test('a save tells what the page shows, in the whole row if its number can belong to another one', () => {
+  for (const [revision, expectedRow] of [[7, ['old']], [undefined, undefined]]) {
+    const { dom, win, cell, messages } = setupCell('old');
+    try {
+      win.__tableDataStash.get('notes').rowIdentities[0].revision = revision;
+      win.startCellEditing(cell);
+      cell.querySelector('.cell-input').value = 'new';
+      win.saveCellEdit(cell);
+      assert.equal(messages[0].expectedValue, 'old');
+      assert.deepEqual(messages[0].expectedRow, expectedRow);
+    } finally { dom.window.close(); }
+  }
+});
+
 test('no-op save preserves controls and NULL; invalid escapes remain editable without sending', () => {
   for (const value of ['one\ntwo\r', null, '', 'NULL', '  padded  ']) {
     const { dom, win, cell, messages, errors } = setupCell(value);

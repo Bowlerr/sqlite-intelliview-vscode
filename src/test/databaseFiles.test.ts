@@ -2,18 +2,16 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { readDatabaseFileState } from '../databaseFileState';
+import { hasOpenTransaction, hasPendingChanges, readDatabaseFileState } from '../databaseFileState';
 import { replaceFile } from '../replaceFile';
 
 suite('Database files', () => {
     let folder: string;
     let databasePath: string;
-    let newPath: string;
 
     setup(() => {
         folder = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-intelliview-files-'));
         databasePath = path.join(folder, 'test.sqlite');
-        newPath = path.join(folder, 'new.sqlite');
     });
 
     teardown(() => fs.rmSync(folder, { recursive: true, force: true }));
@@ -23,8 +21,7 @@ suite('Database files', () => {
             fs.writeFileSync(databasePath, 'the old content');
             fs.chmodSync(databasePath, 0o640);
             const { ino, mode } = fs.statSync(databasePath);
-            fs.writeFileSync(newPath, newContent);
-            replaceFile(newPath, databasePath);
+            replaceFile(Buffer.from(newContent), databasePath);
             assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), newContent);
             assert.deepStrictEqual([fs.statSync(databasePath).ino, fs.statSync(databasePath).mode], [ino, mode]);
         });
@@ -32,7 +29,6 @@ suite('Database files', () => {
 
     test('a file gets its old content back when the disk is full', () => {
         fs.writeFileSync(databasePath, 'the old content');
-        fs.writeFileSync(newPath, 'n'.repeat(5000));
         let writes = 0;
         // The first half fits, and then there is no space left.
         const restore = replaceFunction('writeSync', original => (file, content, offset, length, position) => {
@@ -43,7 +39,7 @@ suite('Database files', () => {
             return original(file, content, offset, writes === 1 ? length / 2 : length, position);
         });
         try {
-            assert.throws(() => replaceFile(newPath, databasePath), /^Error: ENOSPC$/);
+            assert.throws(() => replaceFile(Buffer.from('n'.repeat(5000)), databasePath), /^Error: ENOSPC$/);
         } finally {
             restore();
         }
@@ -53,7 +49,6 @@ suite('Database files', () => {
 
     test('a copy of the old content is kept if a file cannot get it back', () => {
         fs.writeFileSync(databasePath, 'the old content');
-        fs.writeFileSync(newPath, 'n'.repeat(5000));
         let databaseFile: number | undefined;
         // The drive is unplugged in the middle of writing.
         const restore = replaceFunction('writeSync', original => (file, content, offset, length, position) => {
@@ -65,7 +60,7 @@ suite('Database files', () => {
         });
         let message = '';
         try {
-            replaceFile(newPath, databasePath);
+            replaceFile(Buffer.from('n'.repeat(5000)), databasePath);
         } catch (error) {
             message = String(error);
         } finally {
@@ -85,7 +80,6 @@ suite('Database files', () => {
 
     test('a file keeps its end until the shorter new content is on the disk', () => {
         fs.writeFileSync(databasePath, 'the old content');
-        fs.writeFileSync(newPath, 'new');
         const contents: string[] = [];
         // A full disk can be noticed only now, and then there may be no space to add the end again.
         const restore = replaceFunction('fsyncSync', () => () => {
@@ -93,7 +87,7 @@ suite('Database files', () => {
             throw fileError('ENOSPC');
         });
         try {
-            assert.throws(() => replaceFile(newPath, databasePath), /^Error: ENOSPC$/);
+            assert.throws(() => replaceFile(Buffer.from('new'), databasePath), /^Error: ENOSPC$/);
         } finally {
             restore();
         }
@@ -103,12 +97,11 @@ suite('Database files', () => {
 
     test('a file can be saved on a drive that has no way to flush it', () => {
         fs.writeFileSync(databasePath, 'the old content');
-        fs.writeFileSync(newPath, 'new');
         const restore = replaceFunction('fsyncSync', () => () => {
             throw fileError('EINVAL');
         });
         try {
-            replaceFile(newPath, databasePath);
+            replaceFile(Buffer.from('new'), databasePath);
         } finally {
             restore();
         }
@@ -116,8 +109,7 @@ suite('Database files', () => {
     });
 
     test('a file that is gone is not created again', () => {
-        fs.writeFileSync(newPath, 'new');
-        assert.throws(() => replaceFile(newPath, databasePath), /ENOENT/);
+        assert.throws(() => replaceFile(Buffer.from('new'), databasePath), /ENOENT/);
         assert.ok(!fs.existsSync(databasePath));
     });
 
@@ -155,6 +147,38 @@ suite('Database files', () => {
         fs.writeFileSync(databasePath, 'content 2');
         fs.utimesSync(databasePath, time, time);
         assert.notStrictEqual(readDatabaseFileState(databasePath), state);
+    });
+
+    for (const [kind, header, isNoticed] of [
+        ['a database in WAL mode', 'SQLite format 3\0\x10\0\x02\x02', true],
+        ['an encrypted database', 'random characters', true],
+        // SQLite counts its changes in the header, so nobody has to read the rest.
+        ['an ordinary database', 'SQLite format 3\0\x10\0\x01\x01', false]
+    ] as const) {
+        test(`a change behind the beginning of ${kind} is ${isNoticed ? '' : 'not '}looked for`, () => {
+            const time = new Date('2026-01-01');
+            const states = ['a', 'b'].map(end => {
+                fs.writeFileSync(databasePath, header.padEnd(3_000_000, '-') + end, 'latin1');
+                fs.utimesSync(databasePath, time, time);
+                return readDatabaseFileState(databasePath);
+            });
+            assert.strictEqual(states[0] !== states[1], isNoticed);
+        });
+    }
+
+    test('what waits beside a database is found through a symbolic link too', function () {
+        if (process.platform === 'win32') {
+            this.skip(); // Creating a link needs special rights there.
+        }
+        const link = path.join(folder, 'link.sqlite');
+        fs.writeFileSync(databasePath, 'content');
+        fs.symlinkSync(databasePath, link);
+        assert.deepStrictEqual([hasPendingChanges(link), hasOpenTransaction(link)], [false, false]);
+        fs.writeFileSync(`${databasePath}-wal`, 'changes');
+        assert.deepStrictEqual([hasPendingChanges(link), hasOpenTransaction(link)], [true, false]);
+        fs.rmSync(`${databasePath}-wal`);
+        fs.writeFileSync(`${databasePath}-journal`, 'changes');
+        assert.deepStrictEqual([hasPendingChanges(link), hasOpenTransaction(link)], [true, true]);
     });
 });
 
