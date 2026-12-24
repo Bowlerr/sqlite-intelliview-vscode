@@ -3261,6 +3261,11 @@ function saveCellEdit(cell) {
       ? stashedTable.rowIdentities[localIndex]
       : null;
 
+  // The answer to a question about the row counts for this cell only, and only as long as the row has the
+  // identity that it had then: another cell that is saved meanwhile gives it a new one.
+  const question = cell.hasAttribute("data-outdated") && /** @type {any} */ (cell).__question;
+  const sentIdentity = question?.about === rowIdentity ? question.answer : rowIdentity;
+
   if (!tableName || !columnName || !rowIdentity) {
     if (window.debug) {
       window.debug.error("Missing stable row identity for update");
@@ -3292,6 +3297,7 @@ function saveCellEdit(cell) {
     localIndex,
     columnIndex,
     rowIdentity,
+    sentIdentity,
   });
 
   // Send update request to backend
@@ -3301,12 +3307,12 @@ function saveCellEdit(cell) {
       type: "updateCellData",
       tableName: tableName,
       requestId: requestId,
-      rowIdentity: rowIdentity,
+      rowIdentity: sentIdentity,
       columnName: columnName,
       newValue: newValue,
       expectedValue: stashedTable.pageData?.[localIndex]?.[columnIndex],
       // Once another program has changed the file, the number of this row can belong to another one.
-      expectedRow: rowIdentity.revision === undefined ? undefined : stashedTable.pageData?.[localIndex],
+      expectedRow: sentIdentity.revision === undefined ? undefined : stashedTable.pageData?.[localIndex],
       key: currentState.encryptionKey,
     });
   } else {
@@ -3432,7 +3438,7 @@ function takeSavedCell(requestId) {
   const tableStash = /** @type {any} */ (window).__tableDataStash;
   const stashedTable =
     tableId && tableStash instanceof Map ? tableStash.get(tableId) : null;
-  return { cell, wrapper, stashedTable, localIndex, columnIndex, rowIdentity: pending?.rowIdentity };
+  return { cell, wrapper, stashedTable, localIndex, columnIndex, rowIdentity: pending?.rowIdentity, sentIdentity: pending?.sentIdentity };
 }
 
 /** Show the value that the database holds, and keep it for the next time the row is drawn. */
@@ -3554,7 +3560,7 @@ function handleCellUpdateError(message) {
     if (replaceable) {
       // From now on, Enter replaces the value that the message names, and Escape shows it.
       storeCellValue(refused, message.currentValue, message.currentValueIsLargeInteger);
-      if (message.rowIdentity && rowIdentities) rowIdentities[refused.localIndex] = message.rowIdentity;
+      cell.__question = { about: refused.rowIdentity, answer: message.rowIdentity || refused.sentIdentity };
       cell.setAttribute("data-outdated", "true");
       if (document.activeElement === document.body) input.focus();
     }

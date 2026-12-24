@@ -404,6 +404,65 @@ suite('Changes by another program', function () {
         });
     }
 
+    /** Edits a cell like the page, which sends the identity from each question back with the answer. Returns the questions. */
+    async function editAndAnswer(table: string, column: string, value: string, changeBefore: (attempt: number) => Promise<unknown>): Promise<string[]> {
+        const { columns, rowIdentities, values } = await service.getTableData(table);
+        const row = values.length - 1;
+        let answer: { identity: RowIdentity, value: unknown, row?: unknown[] } = { identity: rowIdentities[row]!, value: values[row][columns.indexOf(column)], row: values[row] };
+        const questions: string[] = [];
+        for (;;) {
+            await changeBefore(questions.length + 1);
+            try {
+                await service.updateCellData(table, answer.identity, column, value, answer.value, answer.row);
+                return questions;
+            } catch (error) {
+                if (!(error instanceof OutdatedCellError) || questions.length > 5) {
+                    throw error;
+                }
+                questions.push(error.message.replace(/^This may be a different row by now: its (.*)\. Nothing was saved\.$/, '$1'));
+                answer = { identity: error.identity ?? answer.identity, value: error.value };
+            }
+        }
+    }
+
+    const replaceLastTask = (title: string, owner: string) =>
+        `DELETE FROM tasks WHERE id = 3; INSERT INTO tasks(place, title, owner, status) VALUES (3,'${title}','${owner}','todo')`;
+
+    test('the answer to that question counts for the row that it named, not for the next one with this number', async () => {
+        const program = start();
+        await program.run(TASKS);
+        await service.openDatabase(databasePath);
+        const rows = [['Pay rent', 'me'], ['Water plants', 'me'], ['Feed the cat', 'you']];
+        const questions = await editAndAnswer('tasks', 'status', 'by me', attempt =>
+            program.run(attempt > rows.length ? 'SELECT 1' : replaceLastTask(rows[attempt - 1][0], rows[attempt - 1][1])));
+        assert.deepStrictEqual(questions, ['"title" is "Pay rent"', '"title" is "Water plants"', '"owner" is "you"']);
+        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|3|Feed the cat|you|by me|');
+    });
+
+    test('the row that the question has named is still the same one, whatever else changes in it', async () => {
+        const program = start();
+        await program.run(TASKS);
+        await service.openDatabase(databasePath);
+        const questions = await editAndAnswer('tasks', 'done_at', 'today', attempt =>
+            program.run(attempt === 1 ? replaceLastTask('Pay rent', 'me') : "UPDATE tasks SET owner = 'you', place = 7 WHERE id = 3"));
+        assert.deepStrictEqual(questions, ['"title" is "Pay rent"']);
+        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|7|Pay rent|you|todo|today');
+    });
+
+    for (const [what, type, value, questions] of [
+        ['a number', 'INTEGER', (attempt: number) => String(attempt), 1],
+        ['a text', 'TEXT', (attempt: number) => `'12:00:0${attempt}'`, 2]
+    ] as const) {
+        test(`a program that changes ${what} in the row all the time can not prevent an edit`, async () => {
+            const program = start();
+            await program.run(`CREATE TABLE sensors(id INTEGER PRIMARY KEY, seen ${type}, enabled); INSERT INTO sensors VALUES (1, 0, 'yes'), (2, 0, 'yes')`);
+            await service.openDatabase(databasePath);
+            const asked = await editAndAnswer('sensors', 'enabled', 'no', attempt => program.run(`UPDATE sensors SET seen = ${value(attempt)}`));
+            assert.strictEqual(asked.length, questions);
+            assert.strictEqual(await program.run('SELECT enabled FROM sensors'), 'yes no');
+        });
+    }
+
     test('a row is still the same one if it has kept a text that no other row has', async () => {
         const program = start();
         await program.run(`${TASKS}; INSERT INTO tasks SELECT id + 3, place, owner || id, owner, status, done_at FROM tasks`);

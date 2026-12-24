@@ -71,6 +71,8 @@ export interface RowIdentity {
     parts: RowIdentityPart[];
     /** Only for a number from SQLite, which can belong to another row once another program has changed the file: DatabaseService.revision. */
     revision?: number;
+    /** Instead of the revision, once the user was asked whether this is still the right row: its texts at that moment, by column. */
+    texts?: [string, string][];
 }
 
 export interface EditableTableData extends QueryResult {
@@ -97,7 +99,7 @@ function describeValue(value: SQLiteValue, isLargeInteger = false): string {
 
 /** The cell no longer holds the value that the page shows, or its row may be another one. */
 export class OutdatedCellError extends Error {
-    /** @param identity Only if the row may be another one: with this identity, it is edited all the same. */
+    /** @param identity Only if the row may be another one: with this identity, the row that the message names is edited all the same. */
     constructor(reason: string, readonly value: SQLiteValue, readonly isLargeInteger: boolean, readonly identity?: RowIdentity) {
         super(`${reason} Nothing was saved.`);
     }
@@ -1070,6 +1072,9 @@ export class DatabaseService {
             const row = this.serializeResultRow(this.readStatementRow(lookup, true), 0, largeIntegerColumns);
             const isLargeInteger = (index: number) => largeIntegerColumns[0]?.includes(index) ?? false;
             const isCellShown = this.isShownAs(row[edited], expectedValue);
+            const textsOfQuestion = identity.texts && new Map(identity.texts);
+            const oldRow = textsOfQuestion ? columns.map(name => textsOfQuestion.get(name))
+                : identity.revision !== undefined && identity.revision !== this.revision ? expectedRow : undefined;
             if (identity.kind === 'rowid' && identity.revision !== this.revision && expectedRow) {
                 // By now, the rowid can belong to another row. Only a key without NULL, or else the whole row, tells.
                 const key = nullableKey.map(column => columns.indexOf(column));
@@ -1079,16 +1084,20 @@ export class DatabaseService {
                 if (!isSameRow) {
                     throw new OutdatedRowError(NO_SUCH_ROW);
                 }
-            } else if (identity.revision !== undefined && identity.revision !== this.revision && expectedRow) {
+            } else if (oldRow) {
                 // The key can belong to another row too. An old text that only this row has shows that it is still the same one.
-                const changed = [...columns.keys()].filter(index => index !== edited && index < expectedRow.length && !this.isShownAs(row[index], expectedRow[index]));
-                const oldTexts = columns.filter((_name, index) => row[index] && typeof row[index] === 'string' && row[index] === expectedRow[index]);
+                const changed = [...columns.keys()].filter(index => index !== edited && oldRow[index] !== undefined && !this.isShownAs(row[index], oldRow[index]));
+                const oldTexts = columns.filter((_name, index) => row[index] && typeof row[index] === 'string' && row[index] === oldRow[index]);
                 if (changed.length > 0 && !this.hasTextOfItsOwn(tableName, oldTexts, whereClause, identityValues)) {
                     const telling = changed.find(index => typeof row[index] === 'string') ?? changed[0];
+                    // The answer counts for a row with the same texts. Numbers don't matter, nor does a text that has changed again
+                    // since the last question: a program that changes them all the time would prevent the edit.
+                    const texts = columns.flatMap((name, index): [string, string][] =>
+                        typeof row[index] === 'string' && (!textsOfQuestion || row[index] === oldRow[index]) ? [[name, row[index]]] : []);
                     throw new OutdatedCellError(
                         `This may be a different row by now: its "${columns[telling]}" is ${describeValue(row[telling], isLargeInteger(telling))}` +
                             `${isCellShown ? '' : `, and this cell holds ${describeValue(row[edited], isLargeInteger(edited))}`}.`,
-                        row[edited], isLargeInteger(edited), { kind: identity.kind, parts: identity.parts }
+                        row[edited], isLargeInteger(edited), { kind: identity.kind, parts: identity.parts, texts }
                     );
                 }
             }

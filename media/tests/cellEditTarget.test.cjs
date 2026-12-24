@@ -694,6 +694,67 @@ for (const [key, name] of [['Enter', 'typed here'], ['Escape', 'todo']]) {
   });
 }
 
+for (const [when, isHeld] of [['is saved at the same time', true], ['is edited while the question is open', false]]) {
+  test(`the answer to a question about a row only counts for its own cell, not for another one that ${when}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    page.extension.replacedBy = 'Pay rent';
+    if (isHeld) page.extension.waiting = [];
+    await page.doubleClick(1);
+    page.type('typed here');
+    await page.press('Enter');
+    await page.doubleClick(1, 0, 'id');
+    page.type('7');
+    await page.press('Enter');
+    if (isHeld) page.extension.finish();
+    await sleep(PRESS_OVER);
+    assert.deepEqual([page.tables.first, page.editors()], [{ 1: 'first 1', 2: 'first 2' }, [[1, '7'], [1, 'typed here']]]);
+    assert.deepEqual(page.messages().map(message => message.startsWith(anotherRow('Pay rent'))), [true, true]);
+
+    // Once one of them is saved, the other one goes to the same row, under its new key.
+    await page.press('Enter');
+    assert.deepEqual([page.tables.first, page.editors()], [{ 2: 'first 2', 7: 'first 1' }, [[1, 'typed here']]]);
+    page.goToText();
+    await page.press('Enter');
+    await sleep(PRESS_OVER);
+    assert.deepEqual([page.tables.first, page.editors()], [{ 2: 'first 2', 7: 'typed here' }, []]);
+  });
+}
+
+test('after a newer value, the question about the row is not asked again', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.extension.replacedBy = 'Pay rent';
+  page.type('typed here');
+  await page.press('Enter');
+  page.tables.first[1] = 'changed elsewhere';
+  await page.press('Enter');
+  assert.equal(page.messages().at(-1), question('changed elsewhere'));
+  await page.press('Enter');
+  assert.deepEqual([page.tables.first[1], page.messages().length], ['typed here', 3]);
+});
+
+test('Escape takes back the question about a row, so the next text typed there is asked about again', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.replacedBy = 'Pay rent';
+  await page.doubleClick(1);
+  page.type('typed here');
+  await page.press('Enter');
+  // The rows are only read again when this cell is closed, too.
+  await page.doubleClick(2);
+  page.type('not an \\escape');
+  await page.press('Enter');
+  page.click(1);
+  await page.press('Escape');
+  await page.doubleClick(1);
+  page.type('typed again');
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+  assert.deepEqual([page.tables.first, page.editors()], [{ 1: 'first 1', 2: 'first 2' }, [[1, 'typed again'], [2, 'not an \\escape']]]);
+});
+
 for (const key of ['Escape', 'Enter']) {
   test(`a cell that another program has filled with a BLOB is ${key === 'Escape' ? 'shown as one after' : 'a text again after'} ${key}, even while another cell is open`, async t => {
     const page = await openDatabase(t);
