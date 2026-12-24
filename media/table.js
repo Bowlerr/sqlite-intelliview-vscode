@@ -83,6 +83,7 @@ function showCustomPageSizeInput(wrapper, select) {
     select.hidden = false;
     select.value = String(currentSize);
     if (focusSelect) select.focus();
+    if (typeof refreshTableAfterEdit === "function") refreshTableAfterEdit(wrapper);
     return true;
   };
   input.addEventListener("input", () => {
@@ -139,7 +140,7 @@ const MULTILINE_ROW_HEIGHT =
   CELL_VERTICAL_PADDING + CELL_LINE_HEIGHT * MULTILINE_VISIBLE_LINES;
 
 function escapeHtmlFast(value) {
-  return String(value).replace(/[&<>"']/g, (ch) => {
+  return String(value).replace(/[&<>"'\r]/g, (ch) => {
     switch (ch) {
       case "&":
         return "&amp;";
@@ -151,6 +152,8 @@ function escapeHtmlFast(value) {
         return "&quot;";
       case "'":
         return "&#39;";
+      case "\r":
+        return "&#13;"; // HTML reads a plain carriage return as a line feed.
       default:
         return ch;
     }
@@ -386,17 +389,14 @@ function updateRowMultilineForTable(table) {
   });
 }
 
-function shouldVirtualizeTable(pageRowCount, columnCount, tableName, options) {
+function shouldVirtualizeTable(pageRowCount, columnCount, options) {
   if (
     !Array.isArray(options?.virtualizeAllowList) &&
     options?.virtualizeAllowList
   ) {
     // ignore invalid allow list
   }
-  if (tableName === "schema") {
-    return false;
-  }
-  if (options && options.virtualize === false) {
+  if (options && (options.isSchemaTable || options.virtualize === false)) {
     return false;
   }
   if (options && options.virtualize === true) {
@@ -424,6 +424,7 @@ function createDataTable(data, columns, tableName = "", options = {}) {
     totalRows = undefined,
     foreignKeys = [], // Add foreign keys to options
     isQueryResult = false, // Whether this is a query result
+    isSchemaTable = false, // The Schema view's own table. It has no name, because a user's table can have any.
     query = null, // Original SQL query for result tabs
     allowEditing = null, // Override editing permission
     allowDeletion = undefined, // Separate from cell editing for virtual tables
@@ -457,12 +458,11 @@ function createDataTable(data, columns, tableName = "", options = {}) {
     ? generateTableId(tableName)
     : `table-${tableName || "query"}-${Date.now()}`;
 
-  // Schema metadata has no paging controls and must always remain complete.
-  const isSchemaTable = tableName === "schema";
   const resultMetadata = isQueryResult && window._resultCache instanceof Map
     ? window._resultCache.get(tableName) : null;
   const savedResultView = resultMetadata && typeof window.getTabViewState === "function"
     ? window.getTabViewState(tableName) : null;
+  // Schema metadata has no paging controls and must always remain complete.
   const maximum = isSchemaTable ? 0 : normalizeTablePageLimit(options.maxTablePageSize ?? PAGINATION_CONFIG.maxTablePageSize);
   const pageSize = isSchemaTable ? Math.max(1, data.length) : effectiveTablePageSize(savedResultView?.pageSize ?? requestedPageSize, maximum);
   const requestedPage = positivePageInteger(savedResultView?.page ?? options.currentPage ?? page) || 1;
@@ -528,7 +528,6 @@ function createDataTable(data, columns, tableName = "", options = {}) {
   const virtualize = shouldVirtualizeTable(
     Array.isArray(pageData) ? pageData.length : 0,
     Array.isArray(columns) ? columns.length : 0,
-    tableName,
     options
   );
 
@@ -952,11 +951,13 @@ function renderTableCellHtml(
   }: ${escapeHtmlFast(ariaValue)}${isForeignKey ? " (Foreign Key)" : ""}">
               ${cellContentHtml}
               ${
+                // Safari gives a pressed button the focus only if it has a tabindex. Otherwise the
+                // focus goes from the text to the cell around the button, and the text is saved.
                 cellEditable
                   ? `<div class="cell-editing-controls" style="display: none;">
                 <input type="text" class="cell-input" aria-label="Cell value (escaped text)" title="Use \\n, \\r, \\t or \\u0000 for control characters; \\\\ for a literal backslash" />
-                <button class="cell-save-btn" title="Save changes">✓</button>
-                <button class="cell-cancel-btn" title="Cancel changes">✗</button>
+                <button class="cell-save-btn" tabindex="0" title="Save changes">✓</button>
+                <button class="cell-cancel-btn" tabindex="0" title="Cancel changes">✗</button>
               </div>`
                   : ""
               }
@@ -2257,7 +2258,7 @@ function handlePageSizeChange(tableWrapper, requestedSize, options = {}) {
  * @param {number} pageNumber - Page number to show
  */
 function updateTablePage(tableWrapper, pageNumber) {
-  if (!tableWrapper) {
+  if (!tableWrapper || !belongsToOpenTable(tableWrapper)) {
     return;
   }
   if (tableNavigationBlockedByEdit(tableWrapper)) return;
@@ -2323,6 +2324,16 @@ function updateTablePage(tableWrapper, pageNumber) {
       key: currentState.encryptionKey || "",
     });
   }
+}
+
+/**
+ * The previous table's rows stay on screen until the open table's rows arrive. The extension
+ * answers only the last request, so reading the previous table again would cancel the open one.
+ */
+function belongsToOpenTable(wrapper) {
+  const state = typeof window.getCurrentState === "function" ? window.getCurrentState() : {};
+  const openTable = state.activeTable || state.selectedTable;
+  return !openTable || openTable === wrapper.dataset.table;
 }
 
 /** Navigation must not invalidate the identity needed by a delayed blur save. */
@@ -2545,7 +2556,9 @@ function updateSelectedUI(wrapper) {
 /** Return every identity or fail closed; never silently delete a subset. */
 function getSelectedRowIdentities(wrapper, indices = Array.from(getSelectionStore(wrapper))) {
   const stash = getTableSnapshot(wrapper);
-  if (!stash || stash.identitiesInvalid || stash.outdated || !Array.isArray(stash.rowIdentities)) return [];
+  // refreshAfterEdit: newer rows are already waiting to be shown.
+  if (!stash || stash.identitiesInvalid || stash.outdated || wrapper.dataset.refreshAfterEdit ||
+      !Array.isArray(stash.rowIdentities)) return [];
   const identities = indices.map(index => stash.rowIdentities[index - stash.startIndex]);
   if (identities.some(identity => !identity || !Array.isArray(identity.parts) || !identity.parts.length)) return [];
   return identities;
@@ -2554,6 +2567,7 @@ function getSelectedRowIdentities(wrapper, indices = Array.from(getSelectionStor
 /** Ask for the rows of this page again. With preserveEditing, the new rows wait while a cell is open. */
 function requestTableSnapshot(wrapper, totalRows, preserveEditing = false) {
   if (!wrapper?.isConnected || !window.vscode?.postMessage) return;
+  if (!belongsToOpenTable(wrapper)) return;
   const pageSize = Number(wrapper.dataset.pageSize) || 100;
   let page = Number(wrapper.dataset.currentPage) || 1;
   // A DELETE may fire triggers that remove additional rows. Only a fresh

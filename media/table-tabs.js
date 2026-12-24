@@ -29,8 +29,9 @@ let lastRenderedState = {
  * @returns {boolean}
  */
 function shouldRerenderTabs(openTables, activeTableKey) {
-  // Always re-render if there's an active rename operation to ensure UI state consistency
-  if (renamingTabKey !== null) {
+  // Always re-render if there's an active rename operation to ensure UI state consistency,
+  // and once more after it, even if the name is still the same, to close the box.
+  if (renamingTabKey !== null || document.querySelector("#table-tabs-bar .tab-rename-input")) {
     return true;
   }
 
@@ -130,12 +131,12 @@ function renderTableTabs(openTables, activeTableKey) {
       return `
         <div class="table-tab${
           key === activeTableKey ? " active" : ""
-        }" data-table-key="${key}"${
+        }" data-table-key="${escapeHtmlFast(key)}"${
         isResultTab ? ' data-result-tab="true"' : ""
       }>
           ${
             isResultTab && isRenaming
-              ? `<input type="text" class="tab-rename-input" value="${escapeHtml(
+              ? `<input type="text" class="tab-rename-input" value="${escapeHtmlFast(
                   inputValue
                 )}" autofocus style="min-width:100px;" />
                  <button class="tick-tab-btn" title="Confirm" tabindex="0">&#10003;</button>`
@@ -145,7 +146,7 @@ function renderTableTabs(openTables, activeTableKey) {
                   isResultTab
                     ? '<span class="tab-icon" title="Query Result">🧮</span> '
                     : ""
-                }${escapeHtml(label)}</span>
+                }${escapeHtmlFast(label)}</span>
                  <button class="close-tab-btn" title="Close">&times;</button>`
           }
         </div>
@@ -358,6 +359,7 @@ function renderTableTabs(openTables, activeTableKey) {
       if (tickBtn) {
         tickBtn.addEventListener("click", (e) => {
           e.preventDefault();
+          e.stopPropagation(); // A click on the tab would open it.
           finishRename();
         });
       }
@@ -390,14 +392,10 @@ function renderTableTabs(openTables, activeTableKey) {
             openTables[idx].label = newLabel;
           }
 
-          // Update state without triggering immediate render
+          // Update state without triggering immediate render. The open tab stays open: making
+          // the renamed one active here would leave the open table's rows under it.
           window["updateState"](
-            {
-              openTables,
-              activeTable: key,
-              selectedTable: key,
-              tableCache: state.tableCache,
-            },
+            { openTables, tableCache: state.tableCache },
             { renderTabs: false, renderSidebar: false }
           );
 
@@ -412,7 +410,8 @@ function renderTableTabs(openTables, activeTableKey) {
           // Force a clean re-render with updated state and cleared rename flags
           setTimeout(() => {
             if (typeof renderTableTabs === "function") {
-              renderTableTabs(openTables, key || "");
+              const { openTables, activeTable } = window["getCurrentState"]();
+              renderTableTabs(openTables, activeTable);
             }
           }, 0);
         }
@@ -854,8 +853,9 @@ function updateActiveTab(activeTableKey) {
 
   // Add active class to the specified tab
   if (activeTableKey) {
-    const activeTab = tabsBar.querySelector(
-      `[data-table-key="${activeTableKey}"]`
+    // Compare the keys instead of building a selector: a table name can contain any character.
+    const activeTab = Array.from(tabsBar.querySelectorAll(".table-tab")).find(
+      (tab) => tab.dataset.tableKey === activeTableKey
     );
     if (activeTab) {
       activeTab.classList.add("active");
@@ -917,17 +917,6 @@ function debugSortableJS() {
     );
   }
   window.debug.debug("SortableJS", "=== End Debug Info ===");
-}
-
-/**
- * Escape HTML for safe rendering
- * @param {string} text
- * @returns {string}
- */
-function escapeHtml(text) {
-  const div = document.createElement("div");
-  div.textContent = text;
-  return div.innerHTML;
 }
 
 // Export globally for main.js

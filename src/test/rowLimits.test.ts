@@ -222,6 +222,59 @@ suite('Configurable row limits', () => {
         assert.strictEqual(provider.lastSync.get(databasePath).page, 3);
     });
 
+    test('provider names the table whose rows could not be loaded, also when a refresh replaces the load', async () => {
+        await createRows(2);
+        await service.executeQuery('CREATE VIEW broken AS SELECT * FROM missing');
+        const { provider, panel, messages } = providerHarness();
+        const failure = { type: 'error', failedTable: 'broken', reason: 'no such table: main.missing' };
+        await provider.handleTableDataRequest(panel, databasePath, 'broken', undefined, 1, 10);
+        assert.deepStrictEqual(messages, [{
+            ...failure, message: 'Failed to load table data: Error: no such table: main.missing'
+        }]);
+
+        // The file changes while the table is being opened. Only the refresh
+        // answers then, so it has to name the table as well.
+        messages.length = 0;
+        const loading = provider.handleTableDataRequest(panel, databasePath, 'broken', undefined, 1, 10);
+        await provider.handleExternalDatabaseChange(databasePath);
+        await loading;
+        assert.deepStrictEqual(messages, [{
+            ...failure, message: 'Failed to refresh database: Error: no such table: main.missing'
+        }]);
+    });
+
+    test('provider names the table whose columns could not be read, apart from its rows', async () => {
+        await createRows(2);
+        await service.executeQuery('CREATE VIEW broken AS SELECT * FROM missing');
+        const { provider, panel, messages } = providerHarness();
+        await provider.handleTableSchemaRequest(panel, databasePath, 'broken');
+        assert.deepStrictEqual(messages, [{
+            type: 'error', failedSchema: 'broken', reason: 'no such table: main.missing',
+            message: 'Failed to load table schema: Error: Query execution failed: Error: no such table: main.missing'
+        }]);
+    });
+
+    test('an external refresh shows rows that can be read but not counted, as a normal load does', async () => {
+        await createRows(30);
+        await service.executeQuery(`UPDATE records SET body = CASE id WHEN 25 THEN '{bad' ELSE '{"a":1}' END`);
+        await service.executeQuery(`CREATE VIEW readable AS SELECT id FROM records WHERE json_extract(body, '$.a') = 1`);
+        await assert.rejects(service.getRowCount('readable'), /malformed JSON/);
+        const { provider, panel, messages } = providerHarness();
+        await provider.handleTableDataRequest(panel, databasePath, 'readable', undefined, 1, 10);
+        const loaded = messages.find(message => message.type === 'tableData');
+        assert.deepStrictEqual(loaded.data[0], [1]);
+
+        messages.length = 0;
+        await provider.handleExternalDatabaseChange(databasePath);
+        assert.ok(!messages.some(message => message.type === 'error'));
+        const refreshed = messages.filter(message => message.type === 'tableData');
+        assert.strictEqual(refreshed.length, 1);
+        assert.deepStrictEqual(refreshed[0].data, loaded.data);
+        assert.strictEqual(refreshed[0].totalRows, null);
+        assert.strictEqual(refreshed[0].totalRowsKnown, false);
+        assert.strictEqual(provider.rowCountCache.has(`${databasePath}:readable`), false);
+    });
+
     test('an external refresh supersedes pending row counts from the previous load', async () => {
         await createRows(12);
         settings.maxTablePageSize = 5;
@@ -344,6 +397,19 @@ suite('Configurable row limits', () => {
         assert.deepStrictEqual(loads.map(load => load.data[0][1]), ['row-1', 'edited', 'edited']);
     });
 
+    test('a save that waited for a new key of its row is refused only after the page got that key', async () => {
+        await createRows(1);
+        const { provider, panel, messages } = providerHarness();
+        const { rowIdentities: [identity] } = await service.getTableData('records');
+        const save = (requestId: string, rowIdentity: unknown, column: string, value: string) =>
+            provider.handleCellUpdateRequest(panel, databasePath, 'records', requestId, rowIdentity, column, value);
+        await Promise.all([save('key', identity, 'id', '10'), save('text', identity, 'body', 'edited')]);
+        assert.deepStrictEqual(messages.map(({ type, requestId }) => [type, requestId]), [['cellUpdateSuccess', 'key'], ['cellUpdateError', 'text']]);
+
+        await save('text', messages[0].rowIdentity, 'body', 'edited');
+        assert.deepStrictEqual((await service.executeQuery('SELECT id, body FROM records')).values, [[10, 'edited']]);
+    });
+
     test('the page can ask for rows that wait for an open cell, and cannot save over a value that changed since', async () => {
         await createRows(1);
         const { provider, panel, messages } = providerHarness();
@@ -375,6 +441,57 @@ suite('Configurable row limits', () => {
         messages.length = 0;
         receive({ ...save, columnName: 'missing' });
         assert.strictEqual((await answer('cellUpdateError')).outdated, false, 'the rows on screen are right, so they need not be read again');
+    });
+
+    /** Records whose changes are logged by a trigger, and a page that has shown the log and then the records. */
+    async function openLoggedRecords() {
+        await createRows(2);
+        await service.executeQuery('CREATE TABLE log(id INTEGER PRIMARY KEY, entry TEXT)');
+        await service.executeQuery('CREATE TRIGGER log_changes AFTER UPDATE ON records BEGIN INSERT INTO log(entry) VALUES (NEW.body); END');
+        const { provider, panel, messages } = providerHarness();
+        const open = async (table: string) => {
+            await provider.handleTableDataRequest(panel, databasePath, table, undefined, 1, 10);
+            await new Promise<void>(resolve => setImmediate(resolve));
+        };
+        await open('log');
+        await open('records');
+        const [identity] = messages.find(message => message.tableName === 'records').rowIdentities;
+        messages.length = 0;
+        return {
+            open, messages,
+            async save() {
+                await provider.handleCellUpdateRequest(panel, databasePath, 'records', 'edit', identity, 'body', 'edited');
+                await new Promise<void>(resolve => setImmediate(resolve));
+            },
+            /** What the page was told about the log: its rows, or its total when that has been counted. */
+            log: () => messages.filter(message => message.tableName === 'log' && ['tableData', 'tableRowCount'].includes(message.type))
+                .map(message => message.data ?? message.totalRows)
+        };
+    }
+
+    test('a cell save refreshes another table that was opened just before it, with its total', async () => {
+        const { open, save, messages, log } = await openLoggedRecords();
+        await open('log');
+        await save();
+        assert.deepStrictEqual(log(), [[], [[1, 'edited']], 1]);
+        assert.strictEqual(messages.filter(message => message.type === 'tableData').pop().preserveEditing, true, 'an edit begun in that table must survive');
+    });
+
+    test('a cell save that fails replaces the rows and the total that were read meanwhile, but no others', async () => {
+        const { open, save, messages, log } = await openLoggedRecords();
+        (service as any).saveChangesToFile = async () => { throw new Error('disk full'); };
+        await save();
+        assert.deepStrictEqual(messages.map(message => message.type), ['cellUpdateError']);
+        (service as any).saveChangesToFile = async () => { await open('log'); throw new Error('disk full'); };
+        await save();
+        assert.deepStrictEqual(log(), [[[1, 'edited']], [], 0]);
+    });
+
+    test('a stored cell is not reported as failed when the rows on screen cannot be read again', async () => {
+        const { save, messages } = await openLoggedRecords();
+        service.getTableDataPaginated = async () => { throw new Error('malformed JSON'); };
+        await save();
+        assert.deepStrictEqual(messages.map(message => message.type), ['cellUpdateSuccess', 'error']);
     });
 
     test('provider preserves separate virtual-table editing and deletion capabilities on loads and refreshes', async () => {

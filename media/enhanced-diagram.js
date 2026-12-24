@@ -27,20 +27,6 @@ class DiagramManager {
         requestERDiagram();
       });
     }
-
-    const exportBtn = document.getElementById("export-diagram");
-    if (exportBtn) {
-      exportBtn.addEventListener("click", () => {
-        this.exportDiagram();
-      });
-    }
-
-    // Handle window resize for diagram
-    window.addEventListener("resize", () => {
-      if (this.currentDiagram && this.currentDiagram.handleResize) {
-        this.currentDiagram.handleResize();
-      }
-    });
   }
 
   render(data) {
@@ -76,6 +62,11 @@ class DiagramManager {
 
     // Stop loading messages if they're running
     stopLoadingMessages();
+
+    if (data.tables.length === 0) {
+      this.showNoTables();
+      return;
+    }
 
     if (window.debug) {
       window.debug.debug("Container cleared, starting D3 render...");
@@ -117,8 +108,7 @@ class DiagramManager {
     }
 
     const container = document.getElementById("diagram-container");
-    container.innerHTML =
-      '<div id="d3-diagram" style="width: 100%; height: 100%;"></div>';
+    container.innerHTML = '<div id="d3-diagram"></div>';
 
     if (window.debug) {
       window.debug.debug(
@@ -195,37 +185,57 @@ class DiagramManager {
 
   addD3Controls() {
     const container = document.getElementById("diagram-container");
-    const diagramPanel = document.getElementById("diagram-panel");
 
     if (!container || !this.currentDiagram) {
       return;
     }
 
     // Remove any existing controls first
-    const existingControls = container.querySelector(
-      ".diagram-controls-overlay"
-    );
+    const existingControls = container.querySelector(".diagram-controls");
     if (existingControls) {
       existingControls.remove();
     }
 
     const controls = document.createElement("div");
-    controls.className = "diagram-controls-overlay";
+    controls.className = "diagram-controls";
 
-    // Only show controls if diagram panel is active
-    if (!diagramPanel || !diagramPanel.classList.contains("active")) {
-      controls.style.display = "none";
+    const actions = {
+      "Zoom In": () => this.currentDiagram.zoomIn(),
+      "Zoom Out": () => this.currentDiagram.zoomOut(),
+      Reset: () => this.currentDiagram.resetZoom(),
+      Fit: () => this.currentDiagram.fitToViewport(),
+      "Export PNG": (event) => this.exportDiagram(event),
+    };
+    for (const [label, action] of Object.entries(actions)) {
+      const button = document.createElement("button");
+      button.className = "diagram-control-btn";
+      button.textContent = label;
+      // The page's Content Security Policy blocks onclick attributes.
+      button.addEventListener("click", (event) => {
+        // The drawing is ready a moment after the buttons.
+        if (this.currentDiagram.svg) {
+          action(event);
+        }
+      });
+      controls.appendChild(button);
     }
 
-    controls.innerHTML = `
-            <button onclick="window.diagramManager.currentDiagram.zoomIn()">Zoom In</button>
-            <button onclick="window.diagramManager.currentDiagram.zoomOut()">Zoom Out</button>
-            <button onclick="window.diagramManager.currentDiagram.resetZoom()">Reset</button>
-            <button onclick="window.diagramManager.currentDiagram.fitToViewport()">Fit</button>
-            <button onclick="window.diagramManager.currentDiagram.exportAsPNG()">Export PNG</button>
-        `;
+    container.prepend(controls);
+  }
 
-    container.appendChild(controls);
+  showNoTables() {
+    const container = document.getElementById("diagram-container");
+    container.innerHTML = `
+            <div class="empty-state">
+                <div class="empty-state-icon">📈</div>
+                <div class="empty-state-title">No tables found</div>
+                <div class="empty-state-description">An ER diagram needs at least one table.</div>
+                <button id="generate-diagram" class="primary-button">Generate ER Diagram</button>
+            </div>
+        `;
+    container
+      .querySelector("#generate-diagram")
+      .addEventListener("click", requestERDiagram);
   }
 
   showError(message) {
@@ -238,22 +248,32 @@ class DiagramManager {
             <div class="error-state">
                 <div class="error-icon">⚠️</div>
                 <div class="error-title">Diagram Error</div>
-                <div class="error-message">${message}</div>
+                <div class="error-message">${escapeHtmlFast(message)}</div>
                 <div class="error-actions">
-                    <button onclick="window.requestERDiagram && window.requestERDiagram()" class="retry-button">Retry</button>
+                    <button class="retry-button">Retry</button>
                 </div>
             </div>
         `;
+    container
+      .querySelector(".retry-button")
+      .addEventListener("click", requestERDiagram);
   }
 
-  // Export current diagram
-  exportDiagram() {
-    if (this.currentDiagram && this.currentDiagram.exportAsPNG) {
-      this.currentDiagram.exportAsPNG();
-    } else {
-      if (window.debug) {
-        window.debug.warn("Export not available - D3 diagram not initialized");
-      }
+  // Export current diagram, one picture at a time. A large one takes seconds.
+  async exportDiagram({ currentTarget: button, detail }) {
+    // The second click of a double-click doesn't ask for a second picture.
+    if (detail > 1 || button.hasAttribute("aria-disabled")) {
+      return;
+    }
+
+    // Unlike disabled, this leaves the keyboard focus on the button.
+    button.setAttribute("aria-disabled", "true");
+    try {
+      await this.currentDiagram.exportAsPNG();
+      // Presses that had to wait until the page was free come before this timer.
+      await new Promise((resolve) => setTimeout(resolve));
+    } finally {
+      button.removeAttribute("aria-disabled");
     }
   }
 }
@@ -276,42 +296,10 @@ function initializeDiagram() {
   diagramManager = new DiagramManager();
   window.diagramManager = diagramManager;
 
-  // Set up event listeners for diagram controls
-  setupDiagramEventListeners();
-
   isInitialized = true;
   if (window.debug) {
     window.debug.debug("D3.js diagram initialization complete");
   }
-}
-
-// Add diagram button event listeners
-function setupDiagramEventListeners() {
-  if (window.debug) {
-    window.debug.debug("Setting up diagram event listeners...");
-  }
-
-  // Add a small delay to ensure DOM is fully ready
-  setTimeout(() => {
-    const generateBtn = document.getElementById("generate-diagram");
-    if (window.debug) {
-      window.debug.debug("Generate button found:", generateBtn);
-    }
-    if (generateBtn) {
-      // Remove any existing listeners first
-      generateBtn.removeEventListener("click", requestERDiagram);
-      generateBtn.addEventListener("click", requestERDiagram);
-      if (window.debug) {
-        window.debug.debug("Generate button event listener added");
-      }
-    } else {
-      if (window.debug) {
-        window.debug.error("Generate button not found!");
-      }
-    }
-
-    // Note: Auto-generation removed - users must manually click "Generate ER Diagram" button
-  }, 100);
 }
 
 // Enhanced diagram request function
@@ -494,7 +482,7 @@ function showDiagramError(message) {
             <div class="error-state">
                 <div class="error-icon">⚠️</div>
                 <div class="error-title">Error Generating Diagram</div>
-                <div class="error-message">${message}</div>
+                <div class="error-message">${escapeHtmlFast(message)}</div>
                 <div class="error-actions">
                     <button id="retry-diagram-btn" class="retry-button">Try Again</button>
                 </div>

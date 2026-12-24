@@ -3,6 +3,15 @@
  * Provides syntax highlighting, formatting, and quality of life improvements
  */
 
+/**
+ * A name as the label of a suggestion. Monaco would draw a part such as `$(name)` as an icon.
+ * An invisible character keeps it text.
+ * @param {string} name
+ */
+function plainLabel(name) {
+  return name.replace(/\$(?=\()/g, "$&\u200B");
+}
+
 class QueryEditor {
   constructor() {
     this.editor = null;
@@ -523,7 +532,8 @@ WHERE column1 = 'value';`;
           }
           return {
             suggestions: tables.map((name) => ({
-              label: name,
+              label: plainLabel(name),
+              filterText: name,
               kind: window.monaco.languages.CompletionItemKind.Struct,
               insertText: name,
               detail: "Table name",
@@ -547,7 +557,8 @@ WHERE column1 = 'value';`;
           }
           return {
             suggestions: columns.map((name) => ({
-              label: name,
+              label: plainLabel(name),
+              filterText: name,
               kind: window.monaco.languages.CompletionItemKind.Field,
               insertText: name,
               detail: "Column name",

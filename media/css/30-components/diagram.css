@@ -1,6 +1,8 @@
 /* ===== ER DIAGRAM STYLES ===== */
 #diagram-container {
   flex: 1;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   position: relative;
   background: linear-gradient(
@@ -9,26 +11,23 @@
     var(--vscode-sideBar-background) 100%
   );
 }
+#d3-diagram {
+  flex: 1;
+  min-height: 0;
+}
 #diagram-container svg {
   width: 100% !important;
   height: 100% !important;
 }
-.diagram-controls-overlay {
-  position: absolute;
-  top: 15px;
-  right: 15px;
-  display: none !important;
-  flex-direction: column;
+/* The buttons have a bar of their own, so they never cover a table. */
+.diagram-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
-  z-index: 1000;
-  background: color-mix(in srgb, var(--vscode-editor-background) 90%, transparent);
-  border-radius: 8px;
-  padding: 8px;
-  backdrop-filter: blur(10px);
-  box-shadow: 0 4px 12px var(--sqlite-shadow-medium);
-}
-#diagram-panel.active .diagram-controls-overlay {
-  display: flex !important;
+  padding: 8px 16px;
+  background: var(--vscode-editor-inactiveSelectionBackground);
+  border-bottom: 1px solid var(--vscode-panel-border);
 }
 
 /* ===== ADVANCED DIAGRAM ENHANCEMENTS (from vscode.css) ===== */
@@ -42,7 +41,7 @@
 .diagram-control-btn {
   background: var(--vscode-button-background);
   color: var(--vscode-button-foreground);
-  border: none;
+  border: 1px solid var(--vscode-button-border, transparent);
   padding: 8px 10px;
   border-radius: 4px;
   cursor: pointer;
@@ -55,6 +54,11 @@
 }
 .diagram-control-btn:active {
   transform: scale(0.95);
+}
+/* While a picture is being made */
+.diagram-control-btn[aria-disabled] {
+  opacity: 0.5;
+  cursor: progress;
 }
 .error-state {
   display: flex;
@@ -96,6 +100,7 @@
   text-align: center;
   margin-bottom: 1.5rem;
   max-width: 400px;
+  overflow-wrap: anywhere;
   line-height: 1.5;
   color: var(--vscode-descriptionForeground);
   animation: fadeInUp 0.5s ease-out 0.4s forwards;
@@ -110,7 +115,7 @@
 .retry-button {
   background: var(--vscode-button-background);
   color: var(--vscode-button-foreground);
-  border: none;
+  border: 1px solid var(--vscode-button-border, transparent);
   padding: 0.75rem 1.5rem;
   border-radius: 4px;
   cursor: pointer;
@@ -145,15 +150,6 @@
 .tab-panel:not(.active) #diagram-container {
   display: none !important;
 }
-.tab-panel:not(#diagram-panel) .diagram-controls-overlay,
-.tab-panel:not(.active) .diagram-controls-overlay {
-  display: none !important;
-}
-body:not(.diagram-tab-active) .diagram-controls-overlay,
-#diagram-panel:not(.active) .diagram-controls-overlay {
-  display: none !important;
-  visibility: hidden !important;
-}
 #diagram-panel:not(.active) {
   display: none !important;
 }
@@ -179,7 +175,7 @@ body:not(.diagram-tab-active) .diagram-controls-overlay,
   padding: 12px 24px;
   background-color: var(--vscode-button-background);
   color: var(--vscode-button-foreground);
-  border: none;
+  border: 1px solid var(--vscode-button-border, transparent);
   border-radius: 6px;
   font-size: 14px;
   font-weight: 500;
@@ -201,16 +197,15 @@ body:not(.diagram-tab-active) .diagram-controls-overlay,
   opacity: 0.8;
   text-align: center;
 }
-#diagram-container:active {
+#d3-diagram:active {
   cursor: grabbing;
 }
 
 /* ===== RESPONSIVE DIAGRAM CONTAINER & ERROR STATE ===== */
 @media (max-width: 768px) {
-  .diagram-controls-overlay {
-    top: 10px;
-    right: 10px;
-    padding: 8px;
+  .diagram-controls {
+    gap: 6px;
+    padding: 6px 8px;
   }
   .diagram-control-btn {
     padding: 6px 8px;

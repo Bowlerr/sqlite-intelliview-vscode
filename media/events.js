@@ -74,8 +74,15 @@ function handleError(message) {
     elements.connectBtn.innerHTML = "Connect with Key";
   }
 
+  if (message.failedTable) {
+    handleTableLoadError(message);
+    return;
+  }
   if (typeof showError !== "undefined") {
     showError(message.message);
+  }
+  if (message.failedSchema) {
+    displaySchemaLoadError(message.failedSchema, message.reason || message.message);
   }
 }
 
@@ -1277,7 +1284,10 @@ function handleTableSchema(message) {
         columns: message.columns || [],
       });
     }
-    displayTableSchema(message.data, message.columns, message.foreignKeys);
+    // The user may have opened something else before the columns arrived.
+    if (!message.tableName || isOpenTable(message.tableName)) {
+      displayTableSchema(message.data, message.columns, message.foreignKeys);
+    }
   } else {
     if (typeof showError !== "undefined") {
       showError(`Failed to load table schema: ${message.tableName}`);
@@ -1298,7 +1308,8 @@ function handleTableData(message) {
     if (message.tableName && message.tableName !== active) return;
     const currentWrapper = Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.table === message.tableName);
-    if (currentWrapper && (message.preserveEditing || currentWrapper.dataset.refreshAfterEdit) &&
+    // Rows that were asked for also wait if the user has started to type in a cell since.
+    if (currentWrapper && (message.preserveEditing || currentWrapper.dataset.refreshAfterEdit || isTypingInCell()) &&
         tableIsInUse(currentWrapper)) {
       // The payload may already be stale by the time an edit finishes. Remember
       // only that a fresh read is needed, never a deferred copy of the rows.
@@ -1329,6 +1340,7 @@ function handleTableData(message) {
       });
     }
 
+    rereadTable = null;
     const pagination = acceptTablePagination(message);
     const wrapper = displayTableData(message.data, message.columns, message.tableName, {
       ...pagination,
@@ -1507,22 +1519,6 @@ function handleERDiagram(message) {
     if (typeof addDebugMessage !== "undefined") {
       addDebugMessage("ERROR: ER diagram generation failed");
       addDebugMessage(`Error details: ${message.error || "Unknown error"}`);
-    }
-
-    // Update connection state if it's a connection error
-    if (
-      message.error &&
-      (message.error.includes("database is locked") ||
-        message.error.includes("file is not a database") ||
-        message.error.includes("file is encrypted") ||
-        message.error.includes("decrypt"))
-    ) {
-      if (typeof updateState !== "undefined") {
-        updateState({
-          isConnected: false,
-          connectionError: message.error,
-        });
-      }
     }
 
     // Show error instead of loading
@@ -1891,6 +1887,10 @@ function applyTabViewStateToWrapper(tableWrapper, tabKey) {
     }
   };
 
+  // Go there at once too, or the first rows of the table show for an instant.
+  scrollContainer.scrollTop = targetTop;
+  scrollContainer.scrollLeft = targetLeft;
+
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       setTimeout(() => applyScroll(0), 0);
@@ -1927,6 +1927,7 @@ function updateSidebarSelection(tableKey) {
 
 // Make view-state helpers available to other modules (e.g. main.js)
 if (typeof window !== "undefined") {
+  /** @type {any} */ (window).announceTableLoading = announceTableLoading;
   /** @type {any} */ (window).captureCurrentDataViewState =
     captureCurrentDataViewState;
   /** @type {any} */ (window).applyTabViewStateToWrapper =
@@ -2231,14 +2232,19 @@ function displayQueryResults(data, columns, query = null, metadata = {}) {
         },
       });
     }
-    window["updateState"]({
-      openTables,
-      activeTable: tabKey,
-      selectedTable: tabKey,
-    });
+    // Someone who is typing in a cell keeps their table. The result waits in its own tab.
+    const inBackground = isTypingInCell();
+    window["updateState"](
+      inBackground
+        ? { openTables }
+        : { openTables, activeTable: tabKey, selectedTable: tabKey },
+    );
     // Core trigger: always refresh tabs and sidebar
     if (typeof window["renderTableTabs"] === "function") {
-      window["renderTableTabs"](openTables, tabKey);
+      window["renderTableTabs"](
+        openTables,
+        inBackground ? state.activeTable || state.selectedTable : tabKey,
+      );
     }
     if (
       typeof window["displayTablesList"] === "function" &&
@@ -2250,7 +2256,7 @@ function displayQueryResults(data, columns, query = null, metadata = {}) {
     // The results will be available in the data tab if they want to view them
     // This keeps the Monaco editor interactive and responsive
     // Render the data in the data-content area
-    if (createDataTableFn) {
+    if (createDataTableFn && !inBackground) {
       const tableHtml =
         data && data.length > 0
           ? createDataTableFn(data, columns, tabKey, {
@@ -2369,7 +2375,7 @@ function displayTableSchema(data, columns, foreignKeys = []) {
   }
 
   const table = createDataTable
-    ? createDataTable(data, columns, "schema", { foreignKeys })
+    ? createDataTable(data, columns, "", { foreignKeys, isSchemaTable: true })
     : "";
   elements.schemaContent.innerHTML = table;
 
@@ -2405,12 +2411,23 @@ function displayTableData(data, columns, tableName, options = {}) {
     : "";
   const rowText = data.length === 1 ? "row" : "rows";
 
+  // New rows must not interrupt a search that is being typed.
+  const search = elements.dataContent.querySelector(".search-input:focus");
+  const searchCaret =
+    search?.closest(".enhanced-table-wrapper").dataset.table === tableName
+      ? [search.selectionStart, search.selectionEnd]
+      : null;
+
   elements.dataContent.innerHTML = table;
 
   // Initialize table features for the new table
   const tableWrapper = elements.dataContent.querySelector(
     ".enhanced-table-wrapper",
   );
+  if (searchCaret) {
+    // Set this first, or the search box visibly shrinks and grows again.
+    tableWrapper?.querySelector(".table-controls")?.classList.add("search-is-focused");
+  }
   if (tableWrapper && typeof initializeTableEvents !== "undefined") {
     initializeTableEvents(tableWrapper);
   }
@@ -2419,6 +2436,11 @@ function displayTableData(data, columns, tableName, options = {}) {
     window.applyTabViewStateToWrapper(tableWrapper, tableName);
   }
   if (tableWrapper) restorePageSizeFocus(tableWrapper);
+  if (tableWrapper && searchCaret) {
+    const searchInput = tableWrapper.querySelector(".search-input");
+    searchInput.focus({ preventScroll: true });
+    searchInput.setSelectionRange(...searchCaret);
+  }
 
   // Check for pending foreign key highlight
   if (tableWrapper && typeof highlightForeignKeyTarget !== "undefined") {
@@ -2428,6 +2450,112 @@ function displayTableData(data, columns, tableName, options = {}) {
     }, 250);
   }
   return tableWrapper;
+}
+
+/** Whether the active tab is this table's. */
+function isOpenTable(tableName) {
+  const state = getCurrentState();
+  return tableName === (state.activeTable || state.selectedTable);
+}
+
+/** The table for which a failed read was followed by another one. */
+let rereadTable = null;
+
+/**
+ * The rows of a table could not be read. Fall back to a page that can be, or
+ * say in the data panel that the table could not be loaded.
+ * @param {Object} message - Error message with `failedTable`
+ */
+function handleTableLoadError({ failedTable: tableName, message, reason }) {
+  // If the second read fails too, the first failure has already been reported.
+  if (rereadTable !== tableName) showError(message);
+  rereadTable = null;
+
+  // The user may have opened something else before the failure arrived.
+  if (!isOpenTable(tableName)) return;
+
+  const wrapper = getRenderedDataTableWrapper();
+  if (wrapper?.dataset.table === tableName) {
+    if (tableHasUnsettledEdits(wrapper)) {
+      // Read the table again when the edit is finished.
+      wrapper.dataset.refreshAfterEdit = "true";
+      return;
+    }
+    const snapshot = getTableSnapshot(wrapper);
+    const shown = snapshot?.options;
+    const pageTurnFailed = shown &&
+      (Number(wrapper.dataset.currentPage) !== shown.page || Number(wrapper.dataset.pageSize) !== shown.pageSize);
+    // An empty page past the end is no page to go back to.
+    if (pageTurnFailed && snapshot.pageData.length) {
+      // Reading the page on screen again also makes it the one that the extension
+      // reloads when the file changes.
+      wrapper.dataset.currentPage = String(shown.page);
+      wrapper.dataset.pageSize = String(shown.pageSize);
+      captureCurrentDataViewState();
+      rereadTable = tableName;
+      requestTableSnapshot(wrapper);
+      return;
+    }
+    if (snapshot) snapshot.identitiesInvalid = true;
+  }
+
+  // The tab may remember a page that can't be read, although the first one can.
+  const { page, pageSize } = getTabViewState(tableName);
+  const defaultPageSize = effectiveTablePageSize();
+  if (page > 1 || effectiveTablePageSize(pageSize) > defaultPageSize) {
+    rereadTable = tableName;
+    window.selectTable(tableName, 1, Math.min(pageSize, defaultPageSize));
+    return;
+  }
+  displayTableLoadError(tableName, reason || message);
+}
+
+/**
+ * Say in the data panel that the open table could not be loaded. Otherwise the
+ * previous table's rows stay under the new tab, where Delete Selected still
+ * deletes from the previous table.
+ * @param {string} tableName - Table or view whose rows could not be read
+ * @param {string} reason - Why they could not be read
+ */
+function displayTableLoadError(tableName, reason) {
+  displayTableMessage(getAllDOMElements().dataContent, tableName, "⚠️", `Couldn't load "${tableName}"`, reason);
+}
+
+/** Do the same in the Schema tab, where the previous table's columns would stay. */
+function displaySchemaLoadError(tableName, reason) {
+  if (!isOpenTable(tableName)) return;
+  displayTableMessage(getAllDOMElements().schemaContent, tableName, "⚠️", `Couldn't load "${tableName}"`, reason);
+}
+
+/** How long the previous table's rows may stay on screen while another table is being opened. */
+const LOADING_MESSAGE_DELAY_MS = 300;
+
+/**
+ * Most tables open at once. If one takes longer, say so instead of leaving the
+ * previous table's rows under its tab.
+ * @param {string} tableName - Table whose rows have been asked for
+ */
+function announceTableLoading(tableName) {
+  setTimeout(() => {
+    if (!isOpenTable(tableName)) return;
+    // Its rows or the reason why there are none may have arrived.
+    const { dataContent } = getAllDOMElements();
+    const shown = dataContent?.querySelector(".enhanced-table-wrapper, .empty-state");
+    if (shown?.dataset.table === tableName) return;
+    displayTableMessage(dataContent, tableName, "⏳", `Loading "${tableName}"…`);
+  }, LOADING_MESSAGE_DELAY_MS);
+}
+
+/** Show a message about a table where its rows or columns would be. */
+function displayTableMessage(container, tableName, icon, title, description = "") {
+  if (!container) return;
+  container.innerHTML = `
+    <div class="empty-state" data-table="${escapeHtmlFast(tableName)}">
+      <div class="empty-state-icon">${icon}</div>
+      <div class="empty-state-title">${escapeHtmlFast(title)}</div>
+      <div class="empty-state-description">${escapeHtmlFast(description)}</div>
+    </div>
+  `;
 }
 
 /**
@@ -2566,9 +2694,13 @@ function initializeTableEvents(tableWrapper) {
         if (scrollTimer) {
           clearTimeout(scrollTimer);
         }
+        tableWrapper.dataset.scrolling = "true";
         scrollTimer = setTimeout(() => {
+          delete tableWrapper.dataset.scrolling;
+          refreshTableAfterEdit(tableWrapper);
           const tableKey = tableWrapper.getAttribute("data-table");
-          if (!tableKey || typeof window.setTabViewState !== "function") {
+          // Rows that were replaced meanwhile report 0. Leaving the table has saved the position.
+          if (!scrollContainer.isConnected || !tableKey || typeof window.setTabViewState !== "function") {
             return;
           }
           window.setTabViewState(
@@ -2708,8 +2840,16 @@ function initializeTableEvents(tableWrapper) {
           ),
           10,
         );
-        if (!isNaN(val) && typeof window.updateTablePage === "function") {
+        if (
+          !isNaN(val) &&
+          val !== Number(wrapper.getAttribute("data-current-page")) &&
+          typeof window.updateTablePage === "function"
+        ) {
           window.updateTablePage(wrapper, val);
+        } else {
+          // No other page is asked for. Loading this one again would undo the click that
+          // has left the box, so do it only if rows have waited for the box.
+          refreshTableAfterEdit(wrapper);
         }
       });
     }
@@ -2841,7 +2981,7 @@ function initializeTableEvents(tableWrapper) {
       if (!target) {
         return;
       }
-      if (target.matches("input, textarea")) {
+      if (target.matches("input, textarea, button")) {
         return;
       }
       const cell = target.closest(".data-cell[data-editable='true']");
@@ -2881,11 +3021,11 @@ function initializeTableEvents(tableWrapper) {
       if (!target) {
         return;
       }
-      if (!target.classList.contains("cell-input")) {
+      if (!target.closest(".cell-editing-controls")) {
         return;
       }
 
-      if (keyEvent.key === "Enter" && !keyEvent.shiftKey) {
+      if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
         keyEvent.preventDefault();
         const cell = target.closest(".data-cell");
         saveCellEdit(cell);
@@ -2947,27 +3087,25 @@ function initializeTableEvents(tableWrapper) {
 
     tableWrapper.addEventListener("focusout", (e) => {
       const target = e.target instanceof HTMLElement ? e.target : null;
-      if (!target) {
-        return;
-      }
-      if (!target.classList.contains("cell-input")) {
-        return;
-      }
-      const cell = target.closest(".data-cell.editing:not(.saving)");
+      const cell = target
+        ?.closest(".cell-editing-controls")
+        ?.closest(".data-cell.editing:not(.saving)");
       if (!cell) {
         return;
       }
-      cell.setAttribute("data-save-due", "true");
-      setTimeout(() => {
-        if (cell.hasAttribute("data-save-due")) {
+      const timer = setTimeout(() => {
+        // If the focus was back in the meantime and has gone again, a later timer saves the cell.
+        if (cell.getAttribute("data-save-due") === String(timer)) {
           saveCellEdit(cell);
         }
       }, 150);
+      cell.setAttribute("data-save-due", String(timer));
     });
 
-    // The focus can be back at once, for example after another window opened. The cell then stays open.
+    // The save and cancel buttons belong to the open cell, so it stays open while one of them has the
+    // focus. The focus can also be back at once, for example after another window opened.
     tableWrapper.addEventListener("focusin", (e) => {
-      if (e.target.matches(".cell-input")) {
+      if (e.target.closest(".cell-editing-controls")) {
         e.target.closest(".data-cell").removeAttribute("data-save-due");
       }
     });
@@ -2995,7 +3133,8 @@ function startCellEditing(cell) {
   }
 
   // Close any other editing cells. One that has just lost the focus is still to be
-  // saved, and one that is being saved closes when the answer arrives.
+  // saved, and one that is being saved closes when the answer arrives. If its text could
+  // not be saved, it stays open to be corrected.
   const table = cell.closest(".data-table");
   const otherEditingCells = table.querySelectorAll(".data-cell.editing");
   otherEditingCells.forEach((otherCell) => {
@@ -3003,7 +3142,10 @@ function startCellEditing(cell) {
       if (otherCell.hasAttribute("data-save-due")) {
         saveCellEdit(otherCell);
       }
-      if (!otherCell.classList.contains("saving")) {
+      if (
+        !otherCell.classList.contains("saving") &&
+        otherCell.getAttribute("data-edit-dirty") !== "true"
+      ) {
         cancelCellEdit(otherCell);
       }
     }
@@ -3139,6 +3281,7 @@ function saveCellEdit(cell) {
     tableId,
     localIndex,
     columnIndex,
+    rowIdentity,
   });
 
   // Send update request to backend
@@ -3195,11 +3338,17 @@ function tableHasUnsettledEdits(wrapper) {
 /** Systems usually allow 500 ms between the clicks of a double-click. The first press takes time too. */
 const DOUBLE_CLICK_MS = 600;
 
-/** Whether new rows would replace an open editor, or a cell that is being double-clicked. */
+function isTypingInCell() {
+  return !!document.querySelector("#data-content .data-cell.editing .cell-input:focus");
+}
+
+/** Whether new rows would get in the way of an open editor, a double-click, scrolling, or typing a page number or size. */
 function tableIsInUse(wrapper) {
+  if (tableHasUnsettledEdits(wrapper)) return true;
   // Another page of rows never waits: until it arrives, no cell can be opened.
-  return tableHasUnsettledEdits(wrapper) ||
-    (!!wrapper.dataset.cellPressed && wrapper.dataset.paginationPending !== "true");
+  if (wrapper.dataset.paginationPending === "true") return false;
+  return !!wrapper.dataset.cellPressed || !!wrapper.dataset.scrolling ||
+    !!wrapper.querySelector(".page-input:focus, .page-size-custom-input:focus");
 }
 
 /** Settled edits need a new read; successful saves already reload in the provider. */
@@ -3360,7 +3509,7 @@ function handleCellUpdateError(message) {
   const pending = takePendingCellEdit(requestId);
   const cell = pending?.cell || findPendingEditCell(requestId);
 
-  if (cell && cell.isConnected) {
+  if (cell) {
     cell.classList.remove("saving");
     cell.classList.add("error");
     cell.removeAttribute("data-edit-request-id");
@@ -3374,6 +3523,12 @@ function handleCellUpdateError(message) {
   const wrapper = cell?.closest(".enhanced-table-wrapper") ||
     Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.tableId === pending?.tableId);
+  // If the row's key was saved while this request waited, the row was not found. Try the new key.
+  const rowIdentity = getTableSnapshot(wrapper)?.rowIdentities?.[pending?.localIndex];
+  if (cell && rowIdentity && JSON.stringify(rowIdentity) !== JSON.stringify(pending.rowIdentity)) {
+    saveCellEdit(cell);
+    return;
+  }
   // If the cell shows an older value, the rows are read again once it is closed.
   if (wrapper && message.outdated) wrapper.dataset.refreshAfterEdit = "true";
   refreshTableAfterEdit(wrapper);

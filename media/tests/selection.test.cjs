@@ -191,6 +191,26 @@ test('virtual spacer and placeholder cells cannot open a row menu or delete row 
   assert.equal(messages.length, 0);
 });
 
+test('the row menu does not depend on the name of the table', t => {
+  for (const tableName of ['people', 'schema', 'schema_migrations', 'query_log']) {
+    const { win, wrapper } = fixture(t, undefined, { tableName });
+    win.initializeContextMenu();
+    wrapper.querySelector('.data-cell').dispatchEvent(new win.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    const menu = win.document.querySelector('.context-menu');
+    assert.equal(menu.style.display, 'block', tableName);
+    assert.equal(menu.querySelector('[data-action="delete-row"]').style.display, 'block', tableName);
+  }
+});
+
+test('the Schema view has no row menu', t => {
+  const { win } = fixture(t);
+  win.initializeContextMenu();
+  win.document.body.insertAdjacentHTML('beforeend',
+    `<div id="schema-content">${win.createDataTable([['id'], ['name']], ['name'], '', { isSchemaTable: true })}</div>`);
+  win.document.querySelector('#schema-content .data-cell').dispatchEvent(new win.MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  assert.notEqual(win.document.querySelector('.context-menu').style.display, 'block');
+});
+
 test('missing identity fails the entire selection without deleting a subset', t => {
   const { win, wrapper, messages, errors } = fixture(t, [[1, 'one'], [2, 'two']], { rowIdentities: [identity(1), null] });
   wrapper.querySelector('.select-all-checkbox').click();
@@ -214,6 +234,21 @@ test('cancel, stale confirmations, and detached snapshots do not submit deletion
   wrapper.remove();
   confirm(win);
   assert.equal(messages.length, 0);
+});
+
+test('rows cannot be deleted while newer ones wait to be shown', t => {
+  const { win, wrapper, messages, errors } = fixture(t);
+  win.toggleRowSelection(wrapper, 0);
+  win.deleteSelectedRows(wrapper);
+  // A press on a cell can be the start of a double-click, so the newer rows wait.
+  wrapper.querySelector('.data-cell').dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true }));
+  win.handleExtensionMessage({ data: { type: 'tableData', success: true, tableName: 'people', preserveEditing: true,
+    columns: ['id', 'name'], data: [[2, 'changed elsewhere'], [1, 'Alice']] } });
+  confirm(win);
+  assert.deepEqual(errors, ['The table changed. Select the rows again before deleting.']);
+  win.deleteSelectedRows(wrapper);
+  assert.match(errors.at(-1), /^Row identities changed or are unavailable/);
+  assert.deepEqual(messages, []);
 });
 
 test('failed request unlocks the table and retains selection for an explicit retry', t => {

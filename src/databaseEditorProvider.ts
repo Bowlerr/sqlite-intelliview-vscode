@@ -342,7 +342,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                                     <button id="main-help-btn" class="help-button" title="Keyboard Shortcuts">?</button>
                                 </div>
                             </div>
-                            <div class="database-path">${uri.fsPath}</div>
+                            <div class="database-path">${escapeHtml(uri.fsPath)}</div>
                         </div>
                     </div>
                     
@@ -440,7 +440,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                                                 <div class="empty-state-icon">📈</div>
                                                 <div class="empty-state-title">Generate ER Diagram</div>
                                                 <div class="empty-state-description">Click "Generate ER Diagram" to visualize the database relationships and structure with D3.js interactive diagrams.</div>
-                                                <button id="generate-diagram" class="primary-button" onclick="window.requestERDiagram && window.requestERDiagram()">Generate ER Diagram</button>
+                                                <button id="generate-diagram" class="primary-button">Generate ER Diagram</button>
                                             </div>
                                         </div>
                                     </div>
@@ -779,18 +779,18 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             }
             this.postWebviewMessage(webviewPanel.webview, {
                 type: 'error',
-                message: `Failed to load table data: ${error}`
+                message: `Failed to load table data: ${error}`,
+                failedTable: tableName,
+                reason: reasonFor(error)
             });
         }
     }
 
     private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string, expectedValue?: unknown) {
+        const rowsOnScreen = this.lastSync.get(databasePath)?.lastPageData;
         try {
             const dbService = await this.getOrCreateConnection(databasePath, key);
             const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue, expectedValue);
-
-            // Invalidate caches for this table so subsequent reads are fresh.
-            this.invalidateCachesForTable(databasePath, tableName);
 
             // Send success response
             this.postWebviewMessage(webviewPanel.webview, {
@@ -804,32 +804,39 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 rowIdentity: updateResult.identity,
                 changes: updateResult.changes
             });
-
-            const sync = this.lastSync.get(databasePath);
-            if (sync?.table === tableName) {
-                await this.handleTableDataRequest(
-                    webviewPanel,
-                    databasePath,
-                    tableName,
-                    key,
-                    sync.page,
-                    sync.pageSize,
-                    true,
-                    sync,
-                    true
-                );
-            }
         } catch (error) {
             this.debugError('handleCellUpdateRequest', 'Cell update failed:', error);
             this.postWebviewMessage(webviewPanel.webview, {
                 type: 'cellUpdateError',
                 success: false,
-                message: `Failed to update cell: ${error}`,
+                message: error instanceof Error ? error.message : String(error),
                 outdated: error instanceof OutdatedCellError,
                 tableName: tableName,
                 requestId,
                 columnName: columnName
             });
+            // Nothing was saved. Only rows that were read meanwhile can show the change.
+            if (rowsOnScreen && this.lastSync.get(databasePath)?.lastPageData === rowsOnScreen) {
+                return;
+            }
+        }
+
+        // Read what is on screen again, whichever table that is: a trigger or a view can
+        // show the change elsewhere.
+        this.invalidateCachesForDatabase(databasePath);
+        const sync = this.lastSync.get(databasePath);
+        if (sync) {
+            await this.handleTableDataRequest(
+                webviewPanel,
+                databasePath,
+                sync.table,
+                sync.key,
+                sync.page,
+                sync.pageSize,
+                true,
+                sync,
+                true
+            );
         }
     }
 
@@ -857,7 +864,9 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             this.debugError('handleSchemaRequest', `Schema request failed for ${tableName}:`, error);
             this.postWebviewMessage(webviewPanel.webview, {
                 type: 'error',
-                message: `Failed to load table schema: ${error}`
+                message: `Failed to load table schema: ${error}`,
+                failedSchema: tableName,
+                reason: reasonFor(error)
             });
         }
     }
@@ -1209,11 +1218,20 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             this.debugLog('DatabaseChange', '[handleExternalDatabaseChange] Using sync state', { table, page, pageSize });
             const db = await this.getOrCreateConnection(databasePath, key);
             const newResult = await db.getTableDataPaginated(table, page, pageSize);
-            const newTotalCount = await db.getRowCount(table);
-            const [foreignKeys, columnInfo] = await Promise.all([
+            const details = await Promise.all([
+                db.getRowCount(table),
                 db.getForeignKeys(table),
                 db.getTableInfo(table)
-            ]);
+            ]).catch(error => {
+                this.debugWarn('DatabaseChange', `Failed to count or describe the rows of ${table}:`, error);
+                return null;
+            });
+            if (!details) {
+                // The rows can be read all the same, and a normal load shows them without the rest.
+                await this.handleTableDataRequest(panel, databasePath, table, key, page, pageSize, true, sync, true);
+                return;
+            }
+            const [newTotalCount, foreignKeys, columnInfo] = details;
             if (this.lastSync.get(databasePath) !== sync) {
                 this.debugLog('DatabaseChange', `Discarding stale refresh result for ${databasePath}`);
                 return;
@@ -1260,11 +1278,15 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 this.lastSync.set(databasePath, sync);
             }
             this.debugError('DatabaseChange', `Failed to refresh ${databasePath}:`, error);
-            if (panel && syncIsCurrent) {
+            if (panel && sync && syncIsCurrent) {
                 try {
+                    // The refresh may have replaced the first load of this table,
+                    // so the page can still be showing the previous one.
                     await this.postWebviewMessage(panel.webview, {
                         type: 'error',
-                        message: `Failed to refresh database: ${error}`
+                        message: `Failed to refresh database: ${error}`,
+                        failedTable: sync.table,
+                        reason: reasonFor(error)
                     });
                 } catch (notificationError) {
                     this.debugWarn('DatabaseChange', 'Failed to notify webview about refresh failure:', notificationError);
@@ -1274,6 +1296,11 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     }
 }
 
+/** Make text safe to put into the page's HTML. */
+function escapeHtml(text: string): string {
+    return text.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`);
+}
+
 function getNonce() {
     let text = '';
     const possible = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -1281,4 +1308,10 @@ function getNonce() {
         text += possible.charAt(Math.floor(Math.random() * possible.length));
     }
     return text;
+}
+
+/** Why something failed, without the introduction that a wrapping error adds. */
+function reasonFor(error: unknown): string {
+    const source = error instanceof Error && error.cause !== undefined ? error.cause : error;
+    return source instanceof Error ? source.message : String(source);
 }

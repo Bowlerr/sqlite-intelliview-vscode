@@ -709,7 +709,7 @@ export class DatabaseService {
 
             return result;
         } catch (error) {
-            throw new Error(`Query execution failed: ${error}`);
+            throw new Error(`Query execution failed: ${error}`, { cause: error });
         } finally {
             stmt?.free();
         }
@@ -1051,10 +1051,10 @@ export class DatabaseService {
                 try {
                     this.restoreDatabaseState(databaseStateBeforeUpdate, fileStateBeforeUpdate);
                 } catch (restoreError) {
-                    throw new Error(`Failed to update cell: ${error}. Failed to restore the previous database state: ${restoreError}`);
+                    throw new Error(`${error}. Failed to restore the previous database state: ${restoreError}`);
                 }
             }
-            throw new Error(`Failed to update cell: ${error}`);
+            throw error;
         }
     }
 
