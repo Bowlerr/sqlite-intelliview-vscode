@@ -21,6 +21,8 @@ const SETTINGS: DatabaseSettings = {
 };
 // Machines without sqlcipher, such as the one that checks pull requests, use a stand-in for it.
 const sqlcipher = findProgram('sqlcipher');
+// SQLCipher 3, which some Linux systems still install, can't.
+const canKeepSalt = !sqlcipher || !/^3\./m.test(spawnSync(sqlcipher, { input: 'PRAGMA cipher_version;\n', encoding: 'utf8' }).stdout);
 
 suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, function () {
     this.timeout(100000);
@@ -165,7 +167,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         await service.openDatabase(databasePath, KEY);
         await rename('Zoe');
         await rename('Zack');
-        assert.deepStrictEqual((await decryptDatabase(databasePath, KEY)).settings, SETTINGS);
+        assert.deepStrictEqual((await decryptDatabase(databasePath, KEY)).settings, { ...SETTINGS, salt: canKeepSalt ? SETTINGS.salt : undefined });
         assert.strictEqual(fs.statSync(databasePath).mode & 0o777, 0o640);
         await service.openDatabase(databasePath, KEY);
         const { values } = await service.executeQuery(`SELECT (SELECT count(*) FROM "odd ""name""") || ' ' ||
@@ -178,7 +180,8 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         await service.openDatabase(databasePath, KEY);
         assertNothingLeft();
         await service.openDatabase(databasePath, KEY);
-        await assert.rejects(service.openDatabase(databasePath, 'wrong key'), /key does not match/);
+        // SQLCipher 3 has other words for it, and they are passed on as they are.
+        await assert.rejects(service.openDatabase(databasePath, 'wrong key'), /key does not match|file is encrypted or is not a database/);
         assertNothingLeft();
     });
 
@@ -235,7 +238,10 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             assert.deepStrictEqual((await service.executeQuery('SELECT name FROM people WHERE id = 1')).values, [['Zoe']]);
         });
 
-        test('lets it go on after a save, which moves tables to other pages', async () => {
+        test('lets it go on after a save, which moves tables to other pages', async function () {
+            if (!canKeepSalt) {
+                this.skip();
+            }
             await ask(`CREATE TABLE numbers(n INTEGER PRIMARY KEY, text);
                 WITH RECURSIVE count(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM count WHERE n < 3000)
                 INSERT INTO numbers SELECT n, 'number ' || n FROM count;
@@ -254,8 +260,8 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
 
     test('gives the file another schema version with each save', async () => {
         const readVersion = () => spawnSync('sqlcipher', [databasePath], {
-            input: `PRAGMA key = ${QUOTED_KEY};\nSELECT 'version ' || schema_version FROM pragma_schema_version;\n`, encoding: 'utf8'
-        }).stdout.match(/version (\d+)/)?.[1];
+            input: `PRAGMA key = ${QUOTED_KEY};\nPRAGMA schema_version;\n`, encoding: 'utf8'
+        }).stdout.match(/^\d+$/m)?.[0];
         await service.openDatabase(databasePath, KEY);
         const versions = [readVersion()];
         for (const name of ['Zoe', 'Zack']) {
@@ -304,7 +310,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
 
     test('deletes what a VS Code that was killed has left when the next one starts', () => {
         const endedProcess = spawnSync(process.execPath, ['--version'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
-        const others = ['decrypted.db', `sqlite-intelliview-${process.pid}-abc`, 'sqlite-intelliview-files-abc'];
+        const others = ['decrypted.db', `sqlite-intelliview-${process.pid}-abc`, 'sqlite-intelliview-files-abc', 'sqlite-intelliview-kept-abc'];
         for (const name of [`sqlite-intelliview-${endedProcess.pid}-abc`, ...others]) {
             fs.mkdirSync(path.join(tempDir, name));
             fs.writeFileSync(path.join(tempDir, name, 'decrypted.db'), 'data');

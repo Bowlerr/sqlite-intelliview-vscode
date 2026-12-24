@@ -1,11 +1,14 @@
 import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 
 /**
  * Gives a file the content of another, finished one. The file is overwritten and not exchanged for the new
  * one: programs that have it open would go on using the old file, and it would lose its permissions,
  * attributes and links.
- * If writing fails, for example because the disk is full, the file gets its previous content back. Only a
- * crash at that very moment can leave it incomplete.
+ * If writing fails, for example because the disk is full, the file gets its previous content back. If that
+ * fails too, for example because the drive was unplugged, a copy of that content is kept in the temp folder.
+ * Only a crash at that very moment can leave the file incomplete without one.
  */
 export function replaceFile(source: string, target: string): void {
     const content = fs.readFileSync(source);
@@ -23,7 +26,7 @@ export function replaceFile(source: string, target: string): void {
                 overwrite(file, previousContent);
                 fs.ftruncateSync(file, previousContent.length);
             } catch (restoreError) {
-                throw new Error(`${error}. Failed to restore the previous content of ${target}: ${restoreError}`);
+                throw new Error(`${error}. Failed to restore the previous content of ${target}: ${restoreError}. ${keepCopy(previousContent, target)}`);
             }
             try {
                 flush(file);
@@ -34,6 +37,17 @@ export function replaceFile(source: string, target: string): void {
         }
     } finally {
         fs.closeSync(file);
+    }
+}
+
+/** The file can be a mixture of both contents now, and nothing else holds the previous one any more. */
+function keepCopy(content: Buffer, target: string): string {
+    try {
+        const copy = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-intelliview-kept-')), path.basename(target));
+        fs.writeFileSync(copy, content, { mode: 0o600 });
+        return `The file may be damaged. Its previous content is in ${copy}`;
+    } catch (error) {
+        return `The file may be damaged, and no copy could be kept: ${error}`;
     }
 }
 

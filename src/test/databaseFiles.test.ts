@@ -51,6 +51,38 @@ suite('Database files', () => {
         assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
     });
 
+    test('a copy of the old content is kept if a file cannot get it back', () => {
+        fs.writeFileSync(databasePath, 'the old content');
+        fs.writeFileSync(newPath, 'n'.repeat(5000));
+        let databaseFile: number | undefined;
+        // The drive is unplugged in the middle of writing.
+        const restore = replaceFunction('writeSync', original => (file, content, offset, length, position) => {
+            if (file === databaseFile) {
+                throw fileError('EIO');
+            }
+            databaseFile ??= file;
+            return original(file, content, offset, file === databaseFile ? length / 2 : length, position);
+        });
+        let message = '';
+        try {
+            replaceFile(newPath, databasePath);
+        } catch (error) {
+            message = String(error);
+        } finally {
+            restore();
+        }
+        const copy = /Its previous content is in (.*)$/.exec(message)?.[1] ?? assert.fail(message);
+        try {
+            assert.strictEqual(fs.readFileSync(copy, 'utf8'), 'the old content');
+            assert.strictEqual(path.basename(copy), path.basename(databasePath));
+            if (process.platform !== 'win32') {
+                assert.strictEqual(fs.statSync(copy).mode & 0o777, 0o600);
+            }
+        } finally {
+            fs.rmSync(path.dirname(copy), { recursive: true });
+        }
+    });
+
     test('a file keeps its end until the shorter new content is on the disk', () => {
         fs.writeFileSync(databasePath, 'the old content');
         fs.writeFileSync(newPath, 'new');
