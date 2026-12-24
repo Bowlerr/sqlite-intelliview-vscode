@@ -27,13 +27,14 @@ class TestWorker {
 }
 
 /** Starts the SQL editor of the page with a stand-in for Monaco that asks for a worker as Monaco does. */
-async function startEditor(t, workerCode, { themeColors = {} } = {}) {
+async function startEditor(t, workerCode, { themeKind = 'vscode-dark', themeColors = {} } = {}) {
   const data = workerCode === undefined ? '' : `<script type="application/json" id="monaco-worker-code">${
     JSON.stringify(workerCode).replace(/</g, '\\u003c')}</script>`;
   const dom = new JSDOM(`<!doctype html><body><div id="query-editor-container"></div>${data}</body>`, { runScripts: 'outside-only' });
   t.after(() => dom.window.close());
   const win = dom.window;
-  // VS Code gives a webview the colors of the theme as variables of the page.
+  // VS Code gives a webview the kind of the theme as classes, and its colors as variables of the page.
+  win.document.body.className = themeKind;
   for (const [name, color] of Object.entries(themeColors)) { win.document.documentElement.style.setProperty(name, color); }
   const blobs = new Map();
   win.Blob = class { constructor(parts, { type }) { this.code = parts.join(''); this.type = type; } };
@@ -157,6 +158,23 @@ test('the suggestions have the colors of the theme for their text as well as for
   assert.equal(list('selectedForeground'), '#6c6c6c');
   assert.equal(list('selectedIconForeground'), '#6c6c6c');
   assert.equal(list('focusHighlightForeground'), '#b58901');
+});
+
+test('the SQL has colors that can be read on the background of the theme', async t => {
+  const suitable = {
+    'vscode-dark': 'vs-dark',
+    'vscode-light': 'vs',
+    'vscode-high-contrast': 'hc-black',
+    'vscode-high-contrast-light vscode-high-contrast': 'hc-light',
+  };
+  const themeColors = { '--vscode-editor-foreground': '#292929' };
+  for (const [themeKind, base] of Object.entries(suitable)) {
+    const { theme } = await startEditor(t, 'null', { themeKind, themeColors });
+    assert.equal(theme.base, base, themeKind);
+    // Monaco's own colors are fine, except for its pale gray in the light high contrast theme.
+    const changed = Array.from(theme.rules, ({ token, foreground }) => `${token} ${foreground}`);
+    assert.deepEqual(changed, base === 'hc-light' ? ['operator.sql #292929'] : [], themeKind);
+  }
 });
 
 test('the styles of the page leave the details box beside the suggestions alone', t => {

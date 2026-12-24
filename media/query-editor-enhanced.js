@@ -92,11 +92,12 @@ WHERE column1 = 'value';`;
   }
 
   getMonacoBaseTheme() {
-    if (document.body.classList.contains("vscode-high-contrast")) {
-      return "hc-black";
-    }
+    // In a light high contrast theme, VS Code gives the page both classes.
     if (document.body.classList.contains("vscode-high-contrast-light")) {
       return "hc-light";
+    }
+    if (document.body.classList.contains("vscode-high-contrast")) {
+      return "hc-black";
     }
     if (document.body.classList.contains("vscode-light")) {
       return "vs";
@@ -127,10 +128,15 @@ WHERE column1 = 'value';`;
       color("--vscode-list-activeSelectionForeground", "#ffffff")
     );
 
+    const base = this.getMonacoBaseTheme();
     window.monaco.editor.defineTheme(themeName, {
-      base: this.getMonacoBaseTheme(),
+      base,
       inherit: true,
-      rules: [],
+      // Monaco's gray for words like AND, JOIN and NULL is too pale there.
+      rules:
+        base === "hc-light"
+          ? [{ token: "operator.sql", foreground: editorForeground }]
+          : [],
       colors: {
         "editor.background": editorBackground,
         "editor.foreground": editorForeground,
