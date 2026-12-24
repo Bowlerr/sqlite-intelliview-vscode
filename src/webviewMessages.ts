@@ -124,6 +124,8 @@ export interface ErrorMessage {
     message: string;
     /** The table or view whose rows could not be read, when that is what failed. */
     failedTable?: string;
+    /** The same for its columns. */
+    failedSchema?: string;
     /** Why they could not be read, without the introduction `message` has. */
     reason?: string;
     [key: string]: unknown;
@@ -292,7 +294,8 @@ export function isExtensionToWebviewMessage(value: unknown): value is ExtensionT
         case 'externalDatabaseChanged':
             return isString(value.databasePath);
         case 'error':
-            return isString(value.message) && isOptionalString(value.failedTable) && isOptionalString(value.reason);
+            return isString(value.message) && isOptionalString(value.failedTable) &&
+                isOptionalString(value.failedSchema) && isOptionalString(value.reason);
         case 'downloadBlobResult':
             return (
                 isOptionalString(value.requestId) &&

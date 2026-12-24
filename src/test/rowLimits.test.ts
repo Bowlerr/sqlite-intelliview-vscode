@@ -243,6 +243,17 @@ suite('Configurable row limits', () => {
         }]);
     });
 
+    test('provider names the table whose columns could not be read, apart from its rows', async () => {
+        await createRows(2);
+        await service.executeQuery('CREATE VIEW broken AS SELECT * FROM missing');
+        const { provider, panel, messages } = providerHarness();
+        await provider.handleTableSchemaRequest(panel, databasePath, 'broken');
+        assert.deepStrictEqual(messages, [{
+            type: 'error', failedSchema: 'broken', reason: 'no such table: main.missing',
+            message: 'Failed to load table schema: Error: Query execution failed: Error: no such table: main.missing'
+        }]);
+    });
+
     test('an external refresh shows rows that can be read but not counted, as a normal load does', async () => {
         await createRows(30);
         await service.executeQuery(`UPDATE records SET body = CASE id WHEN 25 THEN '{bad' ELSE '{"a":1}' END`);

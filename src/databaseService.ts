@@ -709,7 +709,7 @@ export class DatabaseService {
 
             return result;
         } catch (error) {
-            throw new Error(`Query execution failed: ${error}`);
+            throw new Error(`Query execution failed: ${error}`, { cause: error });
         } finally {
             stmt?.free();
         }

@@ -30,6 +30,9 @@
 - If only one page of a table can't be loaded, the page on screen now stays in use. Its rows couldn't be edited any more, and Next skipped the failed page.
 - When the file changes, the open table is now updated even if its rows can't be counted.
 - Switching tables right after scrolling no longer loses the scroll position.
+- Renaming a query result no longer puts its tab above the rows of the open table. The open tab now stays open, and Escape closes the name box.
+- A table that takes long to open now shows that it is loading. The previous table's rows used to stay under its tab, and turning a page in them kept the new table from opening.
+- If a table's columns can't be read, the Schema tab now says so and gives the reason. It used to keep showing the previous table's columns.
 
 ## [0.5.3] - 2026-12-23
 

@@ -81,6 +81,9 @@ function handleError(message) {
   if (typeof showError !== "undefined") {
     showError(message.message);
   }
+  if (message.failedSchema) {
+    displaySchemaLoadError(message.failedSchema, message.reason || message.message);
+  }
 }
 
 /**
@@ -1281,7 +1284,10 @@ function handleTableSchema(message) {
         columns: message.columns || [],
       });
     }
-    displayTableSchema(message.data, message.columns, message.foreignKeys);
+    // The user may have opened something else before the columns arrived.
+    if (!message.tableName || isOpenTable(message.tableName)) {
+      displayTableSchema(message.data, message.columns, message.foreignKeys);
+    }
   } else {
     if (typeof showError !== "undefined") {
       showError(`Failed to load table schema: ${message.tableName}`);
@@ -1937,6 +1943,7 @@ function updateSidebarSelection(tableKey) {
 
 // Make view-state helpers available to other modules (e.g. main.js)
 if (typeof window !== "undefined") {
+  /** @type {any} */ (window).announceTableLoading = announceTableLoading;
   /** @type {any} */ (window).captureCurrentDataViewState =
     captureCurrentDataViewState;
   /** @type {any} */ (window).applyTabViewStateToWrapper =
@@ -2461,6 +2468,12 @@ function displayTableData(data, columns, tableName, options = {}) {
   return tableWrapper;
 }
 
+/** Whether the active tab is this table's. */
+function isOpenTable(tableName) {
+  const state = getCurrentState();
+  return tableName === (state.activeTable || state.selectedTable);
+}
+
 /** The table for which a failed read was followed by another one. */
 let rereadTable = null;
 
@@ -2475,8 +2488,7 @@ function handleTableLoadError({ failedTable: tableName, message, reason }) {
   rereadTable = null;
 
   // The user may have opened something else before the failure arrived.
-  const state = getCurrentState();
-  if (tableName !== (state.activeTable || state.selectedTable)) return;
+  if (!isOpenTable(tableName)) return;
 
   const wrapper = getRenderedDataTableWrapper();
   if (wrapper?.dataset.table === tableName) {
@@ -2522,13 +2534,42 @@ function handleTableLoadError({ failedTable: tableName, message, reason }) {
  * @param {string} reason - Why they could not be read
  */
 function displayTableLoadError(tableName, reason) {
-  const { dataContent } = getAllDOMElements();
-  if (!dataContent) return;
-  dataContent.innerHTML = `
-    <div class="empty-state">
-      <div class="empty-state-icon">⚠️</div>
-      <div class="empty-state-title">Couldn't load "${escapeHtmlFast(tableName)}"</div>
-      <div class="empty-state-description">${escapeHtmlFast(reason)}</div>
+  displayTableMessage(getAllDOMElements().dataContent, tableName, "⚠️", `Couldn't load "${tableName}"`, reason);
+}
+
+/** Do the same in the Schema tab, where the previous table's columns would stay. */
+function displaySchemaLoadError(tableName, reason) {
+  if (!isOpenTable(tableName)) return;
+  displayTableMessage(getAllDOMElements().schemaContent, tableName, "⚠️", `Couldn't load "${tableName}"`, reason);
+}
+
+/** How long the previous table's rows may stay on screen while another table is being opened. */
+const LOADING_MESSAGE_DELAY_MS = 300;
+
+/**
+ * Most tables open at once. If one takes longer, say so instead of leaving the
+ * previous table's rows under its tab.
+ * @param {string} tableName - Table whose rows have been asked for
+ */
+function announceTableLoading(tableName) {
+  setTimeout(() => {
+    if (!isOpenTable(tableName)) return;
+    // Its rows or the reason why there are none may have arrived.
+    const { dataContent } = getAllDOMElements();
+    const shown = dataContent?.querySelector(".enhanced-table-wrapper, .empty-state");
+    if (shown?.dataset.table === tableName) return;
+    displayTableMessage(dataContent, tableName, "⏳", `Loading "${tableName}"…`);
+  }, LOADING_MESSAGE_DELAY_MS);
+}
+
+/** Show a message about a table where its rows or columns would be. */
+function displayTableMessage(container, tableName, icon, title, description = "") {
+  if (!container) return;
+  container.innerHTML = `
+    <div class="empty-state" data-table="${escapeHtmlFast(tableName)}">
+      <div class="empty-state-icon">${icon}</div>
+      <div class="empty-state-title">${escapeHtmlFast(title)}</div>
+      <div class="empty-state-description">${escapeHtmlFast(description)}</div>
     </div>
   `;
 }

@@ -781,7 +781,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 type: 'error',
                 message: `Failed to load table data: ${error}`,
                 failedTable: tableName,
-                reason: error instanceof Error ? error.message : String(error)
+                reason: reasonFor(error)
             });
         }
     }
@@ -864,7 +864,9 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             this.debugError('handleSchemaRequest', `Schema request failed for ${tableName}:`, error);
             this.postWebviewMessage(webviewPanel.webview, {
                 type: 'error',
-                message: `Failed to load table schema: ${error}`
+                message: `Failed to load table schema: ${error}`,
+                failedSchema: tableName,
+                reason: reasonFor(error)
             });
         }
     }
@@ -1284,7 +1286,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                         type: 'error',
                         message: `Failed to refresh database: ${error}`,
                         failedTable: sync.table,
-                        reason: error instanceof Error ? error.message : String(error)
+                        reason: reasonFor(error)
                     });
                 } catch (notificationError) {
                     this.debugWarn('DatabaseChange', 'Failed to notify webview about refresh failure:', notificationError);
@@ -1306,4 +1308,10 @@ function getNonce() {
         text += possible.charAt(Math.floor(Math.random() * possible.length));
     }
     return text;
+}
+
+/** Why something failed, without the introduction that a wrapping error adds. */
+function reasonFor(error: unknown): string {
+    const source = error instanceof Error && error.cause !== undefined ? error.cause : error;
+    return source instanceof Error ? source.message : String(source);
 }
