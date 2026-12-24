@@ -176,6 +176,26 @@ async function openDatabase(t, moreTables = {}) {
       if (goesOn && target.matches('button') && ['Enter', ' '].includes(key)) target.click();
       await sleep(20);
     },
+    /** Scroll a long table until this row is at the top. */
+    async scrollTo(row) {
+      await page.drawnTwice();
+      const container = panel.querySelector('.table-scroll-container');
+      container.scrollTop = (row - 1) * win.TABLE_ROW_HEIGHT_DEFAULT;
+      container.dispatchEvent(new win.Event('scroll'));
+      await new Promise(done => win.requestAnimationFrame(done)); // the page draws the rows in this frame, before the test goes on
+    },
+    /** Numbers of the rows in the page, and the height that these and the empty space around them take together. */
+    drawn: () => Array.from(panel.querySelectorAll('tr.resizable-row'), row => Number(row.dataset.rowIndex) + 1),
+    height: () => page.drawn().length * win.TABLE_ROW_HEIGHT_DEFAULT
+      + Array.from(panel.querySelectorAll('.virtual-spacer td'), space => parseInt(space.style.height, 10)).reduce((sum, height) => sum + height, 0),
+    sortByName: () => panel.querySelector('th[data-column-name="name"]').click(),
+    search(term) {
+      const box = panel.querySelector('.search-input');
+      box.value = term;
+      box.dispatchEvent(new win.Event('input'));
+    },
+    /** What the page does after a row was given another height. */
+    resizeRow: () => win.refreshVirtualTable(panel),
     /**
      * Click somewhere else. The page saves a cell a moment after it loses the focus, when the click has already done its work.
      * The × of a tab does not take the focus: SortableJS, which lets the tabs be dragged, cancels the press on it.
@@ -675,3 +695,189 @@ for (const table of ['first', 'second']) {
     assert.deepEqual(page.visible(), [`${table} 2`]);
   });
 }
+
+// A long table keeps only the rows around the visible ones in the page, and draws them again whenever it is scrolled.
+for (const [distance, to] of Object.entries({ 'by one row': 101, 'far down': 290, 'to the top': 1 })) {
+  test(`a cell of a long table stays open and takes more text when the table is scrolled ${distance}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('long');
+    await page.scrollTo(100);
+    const height = page.height();
+    await page.doubleClick(102);
+    page.type('typed ');
+    await page.scrollTo(to);
+    assert.deepEqual(page.editors(), [[102, 'typed ']]);
+    assert.ok(page.drawn().includes(to), 'the rows scrolled to are drawn');
+    assert.deepEqual(page.drawn(), [...new Set(page.drawn())].sort((a, b) => a - b), 'each row is drawn once, in order');
+    assert.equal(page.height(), height);
+
+    page.type('in full');
+    await page.press('Enter');
+    assert.deepEqual(page.saves, ['long']);
+    assert.equal(page.tables.long[102], 'typed in full');
+    assert.deepEqual(page.messages(), ['Cell updated successfully']);
+  });
+}
+
+test('a cell of a long table that is scrolled away while it is being saved shows the saved text later', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('long');
+  await page.drawnTwice();
+  await page.doubleClick(1);
+  page.type('typed in long');
+  page.extension.waiting = [];
+  await page.press('Enter');
+  await page.scrollTo(200);
+  page.extension.finish();
+  await page.scrollTo(1);
+
+  assert.equal(page.tables.long[1], 'typed in long');
+  assert.deepEqual(page.shown().slice(0, 3), ['long', 'typed in long', 'long 2']);
+  assert.deepEqual(page.editors(), []);
+  assert.deepEqual(page.messages(), ['Cell updated successfully']);
+});
+
+for (const [reason, { text, refuses = null, message }] of Object.entries({
+  'the database refuses': { text: 'refused', refuses: 'CHECK constraint failed: name', message: /^Failed to update cell: CHECK constraint failed: name$/ },
+  'has an invalid escape': { text: 'not an \\escape', message: /not saved.*Invalid escape/i },
+})) {
+  test(`text in a long table that ${reason} is still in its cell after scrolling away and back`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('long');
+    await page.drawnTwice();
+    page.extension.refuses = refuses;
+    await page.doubleClick(1);
+    page.type(text);
+    await page.press('Enter');
+    await page.scrollTo(200);
+    await page.scrollTo(1);
+    assert.deepEqual(page.editors(), [[1, text]]);
+    assert.equal(page.messages().length, 1);
+    assert.match(page.messages()[0], message);
+
+    page.extension.refuses = null;
+    page.panel.querySelector('.data-cell.editing .cell-input').select();
+    page.type('corrected');
+    await page.press('Enter');
+    assert.equal(page.tables.long[1], 'corrected');
+  });
+}
+
+test('a cell of a long table that was scrolled away keeps its text when another program changed the same cell, and shows the new value after Escape', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('long');
+  await page.scrollTo(100);
+  await page.doubleClick(102);
+  page.type('typed here');
+  await sleep(PRESS_OVER);
+  page.extension.changeFile('long', 102, 'changed elsewhere');
+  await page.scrollTo(250);
+  page.extension.changeFile('long', 103, 'also changed');
+  await page.press('Enter');
+  await page.scrollTo(100);
+  assert.equal(page.tables.long[102], 'changed elsewhere');
+  assert.deepEqual(page.editors(), [[102, 'typed here']]);
+  assert.equal(page.messages().length, 1);
+  page.panel.querySelector('.data-cell.editing .cell-input').focus();
+  await page.press('Escape');
+  await sleep(600);
+  await page.scrollTo(100);
+  const shown = row => page.panel.querySelector(`tr[data-row-index="${row - 1}"] td[data-column-name="name"] .cell-content`).textContent;
+  assert.deepEqual([shown(102), shown(103)], ['changed elsewhere', 'also changed']);
+});
+
+for (const [action, act] of Object.entries({
+  'sorting the table': page => page.sortByName(),
+  'a search that finds its row': page => page.search('long 5'),
+  'a search that leaves its row out': page => page.search('long 20'),
+  'a search that finds nothing': page => page.search('nowhere'),
+  'giving a row another height': page => page.resizeRow(),
+})) {
+  test(`text typed in a cell of a long table is saved to its own row after ${action}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('long');
+    await page.drawnTwice();
+    await page.doubleClick(5);
+    page.type('typed in long');
+    await page.leaveBy(() => act(page));
+
+    assert.deepEqual(page.saves, ['long']);
+    assert.equal(page.tables.long[5], 'typed in long');
+    assert.equal(page.messages().at(-1), 'Cell updated successfully');
+    assert.deepEqual(page.editors(), []);
+  });
+}
+
+test('a cell of a long table that is being saved and the open one after it are both saved when sorting swaps their rows', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('long');
+  await page.drawnTwice();
+  await page.doubleClick(1);
+  page.type('typed first');
+  page.extension.waiting = [];
+  await page.doubleClick(5, 200);
+  page.type('typed second');
+  await page.leaveBy(() => { page.sortByName(); page.sortByName(); });
+  assert.deepEqual(page.drawn().filter(row => row === 1 || row === 5), [5, 1]);
+  assert.deepEqual(page.editors(), [[5, 'typed second'], [1, 'typed first']]);
+
+  page.extension.finish();
+  assert.deepEqual([page.tables.long[1], page.tables.long[5]], ['typed first', 'typed second']);
+  await sleep(PRESS_OVER);
+  assert.deepEqual(page.shown().slice(0, 3), ['long', 'typed second', 'typed first']);
+});
+
+for (const table of ['first', 'long']) {
+  test(`refused text in ${table === 'long' ? 'a long' : 'a'} table is still in its cell after a search that hid its row`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar(table);
+    await page.drawnTwice();
+    page.extension.refuses = 'CHECK constraint failed: name';
+    await page.doubleClick(1);
+    page.type('refused');
+    await page.leaveBy(() => page.search(`${table} 2`));
+    assert.deepEqual(page.messages(), ['Failed to update cell: CHECK constraint failed: name']);
+    const row = page.panel.querySelector('.data-cell.editing').closest('tr');
+    assert.equal(row.style.display, 'none');
+
+    page.search('');
+    assert.deepEqual(page.editors(), [[1, 'refused']]);
+    assert.equal(row.isConnected, true);
+    assert.equal(row.style.display, '');
+  });
+}
+
+for (const [moment, { ms, saved, open }] of Object.entries({
+  'at once': { ms: 50, saved: 'typed in full', open: [[1, 'typed in full']] },
+  'after it was saved': { ms: 200, saved: 'typed ', open: [] },
+})) {
+  test(`a cell that gets the focus back ${moment} ${open.length ? 'takes more text' : 'stays closed'}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('typed ');
+    const input = page.panel.querySelector('.data-cell.editing .cell-input');
+    input.blur();
+    await sleep(ms);
+    input.focus();
+    await sleep(200);
+    page.type('in full');
+    assert.deepEqual(page.editors(), open);
+    await page.press('Enter');
+    assert.equal(page.tables.first[1], saved);
+    assert.deepEqual(page.messages(), ['Cell updated successfully']);
+  });
+}
+
+test('text in a cell that has lost its row is reported as not saved', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed in first');
+  const cell = page.panel.querySelector('.data-cell.editing');
+  await page.leaveBy(() => cell.remove());
+
+  assert.deepEqual(page.saves, []);
+  assert.equal(page.messages().length, 1);
+  assert.match(page.messages()[0], /^The cell was not saved\./);
+});

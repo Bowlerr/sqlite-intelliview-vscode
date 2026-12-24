@@ -1371,6 +1371,46 @@ function getCellSnapshotText(cell, snapshot) {
   return content ? getCellOriginalText(content) : "";
 }
 
+/** Rows with a cell that is open for editing or being saved. */
+function getOpenVirtualRows(tbody) {
+  return Array.from(tbody.children).filter((row) =>
+    row.querySelector(".data-cell.editing")
+  );
+}
+
+/**
+ * Draw the rows again, but leave those with an open cell in the page. A new row in
+ * the place of one would close the cell and drop the text typed in it.
+ */
+function replaceVirtualRows(tbody, html) {
+  const openRows = new Map(
+    getOpenVirtualRows(tbody).map((row) => [row.dataset.rowIndex, row])
+  );
+  if (openRows.size === 0) {
+    tbody.innerHTML = html;
+    return;
+  }
+  const holder = document.createElement("tbody");
+  holder.innerHTML = html;
+  const newRows = Array.from(holder.children);
+  const drawn = new Set(newRows.map((row) => row.dataset.rowIndex));
+
+  Array.from(tbody.children).forEach((row) => {
+    if (!openRows.has(row.dataset.rowIndex)) row.remove();
+  });
+  // Moving an open row would take the focus from its cell, so the others go around it.
+  let place = tbody.firstElementChild;
+  newRows.forEach((newRow) => {
+    const openRow = openRows.get(newRow.dataset.rowIndex);
+    if (openRow && openRow === place) place = place.nextElementSibling;
+    else tbody.insertBefore(openRow || newRow, place);
+  });
+  // A search can leave an open row out. It is hidden then, as in a short table.
+  openRows.forEach((row, index) => {
+    row.style.display = drawn.has(index) ? "" : "none";
+  });
+}
+
 function virtualRender(vs, { force }) {
   if (!vs || !vs.enabled) {
     return;
@@ -1402,7 +1442,7 @@ function virtualRender(vs, { force }) {
       hasSearch || hasColFilter
         ? "Or use the Query tab to search the whole database with SQL."
         : "";
-    tbody.innerHTML = `<tr class="virtual-empty" role="row"><td colspan="${colCount}"><div class="table-empty-message"><div class="table-empty-title">${escapeHtmlFast(
+    replaceVirtualRows(tbody, `<tr class="virtual-empty" role="row"><td colspan="${colCount}"><div class="table-empty-message"><div class="table-empty-title">${escapeHtmlFast(
       title
     )}</div><div class="table-empty-description">${escapeHtmlFast(
       descriptionLine1
@@ -1412,7 +1452,7 @@ function virtualRender(vs, { force }) {
             descriptionLine2
           )}</div>`
         : ""
-    }</div></td></tr>`;
+    }</div></td></tr>`);
     vs.lastStart = -1;
     vs.lastEnd = -1;
     return;
@@ -1443,29 +1483,27 @@ function virtualRender(vs, { force }) {
   vs.lastStart = startAt;
   vs.lastEnd = effectiveEndAt;
 
-  const topH = Math.max(0, Math.floor(prefix[startAt] || 0));
-  const bottomH = Math.max(
-    0,
-    Math.floor(vs.totalHeight - (prefix[effectiveEndAt] || 0))
-  );
+  const drawn = new Set();
+  for (let i = startAt; i < effectiveEndAt; i++) drawn.add(i);
+  // A row with an open cell is drawn wherever the table is scrolled to.
+  getOpenVirtualRows(tbody).forEach((row) => {
+    const i = vs.order.indexOf(Number(row.dataset.localIndex));
+    if (i >= 0) drawn.add(i);
+  });
 
-  const topSpacer =
-    topH > 0
-      ? `<tr class="virtual-spacer virtual-spacer-top" aria-hidden="true"><td colspan="${colCount}" style="height:${topH}px"></td></tr>`
+  const spacer = (from, to) => {
+    const height = Math.floor(prefix[to] - prefix[from]);
+    return height > 0
+      ? `<tr class="virtual-spacer" aria-hidden="true"><td colspan="${colCount}" style="height:${height}px"></td></tr>`
       : "";
-  const bottomSpacer =
-    bottomH > 0
-      ? `<tr class="virtual-spacer virtual-spacer-bottom" aria-hidden="true"><td colspan="${colCount}" style="height:${bottomH}px"></td></tr>`
-      : "";
-
-  let rowsHtml = "";
-  for (let i = startAt; i < effectiveEndAt; i++) {
+  };
+  let html = "";
+  let next = 0;
+  Array.from(drawn).sort((a, b) => a - b).forEach((i) => {
     const sourceIndex = vs.order[i];
-    const row = vs.pageData[sourceIndex];
-    const globalIndex = vs.startIndex + sourceIndex;
-    rowsHtml += renderTableRowHtml(
-      row,
-      globalIndex,
+    html += spacer(next, i) + renderTableRowHtml(
+      vs.pageData[sourceIndex],
+      vs.startIndex + sourceIndex,
       sourceIndex,
       vs.columns,
       vs.isSchemaTable,
@@ -1473,9 +1511,9 @@ function virtualRender(vs, { force }) {
       vs.foreignKeyMap,
       vs.options
     );
-  }
-
-  tbody.innerHTML = `${topSpacer}${rowsHtml}${bottomSpacer}`;
+    next = i + 1;
+  });
+  replaceVirtualRows(tbody, html + spacer(next, n));
 
   // Sync pinned classes + resized widths + resized row heights for newly-rendered rows.
   syncPinnedColumnsForVirtual(vs);
