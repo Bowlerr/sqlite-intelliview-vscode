@@ -2234,7 +2234,7 @@ function handlePagination(tableWrapper, action, value) {
  */
 function handlePageSizeChange(tableWrapper, requestedSize, options = {}) {
   if (!tableWrapper || positivePageInteger(requestedSize) === null) return false;
-  if (tableNavigationBlockedByEdit(tableWrapper)) return false;
+  if (tableNavigationBlockedByEdit(tableWrapper, () => handlePageSizeChange(tableWrapper, requestedSize, options))) return false;
   const wrapper = /** @type {HTMLElement} */ (tableWrapper);
   const maximum = normalizeTablePageLimit(Number(wrapper.dataset.maxTablePageSize));
   const newPageSize = effectiveTablePageSize(requestedSize, maximum);
@@ -2270,7 +2270,7 @@ function updateTablePage(tableWrapper, pageNumber) {
   if (!tableWrapper || !belongsToOpenTable(tableWrapper)) {
     return;
   }
-  if (tableNavigationBlockedByEdit(tableWrapper)) return;
+  if (tableNavigationBlockedByEdit(tableWrapper, () => updateTablePage(tableWrapper, pageNumber))) return;
   clearSelection(tableWrapper);
   const snapshot = getTableSnapshot(tableWrapper);
   if (snapshot) snapshot.identitiesInvalid = true;
@@ -2346,7 +2346,7 @@ function belongsToOpenTable(wrapper) {
 }
 
 /** Navigation must not invalidate the identity needed by a delayed blur save. */
-function tableNavigationBlockedByEdit(wrapper) {
+function tableNavigationBlockedByEdit(wrapper, tryAgain) {
   const tableId = wrapper.getAttribute("data-table-id");
   const pendingEdits = window.__pendingCellEdits;
   const hasPendingSave = pendingEdits instanceof Map && Array.from(pendingEdits.values())
@@ -2357,7 +2357,10 @@ function tableNavigationBlockedByEdit(wrapper) {
   if (select) select.value = wrapper.getAttribute("data-page-size") || "100";
   const pageInput = wrapper.querySelector(".page-input");
   if (pageInput) pageInput.value = wrapper.getAttribute("data-current-page") || "1";
-  if (hasPendingSave) {
+  if (!openCellInputs(wrapper).length) {
+    // The click has also left the cell, so it is saved by itself. If that is refused, the next try says so.
+    setTimeout(tryAgain, 100);
+  } else if (hasPendingSave) {
     if (typeof showError === "function") showError("Wait for the cell update to finish before changing pages.");
   } else {
     askToFinishEditing(wrapper, "Save or cancel the cell edit before changing pages.");
@@ -2519,14 +2522,17 @@ function keepRowSelection(wrapper, replacedWrapper) {
   if (!selection.size || !before?.rowIdentities || !now?.rowIdentities) return;
   // Of a blob, the table only shows the size. Comparing the whole of it can take long.
   const textOf = row => JSON.stringify(row, (_, value) => ArrayBuffer.isView(value) ? value.length : value);
+  // The rows of a view have no identity. They can only be exported, so one that shows the same in the same place will do.
+  const keyOf = (snapshot, index) => JSON.stringify(snapshot.rowIdentities[index] ?? snapshot.startIndex + index);
   const selectedRows = new Map(Array.from(selection, index => index - before.startIndex)
-    .map(index => [JSON.stringify(before.rowIdentities[index]), textOf(before.pageData[index])]));
-  now.rowIdentities.forEach((identity, index) => {
-    const row = identity && selectedRows.get(JSON.stringify(identity));
+    .map(index => [keyOf(before, index), textOf(before.pageData[index])]));
+  now.rowIdentities.forEach((_, index) => {
+    const row = selectedRows.get(keyOf(now, index));
     if (row && row === textOf(now.pageData[index])) {
       getSelectionStore(wrapper).add(now.startIndex + index);
     }
   });
+  updateSelectedUI(wrapper);
 }
 
 /** Logical filtered page, including rows outside the virtual viewport. */

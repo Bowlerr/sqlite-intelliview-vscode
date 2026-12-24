@@ -1231,3 +1231,120 @@ test('text in a cell that has lost its row is reported as not saved', async t =>
   assert.equal(page.messages().length, 1);
   assert.match(page.messages()[0], /^The cell was not saved\./);
 });
+
+for (const table of ['first', 'long']) {
+  test(`rows of ${table === 'long' ? 'a long' : 'a'} table that a search has found stay selected when they are read again`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar(table);
+    await page.drawnTwice();
+    page.search(`${table} `);
+    const select = row => page.panel.querySelector(`tr[data-row-index="${row - 1}"] .row-select-checkbox`).click();
+    const selected = () => Array.from(page.panel.querySelectorAll('.row-select-checkbox:checked'), box => Number(box.closest('tr').dataset.rowIndex) + 1);
+    [1, 2].forEach(select);
+    page.extension.changeFile(table, 1, 'no longer found');
+    await page.drawnTwice();
+    assert.deepEqual(selected(), [2]);
+    assert.equal(page.panel.querySelector('.selected-info').textContent, '1 selected');
+  });
+}
+
+test('rows of a view, which have no identity, stay selected when they are read again, except those that changed', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  const read = names => page.window.handleExtensionMessage({ data: { type: 'tableData', success: true, tableName: 'first', columns: ['name'], data: names.map(name => [name]),
+    rowIdentities: names.map(() => null), page: 1, pageSize: 100, totalRows: names.length, totalRowsKnown: true, editable: false, deletable: false, preserveEditing: true } });
+  const boxes = () => Array.from(page.panel.querySelectorAll('.row-select-checkbox'));
+  read(['a', 'b', 'c']);
+  [0, 1].forEach(index => boxes()[index].click());
+  read(['a', 'changed', 'c', 'b']);
+  assert.deepEqual(boxes().map(box => box.checked), [true, false, false, false]);
+});
+
+for (const [what, act] of Object.entries({
+  'a press on a cell': async page => page.click(2),
+  'scrolling': async page => page.panel.querySelector('.table-scroll-container').dispatchEvent(new page.window.Event('scroll')),
+  'opening a cell without typing': async page => { await page.doubleClick(2); await sleep(PRESS_OVER); },
+})) {
+  test(`the name of the open table opens its first page right after ${what}`, async t => {
+    const page = await openDatabase(t);
+    page.extension.pageSize = 1;
+    page.openFromSidebar('first');
+    page.panel.querySelector('[data-action="next"]').click();
+    assert.deepEqual(page.shown(), ['first', 'first 2']);
+    await page.drawnTwice();
+    await act(page);
+    page.window.document.activeElement.blur();
+    page.openFromSidebar('first');
+    assert.deepEqual(page.shown(), ['first', 'first 1']);
+    await sleep(PRESS_OVER);
+    assert.deepEqual(page.shown(), ['first', 'first 1']);
+  });
+}
+
+test('a double-click on the cancel button of an open cell does not open the cell again', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  const { window: win } = page, button = page.goToButton('cancel'), cell = button.closest('.data-cell');
+  const send = (type, target, detail) => target.dispatchEvent(new win.MouseEvent(type, { bubbles: true, detail }));
+  ['mousedown', 'click'].forEach(type => send(type, button, 1));
+  ['mousedown', 'click', 'dblclick'].forEach(type => send(type, cell, 2)); // the button is gone
+  assert.deepEqual(page.editors(), []);
+  assert.equal(page.panel.querySelectorAll('.row-select-checkbox:checked').length, 0);
+});
+
+for (const typed of [true, false]) {
+  test(`the next page opens although a cell ${typed ? 'with new text' : 'in which nothing was typed'} was just left for that click`, async t => {
+    const page = await openDatabase(t);
+    page.extension.pageSize = 1;
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    if (typed) page.type('typed');
+    await page.leaveBy(() => page.panel.querySelector('[data-action="next"]').click());
+    await sleep(LEFT_CELL_SAVED);
+    assert.equal(page.tables.first[1], typed ? 'typed' : 'first 1');
+    assert.deepEqual(page.shown(), ['first', 'first 2']);
+    assert.deepEqual(page.messages(), typed ? ['Cell updated successfully'] : []);
+  });
+}
+
+test('a double-click during which the rows are read again leaves its row as it was', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.drawnTwice();
+  const row = () => page.panel.querySelector('tr[data-row-index="1"]');
+  const click = detail => row().dispatchEvent(new page.window.MouseEvent('click', { bubbles: true, detail }));
+  const before = row();
+  click(1);
+  page.extension.changeFile('first', 1, 'changed');
+  await page.drawnTwice();
+  assert.notEqual(row(), before);
+  click(2);
+  assert.equal(page.panel.querySelectorAll('.row-select-checkbox:checked').length, 0);
+});
+
+test('turning the page goes to a cell with refused text at the first press, also if that cell still has the focus', async t => {
+  const page = await openDatabase(t);
+  page.extension.pageSize = 100;
+  page.openFromSidebar('long');
+  await page.drawnTwice();
+  page.extension.refuses = REFUSAL;
+  await page.doubleClick(5);
+  page.type('refused');
+  await page.press('Enter');
+  await page.leaveBy(() => page.panel.querySelector('[data-action="next"]').click());
+  await sleep(PRESS_OVER);
+  const cell = page.panel.querySelector('.data-cell.editing');
+  assert.equal(page.window.document.activeElement, cell.querySelector('.cell-input'));
+  assert.deepEqual(page.broughtIntoView, [cell]);
+  assert.equal(page.messages().at(-1), 'Save or cancel the cell edit before changing pages.');
+
+  // Text that was changed since is saved by itself, like that of any other cell.
+  page.extension.refuses = null;
+  page.goToText().select();
+  page.type('corrected');
+  await page.leaveBy(() => page.panel.querySelector('[data-action="next"]').click());
+  await sleep(PRESS_OVER);
+  assert.equal(page.tables.long[5], 'corrected');
+  assert.deepEqual(page.editors(), []);
+});

@@ -544,13 +544,15 @@
         "Requesting table data with encryption key:",
         state.encryptionKey ? "[PROVIDED]" : "[EMPTY]"
       );
+      const shown = getRenderedDataTableWrapper();
       window.vscode.postMessage({
         type: "getTableData",
         tableName: tableName,
         key: state.encryptionKey,
         page: page,
         pageSize: pageSize,
-        preserveEditing: true,
+        // Only for the text in an open cell. What a click asks for does not wait for scrolling or a press just before.
+        preserveEditing: !!shown && tableHasUnsettledEdits(shown),
       });
     }
 

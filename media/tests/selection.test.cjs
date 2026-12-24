@@ -705,3 +705,31 @@ test('virtual viewport selection work is bounded by rendered rows, with empty an
   scroll(300000);
   assert.equal(selectAll.checked, true);
 });
+
+test('no click of a double-click or triple-click changes which rows are selected, whatever text was selected before', t => {
+  const { win, wrapper } = fixture(t);
+  let selectedText = '';
+  win.getSelection = () => ({ toString: () => selectedText });
+  const cell = wrapper.querySelector('td[data-column="1"]');
+  const click = (detail, target) => target.dispatchEvent(new win.MouseEvent('click', { bubbles: true, detail }));
+  const selected = () => Array.from(win.getSelectionStore(wrapper));
+
+  selectedText = 'Bob'; // for example to copy it
+  [1, 2, 3].forEach(detail => click(detail, cell.querySelector('.cell-content')));
+  assert.deepEqual(selected(), []);
+
+  // In an open cell, a second press can be drawn over more words, and released over the next cell.
+  win.startCellEditing(cell);
+  selectedText = '';
+  click(1, cell.querySelector('.cell-input'));
+  selectedText = 'Bob';
+  click(2, cell.closest('tr'));
+  assert.deepEqual(selected(), []);
+
+  selectedText = '';
+  click(1, cell.closest('tr'));
+  assert.deepEqual(selected(), [0]);
+  // A row that was selected before stays so.
+  [1, 2, 3].forEach(detail => click(detail, cell.closest('tr')));
+  assert.deepEqual(selected(), [0]);
+});

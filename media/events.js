@@ -2425,9 +2425,6 @@ function displayTableData(data, columns, tableName, options = {}) {
   const tableWrapper = elements.dataContent.querySelector(
     ".enhanced-table-wrapper",
   );
-  if (tableWrapper && replacedWrapper?.dataset.table === tableName) {
-    keepRowSelection(tableWrapper, replacedWrapper);
-  }
   if (searchCaret) {
     // Set this first, or the search box visibly shrinks and grows again.
     tableWrapper?.querySelector(".table-controls")?.classList.add("search-is-focused");
@@ -2438,6 +2435,10 @@ function displayTableData(data, columns, tableName, options = {}) {
 
   if (tableWrapper && typeof window.applyTabViewStateToWrapper === "function") {
     window.applyTabViewStateToWrapper(tableWrapper, tableName);
+  }
+  // Only now: to apply the search again clears the selection.
+  if (tableWrapper && replacedWrapper?.dataset.table === tableName) {
+    keepRowSelection(tableWrapper, replacedWrapper);
   }
   if (tableWrapper) restorePageSizeFocus(tableWrapper);
   if (tableWrapper && searchCaret) {
@@ -2561,6 +2562,12 @@ function displayTableMessage(container, tableName, icon, title, description = ""
     </div>
   `;
 }
+
+/** What the first click of a possible double-click did to a row. The rows can be drawn again before the second. */
+let clickedRow = null;
+
+/** Whether the first press of a possible double-click was in an open cell. Its rows can be drawn again before the second. */
+let pressedInEditor = false;
 
 /**
  * Initialize table-specific events
@@ -2913,6 +2920,8 @@ function initializeTableEvents(tableWrapper) {
 
     // Row clicks and native checkbox changes each update selection once.
     tableWrapper.addEventListener("click", event => {
+      const firstClick = event.detail === 2 ? clickedRow : null;
+      clickedRow = null;
       const target = event.target instanceof Element ? event.target : null;
       const selectionCell = target?.closest(".checkbox-cell, .checkbox-th");
       if (selectionCell && !target.matches('input[type="checkbox"]')) {
@@ -2924,10 +2933,16 @@ function initializeTableEvents(tableWrapper) {
         return;
       }
       if (!target || target.closest("input, button, select, textarea, a, th, .resize-handle, .row-resize-handle, .column-resize-handle, .cell-editing-controls, .editing")) return;
-      // A double-click selects a word, but its second click still has to undo what the first one did.
-      if (event.detail !== 2 && window.getSelection()?.toString()) return;
+      // Only a single click selects a row. The second click of a double-click puts back what the first one changed.
+      if (firstClick && tableWrapper.querySelector(`tr.resizable-row[data-row-index="${firstClick.index}"]`)) {
+        setRowSelection(tableWrapper, firstClick.index, firstClick.wasSelected);
+      }
+      if (event.detail > 1 || window.getSelection()?.toString()) return;
       const row = target.closest("tr.resizable-row");
-      if (row) toggleRowSelection(tableWrapper, Number(row.dataset.rowIndex));
+      if (!row) return;
+      const index = Number(row.dataset.rowIndex);
+      clickedRow = { index, wasSelected: getSelectionStore(tableWrapper).has(index) };
+      toggleRowSelection(tableWrapper, index);
     });
     tableWrapper.addEventListener("change", event => {
       const target = event.target instanceof HTMLInputElement ? event.target : null;
@@ -2955,6 +2970,7 @@ function initializeTableEvents(tableWrapper) {
     // save have to wait: a browser drops the double-click if they replace the pressed cell.
     let pressTimer;
     tableWrapper.addEventListener("mousedown", (e) => {
+      if (e.detail < 2) pressedInEditor = !!e.target.closest(".cell-editing-controls");
       if (!e.target.closest(".data-cell[data-editable='true']:not(.editing)")) {
         return;
       }
@@ -2972,7 +2988,8 @@ function initializeTableEvents(tableWrapper) {
         return;
       }
       const cell = target.closest(".data-cell[data-editable='true']");
-      if (!cell) {
+      // The first click of a double-click on the save or cancel button has closed the cell.
+      if (!cell || pressedInEditor) {
         return;
       }
       e.stopPropagation();
@@ -3388,7 +3405,8 @@ function takePendingCellEdit(requestId) {
 
 function tableHasUnsettledEdits(wrapper) {
   const pending = window.__pendingCellEdits;
-  return !!wrapper.querySelector(".data-cell.editing, .data-cell.saving") ||
+  // A cell that was left without a change closes by itself.
+  return !!wrapper.querySelector('.data-cell.editing:not([data-save-due][data-edit-dirty="false"]), .data-cell.saving') ||
     (pending instanceof Map && Array.from(pending.values())
       .some(edit => edit.tableId === wrapper.dataset.tableId));
 }
