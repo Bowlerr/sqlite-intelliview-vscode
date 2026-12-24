@@ -228,18 +228,14 @@ suite('Several editors of one database', function () {
         const rows = await editor.showTable('people');
         change("UPDATE people SET name = 'secret' WHERE id = 1");
         const logged: unknown[] = [];
-        const { info, warn, error } = console;
+        // VS Code does not let a test replace the functions of the console.
         const log = (...args: unknown[]) => { logged.push(...args); };
-        Object.assign(console, { info: log, warn: log, error: log });
-        provider.isDevelopment = true;
-        try {
-            editor.send(editOfFirst(rows, 'edited'));
-            assert.match((await editor.answer('cellUpdateError')).message, /secret/);
-        } finally {
-            Object.assign(console, { info, warn, error });
-        }
-        assert.match(inspect(logged), /Cell update failed/);
-        assert.doesNotMatch(inspect(logged, { depth: null }), /secret/);
+        Object.assign(provider, { debugLog: log, debugWarn: log, debugError: log });
+        editor.send(editOfFirst(rows, 'edited'));
+        assert.match((await editor.answer('cellUpdateError')).message, /secret/);
+        const text = inspect(logged, { depth: null, maxArrayLength: null, maxStringLength: null });
+        assert.match(text, /Cell update failed/);
+        assert.doesNotMatch(text, /secret/);
         editor.close();
     });
 
