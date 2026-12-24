@@ -25,7 +25,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     private activeConnections: Map<string, DatabaseService> = new Map();
     /** The keys of open files. The page leaves the key out of some requests, which can come while there is no connection. */
     private encryptionKeys: Map<string, string> = new Map();
-    /** Databases that were encrypted when an editor last used them, also after it was closed */
+    /** Databases that were encrypted when an editor last opened them, or tried to. They stay here after it was closed. */
     private encryptedDatabases: Set<string> = new Set();
     /** Connections that are still being opened, with the same keys as activeConnections */
     private openings: Map<string, { dbService: DatabaseService; connection: Promise<DatabaseService> }> = new Map();
@@ -1164,7 +1164,12 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
     // Connection management methods
     private async getOrCreateConnection(databasePath: string, key?: string): Promise<DatabaseService> {
-        const connection = await this.findOrOpenConnection(databasePath, key);
+        const connection = await this.findOrOpenConnection(databasePath, key).catch(error => {
+            if (String(error).includes('Database appears to be encrypted')) {
+                this.encryptedDatabases.add(databasePath);
+            }
+            throw error;
+        });
         if (connection.isEncrypted) {
             this.encryptedDatabases.add(databasePath);
         } else if (connection.isEncrypted === false && this.encryptedDatabases.delete(databasePath)) {
@@ -1343,9 +1348,14 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         return readDatabaseFileState(databasePath) !== knownState;
     }
 
-    /** Read a file again if it has changed. No file event tells about that while monitoring is off. */
-    public async checkForChanges(databasePath: string): Promise<void> {
+    /** Read a file again with this key if it has changed. No file event tells about that while monitoring is off. */
+    public async checkForChanges(databasePath: string, key: string): Promise<void> {
         if (!this.findOpening(databasePath) && this.hasChangedOnDisk(databasePath)) {
+            const sync = this.lastSync.get(databasePath);
+            if (sync) {
+                // The page may have asked for its table with an older key, or without one.
+                sync.key = key;
+            }
             await this.handleExternalDatabaseChange(databasePath);
         }
     }

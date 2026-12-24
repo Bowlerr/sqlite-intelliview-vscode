@@ -147,7 +147,7 @@ export function activate(context: vscode.ExtensionContext) {
 				const provider = DatabaseEditorProvider.getActiveProvider();
 				let connectedOrOpened = false;
 				if (provider) {
-					await provider.checkForChanges(dbUri.fsPath);
+					await provider.checkForChanges(dbUri.fsPath, encryptionKey);
 					for (let attempt = 0; attempt < 10; attempt++) {
 						try {
 							const connected = await provider.connectOpenEditor(dbUri.fsPath, encryptionKey);

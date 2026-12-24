@@ -203,8 +203,24 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             const encrypted = Buffer.concat([plain.subarray(0, readable), Buffer.alloc(4096 - readable, 7)]);
             assert.strictEqual(isUnencrypted(encrypted), false, `with ${readable} readable bytes`);
         }
-        await assert.rejects(service.openDatabase(databasePath, KEY), /Invalid encryption key/);
+        await assert.rejects(service.openDatabase(databasePath, KEY), /key does not match|file is encrypted or is not a database/);
         assert.strictEqual(program.runs, 1);
+    });
+
+    test('looks again whether the key is needed after writing back the changes that wait in the -wal file', async () => {
+        const plain = await createPlainDatabase();
+        for (const [content, laterContent] of [[plain, template], [template, plain]]) {
+            fs.writeFileSync(databasePath, content);
+            fs.writeFileSync(`${databasePath}-wal`, 'changes');
+            (service as any).debugLog = (_: string, message: string) => {
+                if (message.startsWith('WAL files detected')) {
+                    fs.rmSync(`${databasePath}-wal`);
+                    fs.writeFileSync(databasePath, laterContent);
+                }
+            };
+            await service.openDatabase(databasePath, KEY);
+            assert.strictEqual(service.isEncrypted, laterContent === template);
+        }
     });
 
     test('leaves no decrypted copy while a database is open, nor after another one has been opened', async () => {
@@ -377,8 +393,9 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             Object.assign(partOfVSCode, functions);
         }
 
-        /** Activates the extension without registering it in VS Code. The user picks the database and enters its key. */
+        /** Activates the extension without registering it in VS Code. The user picks the database and enters a key. */
         function activateExtension() {
+            const user = { key: KEY };
             const shownMessages: string[] = [];
             const commands: Record<string, () => Promise<void>> = {};
             let provider: any;
@@ -389,12 +406,12 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             replace(vscode.window, {
                 registerCustomEditorProvider: (_: string, registered: unknown) => { provider = registered; },
                 createTreeView: () => undefined,
-                showInputBox: async () => KEY,
+                showInputBox: async () => user.key,
                 showOpenDialog: async () => [{ scheme: 'file', fsPath: databasePath }],
                 showInformationMessage: (message: string) => { shownMessages.push(message); }
             });
             activate({ subscriptions: [] as unknown[] } as vscode.ExtensionContext);
-            return { provider, shownMessages, connect: commands['sqlite-intelliview-vscode.connectWithKey'] };
+            return { provider, shownMessages, user, connect: commands['sqlite-intelliview-vscode.connectWithKey'] };
         }
 
         /** Opens an editor as VS Code does, with a page that collects the messages it gets. */
@@ -552,6 +569,20 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             editor.close();
         });
 
+        test('says that a database was decrypted while the page asked for its key', async () => {
+            // An encrypted file, unlike that of the stand-in, does not begin with text.
+            fs.writeFileSync(databasePath, Buffer.alloc(4096, 7));
+            const editor = await openEditor();
+            editor.send({ type: 'requestDatabaseInfo', key: '' });
+            await editor.waitFor('error');
+            assert.match(editor.received('error')[0].message, /appears to be encrypted/);
+            fs.writeFileSync(databasePath, await createPlainDatabase());
+            editor.send({ type: 'requestDatabaseInfo' });
+            await editor.waitFor('databaseInfo');
+            assert.deepStrictEqual(shownWarnings, ['people.db is no longer encrypted. Edits are saved unencrypted.']);
+            editor.close();
+        });
+
         test('does not say so of an encrypted database that is closed while a request waits for it', async () => {
             const editor = await openEditor();
             editor.send({ type: 'requestDatabaseInfo' });
@@ -578,6 +609,20 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             await editor.waitFor('cellUpdateSuccess');
             assert.strictEqual(fs.readFileSync(databasePath).toString('latin1', 0, 15), 'SQLite format 3');
             assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Eve', 'Cleo']);
+            editor.close();
+        });
+
+        test('shows the open table again with the key that was entered for the command', async () => {
+            const { provider, user, connect } = activateExtension();
+            const editor = await openEditor(provider);
+            editor.showPeople();
+            await editor.waitFor('tableData');
+            user.key = 'another key';
+            await encryptDatabase(await createPlainDatabase(`UPDATE people SET name = 'Eve' WHERE id = 1;`), user.key, SETTINGS,
+                { queries: [], results: [] }, encryptedPath => fs.copyFileSync(encryptedPath, databasePath));
+            await connect();
+            assert.deepStrictEqual(editor.received('error'), []);
+            assert.deepStrictEqual(editor.shownNames(), ['Ann', 'Eve']);
             editor.close();
         });
 

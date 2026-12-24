@@ -390,10 +390,10 @@ export class DatabaseService {
                 throw new Error(`Database file not found: ${databasePath}`);
             }
 
-            // Another program may have decrypted the file since its key was entered.
-            if (encryptionKey && isUnencryptedDatabase(databasePath)) {
-                encryptionKey = undefined;
-            }
+            // Another program may have decrypted the file since its key was entered, or may replace it at any time.
+            const enteredKey = encryptionKey;
+            const neededKey = () => isUnencryptedDatabase(databasePath) ? undefined : enteredKey;
+            encryptionKey = neededKey();
 
             // Check for WAL mode and checkpoint if needed
             const walFilesPresent = await hasWalFiles(databasePath);
@@ -447,6 +447,7 @@ export class DatabaseService {
             this.lastFileState = readDatabaseFileState(databasePath);
 
             // If encryption key is provided, try to decrypt the database
+            encryptionKey = neededKey();
             if (encryptionKey) {
                 ({ data: dataToLoad, settings: encryptedFileSettings } = await this.decryptDatabase(databasePath, encryptionKey));
             } else {
