@@ -456,7 +456,18 @@ WHERE column1 = 'value';`;
 
   /** Change what Monaco does by default where it doesn't fit this page. */
   adaptMonacoToPage() {
-    const { editor, languages } = window.monaco;
+    const { editor, languages, KeyCode, KeyMod } = window.monaco;
+
+    // The page runs the query for these keys (see events.js). For two of them,
+    // Monaco would also add an empty line. Let it only close its suggestions.
+    const { CtrlCmd, WinCtrl, Shift } = KeyMod;
+    for (const keys of [CtrlCmd, WinCtrl, CtrlCmd | Shift, WinCtrl | Shift]) {
+      editor.addKeybindingRule({
+        keybinding: keys | KeyCode.Enter,
+        command: "hideSuggestWidget",
+        when: "editorTextFocus",
+      });
+    }
 
     // In SQLite, a name can contain "$". Monaco would end the word there and
     // write a suggestion for "a$" behind these letters instead of over them.

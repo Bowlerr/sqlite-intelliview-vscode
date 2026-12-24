@@ -15,6 +15,7 @@
 - The SQL editor can now be read in the light high contrast theme. It had the colors for a black background, so numbers were white on white.
 - The SQL editor now also suggests tables when the first letters of the name are already there, for example after you close the suggestions and press Ctrl+Space. Before, tables only appeared right after a word like FROM and a space.
 - Clicking Execute Query no longer freezes the page when the SQL editor holds a long script, moves the cursor to the start, or empties the undo history.
+- Running a query with Cmd+Enter on a Mac, or Ctrl+Enter on Windows and Linux, no longer adds an empty line to the SQL.
 - The Schema, Query, Data, and ER Diagram tabs now stay in reach in a narrow editor. They move closer together and then take two rows. Before, the ER Diagram tab could end up outside the page, where it could not be clicked. A wide list of tables now gives way so that the tabs keep some room.
 - High contrast themes now show which tab is active, and give the Generate ER Diagram, Retry, and Try Again buttons a visible edge.
 - Text typed in a cell is now saved to the table it was typed in, even if you open another table or close the tab without pressing Enter. Before, it could be saved to the row with the same key in the other table, or be lost. The message about an invalid escape now also says that the cell was not saved.

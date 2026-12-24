@@ -32,7 +32,7 @@ for (const [how, run] of [
   ['the button', win => win.document.getElementById('execute-query').click()],
   ['Ctrl+Enter', win => win.document.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))],
 ]) {
-  test(`${how} runs the query once and leaves the text in the editor alone`, t => {
+  test(`${how} runs the query once and does not rewrite the text in the editor`, t => {
     const page = startPage(t, 'SELECT * FROM authors');
     run(page.win);
     assert.deepEqual(page.errors, []);

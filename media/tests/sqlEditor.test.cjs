@@ -9,7 +9,8 @@ const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const shippedWorker = read('monaco-editor/vs/base/worker/workerMain.js');
 const shippedMonaco = read('monaco-editor/vs/editor/editor.main.js');
 
-// Monaco's own pattern for a word: a number, or everything between these characters
+// Monaco's own names for keys, and its own pattern for a word: a number, or everything between these characters.
+const KeyMod = { CtrlCmd: 2048, Shift: 1024, WinCtrl: 256 }, KeyCode = { Enter: 3 };
 const separators = JSON.parse(shippedMonaco.match(/USUAL_WORD_SEPARATORS=("(?:[^"\\]|\\.)+")/)[1]);
 const monacoWord = new RegExp(`(-?\\d*\\.\\d\\w*)|([^${separators.replace(/./g, '\\$&')}\\s]+)`, 'g');
 
@@ -52,10 +53,12 @@ async function startEditor(t, workerCode, { themeKind = 'vscode-dark', themeColo
   };
 
   const askForWorker = () => win.MonacoEnvironment.getWorker('workerMain.js', 'editorWorkerService');
-  const editor = { suggesting: [], wordPattern: monacoWord, commands: {}, changes: [] };
+  const editor = { suggesting: [], wordPattern: monacoWord, keys: [], commands: {}, changes: [] };
   const monaco = {
+    KeyMod, KeyCode,
     editor: {
       defineTheme(_name, theme) { editor.theme = theme; }, setTheme() {},
+      addKeybindingRule(rule) { editor.keys.push(rule); },
       registerCommand(id, run) { editor.commands[id] = run; },
       create(_container, options) {
         editor.options = options;
@@ -163,6 +166,18 @@ test('a suggestion takes the place of the letters that are there, also in a name
   // Other than that, a word is what it was.
   for (const text of ['-1.5', 'ö', '\u00a0', ...Array.from({ length: 128 }, (_, code) => String.fromCharCode(code))]) {
     assert.equal(text.match(wordPattern)?.[0], text === '$' ? '$' : text.match(monacoWord)?.[0], JSON.stringify(text));
+  }
+});
+
+test('the keys that run the query leave the text in the editor alone', async t => {
+  const { keys } = await startEditor(t, 'null');
+  assert.ok(shippedMonaco.includes('id:"hideSuggestWidget"'), 'Monaco has a command that closes the suggestions');
+  const { CtrlCmd, WinCtrl, Shift } = KeyMod;
+  for (const modifiers of [CtrlCmd, WinCtrl, CtrlCmd | Shift, WinCtrl | Shift]) {
+    // The last rule for a key wins, also over Monaco's own, which add an empty line.
+    const rule = keys.findLast(({ keybinding }) => keybinding === (modifiers | KeyCode.Enter));
+    assert.equal(rule?.command, 'hideSuggestWidget');
+    assert.equal(rule.when, 'editorTextFocus', 'the boxes for find and replace use the same keys for something else');
   }
 });
 
