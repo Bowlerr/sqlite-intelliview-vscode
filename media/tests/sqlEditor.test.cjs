@@ -47,7 +47,7 @@ async function startEditor(t, workerCode, { themeKind = 'vscode-dark', themeColo
   };
 
   const askForWorker = () => win.MonacoEnvironment.getWorker('workerMain.js', 'editorWorkerService');
-  const editor = {};
+  const editor = { suggesting: [] };
   const monaco = {
     editor: {
       defineTheme(_name, theme) { editor.theme = theme; }, setTheme() {},
@@ -57,12 +57,19 @@ async function startEditor(t, workerCode, { themeKind = 'vscode-dark', themeColo
         return {};
       },
     },
-    languages: { registerCompletionItemProvider() {}, CompletionItemKind: {}, CompletionItemInsertTextRule: {} },
+    languages: {
+      registerCompletionItemProvider(_language, provider) { editor.suggesting.push(provider); },
+      CompletionItemKind: { Struct: 'table', Field: 'column' }, CompletionItemInsertTextRule: {},
+    },
   };
   win.require = Object.assign((_modules, loaded) => { win.monaco = monaco; loaded(); }, { config() {} });
   win.eval(read('query-editor-enhanced.js'));
   await new win.QueryEditor().init();
-  return { ...editor, askForWorker, copies: () => blobs.size };
+  /** The names of tables and columns that the page offers at the end of a text. Monaco picks the ones that fit. */
+  const suggest = text => editor.suggesting
+    .flatMap(provider => [...provider.provideCompletionItems({ getValueInRange: () => text }, {}).suggestions])
+    .filter(({ kind }) => kind === 'table' || kind === 'column').map(({ kind, label }) => `${kind} ${label}`);
+  return { ...editor, win, askForWorker, suggest, copies: () => blobs.size };
 }
 
 /** Speaks to a worker as Monaco's page side does, and returns a function that calls one of its methods. */
@@ -118,6 +125,20 @@ for (const [what, code] of [['is empty', null], ['is missing', undefined]]) {
 test('the editor shows no links, because a webview can\'t open them', async t => {
   const { options } = await startEditor(t, 'null');
   assert.equal(options.links, false);
+});
+
+test('tables are suggested after a word like FROM, also when the first letters are there', async t => {
+  const { win, suggest } = await startEditor(t, 'null');
+  win._sqlAllTables = ['authors', 'größen'];
+  win._sqlTableColumns = { authors: ['name'] };
+  const start = ['SELECT * FROM ', 'SELECT 1 FROM ', 'SELECT * FROM authors JOIN ', 'INSERT INTO ', 'UPDATE ', 'SELECT *\nFROM\n  '];
+  for (const text of start.flatMap(text => [text, `${text}au`, `${text}grö`])) {
+    assert.deepEqual(suggest(text), ['table authors', 'table größen'], text);
+  }
+  for (const text of ['SELECT na', 'SELECT * FROM authors WHERE na', 'SELECT 1 FROM authors ']) {
+    assert.deepEqual(suggest(text), ['column name'], text);
+  }
+  assert.deepEqual(suggest('SELECT * FROM authors '), []);
 });
 
 test('the editor\'s pop-ups may reach over the edge of the panel, which would cut them off', async t => {

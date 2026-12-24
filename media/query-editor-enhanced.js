@@ -585,8 +585,9 @@ WHERE column1 = 'value';`;
           endColumn: position.column,
         });
         // Table name completions after FROM, JOIN, INTO, UPDATE, etc.
+        // The first letters of the name can be there already.
         const tableTriggers =
-          /\b(FROM|JOIN|INTO|UPDATE|TABLE|DESC|DESCRIBE|TRUNCATE|ALTER|REFERENCES)\s+$/i;
+          /\b(FROM|JOIN|INTO|UPDATE|TABLE|DESC|DESCRIBE|TRUNCATE|ALTER|REFERENCES)\s+[\w$\u0080-\uffff]*$/i;
         if (tableTriggers.test(textUntilPosition)) {
           const tables = Array.isArray(window._sqlAllTables)
             ? window._sqlAllTables
