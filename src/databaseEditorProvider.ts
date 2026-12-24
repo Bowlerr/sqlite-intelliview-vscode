@@ -276,6 +276,22 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         });
     }
 
+    /**
+     * The code of Monaco's web worker, as JSON for a data block in the page.
+     * A worker can't load this file by itself, because VS Code doesn't answer requests
+     * from a worker in a webview. The page starts the worker from this copy.
+     */
+    private getMonacoWorkerCode(): string {
+        const file = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'monaco-editor', 'vs', 'base', 'worker', 'workerMain.js');
+        try {
+            // Without a "<", nothing in the code can end the script element around it.
+            return JSON.stringify(fs.readFileSync(file.fsPath, 'utf8')).replace(/</g, '\\u003c');
+        } catch (error) {
+            this.debugWarn('getMonacoWorkerCode', 'Failed to read the code of the web worker:', error);
+            return 'null';
+        }
+    }
+
     private getHtmlForWebview(webview: vscode.Webview, uri: vscode.Uri): string {
         // Local path to main script run in the webview
         const scriptPathOnDisk = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'main.js');
@@ -323,7 +339,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             <html lang="en">
             <head>
                 <meta charset="UTF-8">
-                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource} 'unsafe-eval'; img-src ${webview.cspSource} data: blob:; worker-src blob: ${webview.cspSource}; child-src blob:;">
+                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource} 'unsafe-eval'; img-src ${webview.cspSource} data: blob:; font-src ${webview.cspSource}; worker-src blob: ${webview.cspSource}; child-src blob:;">
                 <meta name="viewport" content="width=device-width, initial-scale=1.0">
                 ${cssLinks}
                 <title>SQLite IntelliView</title>
@@ -458,6 +474,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 
                 <!-- Load Monaco Editor -->
                 <script nonce="${nonce}" src="${webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'monaco-editor', 'vs', 'loader.js'))}"></script>
+                <script type="application/json" id="monaco-worker-code">${this.getMonacoWorkerCode()}</script>
                 
                 <!-- Load modular JavaScript files in dependency order -->
                 <script nonce="${nonce}" src="${webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'debug.js'))}"></script>

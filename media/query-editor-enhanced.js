@@ -180,6 +180,33 @@ WHERE column1 = 'value';`;
     });
   }
 
+  /**
+   * Let Monaco start its web worker from the copy of the code in the page.
+   * By default the worker loads the file itself, but VS Code doesn't answer
+   * requests from a worker in a webview. They fail after 30 seconds, and
+   * nothing that needs the worker works, such as marking invisible characters.
+   */
+  provideMonacoWorker() {
+    let workerUrl = "";
+    window.MonacoEnvironment = {
+      // Monaco stops an idle worker and asks for a new one when it needs it.
+      getWorker(_moduleId, label) {
+        if (!workerUrl) {
+          const data = document.getElementById("monaco-worker-code");
+          const code = data && JSON.parse(data.textContent);
+          if (!code) {
+            // Monaco catches this and does the worker's tasks in the page.
+            throw new Error("The page has no code for Monaco's web worker");
+          }
+          workerUrl = URL.createObjectURL(
+            new Blob([code], { type: "text/javascript" })
+          );
+        }
+        return new Worker(workerUrl, { name: label });
+      },
+    };
+  }
+
   async waitForRequire(maxWaitMs = 5000) {
     const startTime = Date.now();
     while (
@@ -257,6 +284,8 @@ WHERE column1 = 'value';`;
         },
       });
 
+      this.provideMonacoWorker();
+
       if (window.debug) {
         window.debug.info("Monaco", "Loading Monaco editor main module...");
       }
@@ -282,6 +311,8 @@ WHERE column1 = 'value';`;
             wordWrap: "on",
             fontSize: 14,
             lineNumbers: "on",
+            // VS Code lets no webview open a window, so a link would do nothing.
+            links: false,
             readOnly: false,
           });
           this.registerSQLCompletions();

@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Suggestions in the SQL editor now show their icons. They were empty squares, because the page did not allow the editor's own icon font.
+- The SQL editor now marks characters that are invisible or easy to confuse, such as a non-breaking space copied from a web page. This needs a web worker, which could never start inside VS Code. The page also logged an error 30 seconds after a database was opened.
 - Clicking Execute Query no longer freezes the page when the SQL editor holds a long script, moves the cursor to the start, or empties the undo history.
 - The Schema, Query, Data, and ER Diagram tabs now stay in reach in a narrow editor. They move closer together and then take two rows. Before, the ER Diagram tab could end up outside the page, where it could not be clicked. A wide list of tables now gives way so that the tabs keep some room.
 - High contrast themes now show which tab is active, and give the Generate ER Diagram, Retry, and Try Again buttons a visible edge.
