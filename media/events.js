@@ -2979,25 +2979,27 @@ function initializeTableEvents(tableWrapper) {
 
     tableWrapper.addEventListener("focusout", (e) => {
       const target = e.target instanceof HTMLElement ? e.target : null;
-      if (!target) {
-        return;
-      }
-      // The save and cancel buttons belong to the open cell: it is left only when the
-      // focus goes past them. Saving any earlier would get ahead of a slow click on cancel.
-      const controls = target.closest(".cell-editing-controls");
-      if (!controls || controls.contains(e.relatedTarget)) {
-        return;
-      }
-      const cell = controls.closest(".data-cell.editing:not(.saving)");
+      const cell = target
+        ?.closest(".cell-editing-controls")
+        ?.closest(".data-cell.editing:not(.saving)");
       if (!cell) {
         return;
       }
-      cell.setAttribute("data-save-due", "true");
-      setTimeout(() => {
-        if (cell.hasAttribute("data-save-due")) {
+      const timer = setTimeout(() => {
+        // If the focus was back in the meantime and has gone again, a later timer saves the cell.
+        if (cell.getAttribute("data-save-due") === String(timer)) {
           saveCellEdit(cell);
         }
       }, 150);
+      cell.setAttribute("data-save-due", String(timer));
+    });
+
+    // The save and cancel buttons belong to the open cell, so it stays open while one of them has the
+    // focus. The focus can also be back at once, for example after another window opened.
+    tableWrapper.addEventListener("focusin", (e) => {
+      if (e.target.closest(".cell-editing-controls")) {
+        e.target.closest(".data-cell").removeAttribute("data-save-due");
+      }
     });
   }
 

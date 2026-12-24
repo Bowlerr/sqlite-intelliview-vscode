@@ -154,6 +154,11 @@ async function openDatabase(t) {
       button.closest('[tabindex]').focus();
       return button;
     },
+    goToText() {
+      const input = panel.querySelector('.data-cell.editing .cell-input');
+      input.focus();
+      return input;
+    },
     searchBox: () => panel.querySelector('.search-input'),
     /** Type over what is selected in the cell or search box that has the focus. Without one, the keys go nowhere. */
     type(text) {
@@ -285,6 +290,33 @@ for (const [way, finish] of Object.entries({
     assert.deepEqual(page.saves, ['first']);
     assert.deepEqual(page.tables.first, { 1: 'typed in first', 2: 'first 2' });
     assert.deepEqual(page.messages(), ['Cell updated successfully']);
+  });
+}
+
+// Another window can take the focus and give it back at once.
+for (const [place, { goBack, finish, saves }] of Object.entries({
+  text: { goBack: page => page.goToText(), finish: page => page.click(2), saves: ['first'] },
+  'cancel button': { goBack: page => page.goToButton('cancel'), finish: page => page.press('Enter'), saves: [] },
+})) {
+  test(`a cell stays open each time its ${place} gets the focus back at once`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('typed in first');
+    for (const away of [50, 80]) {
+      goBack(page).blur();
+      await sleep(away);
+      goBack(page);
+      await sleep(50);
+    }
+    await sleep(LEFT_CELL_SAVED);
+    assert.deepEqual(page.editors(), [[1, 'typed in first']]);
+    assert.deepEqual(page.saves, []);
+    await finish(page);
+    await sleep(LEFT_CELL_SAVED);
+
+    assert.deepEqual(page.editors(), []);
+    assert.deepEqual(page.saves, saves);
   });
 }
 
