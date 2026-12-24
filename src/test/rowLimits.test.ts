@@ -390,6 +390,57 @@ suite('Configurable row limits', () => {
         assert.strictEqual((await answer('cellUpdateError')).outdated, false, 'the rows on screen are right, so they need not be read again');
     });
 
+    /** Records whose changes are logged by a trigger, and a page that has shown the log and then the records. */
+    async function openLoggedRecords() {
+        await createRows(2);
+        await service.executeQuery('CREATE TABLE log(id INTEGER PRIMARY KEY, entry TEXT)');
+        await service.executeQuery('CREATE TRIGGER log_changes AFTER UPDATE ON records BEGIN INSERT INTO log(entry) VALUES (NEW.body); END');
+        const { provider, panel, messages } = providerHarness();
+        const open = async (table: string) => {
+            await provider.handleTableDataRequest(panel, databasePath, table, undefined, 1, 10);
+            await new Promise<void>(resolve => setImmediate(resolve));
+        };
+        await open('log');
+        await open('records');
+        const [identity] = messages.find(message => message.tableName === 'records').rowIdentities;
+        messages.length = 0;
+        return {
+            open, messages,
+            async save() {
+                await provider.handleCellUpdateRequest(panel, databasePath, 'records', 'edit', identity, 'body', 'edited');
+                await new Promise<void>(resolve => setImmediate(resolve));
+            },
+            /** What the page was told about the log: its rows, or its total when that has been counted. */
+            log: () => messages.filter(message => message.tableName === 'log' && ['tableData', 'tableRowCount'].includes(message.type))
+                .map(message => message.data ?? message.totalRows)
+        };
+    }
+
+    test('a cell save refreshes another table that was opened just before it, with its total', async () => {
+        const { open, save, messages, log } = await openLoggedRecords();
+        await open('log');
+        await save();
+        assert.deepStrictEqual(log(), [[], [[1, 'edited']], 1]);
+        assert.strictEqual(messages.filter(message => message.type === 'tableData').pop().preserveEditing, true, 'an edit begun in that table must survive');
+    });
+
+    test('a cell save that fails replaces the rows and the total that were read meanwhile, but no others', async () => {
+        const { open, save, messages, log } = await openLoggedRecords();
+        (service as any).saveChangesToFile = async () => { throw new Error('disk full'); };
+        await save();
+        assert.deepStrictEqual(messages.map(message => message.type), ['cellUpdateError']);
+        (service as any).saveChangesToFile = async () => { await open('log'); throw new Error('disk full'); };
+        await save();
+        assert.deepStrictEqual(log(), [[[1, 'edited']], [], 0]);
+    });
+
+    test('a stored cell is not reported as failed when the rows on screen cannot be read again', async () => {
+        const { save, messages } = await openLoggedRecords();
+        service.getTableDataPaginated = async () => { throw new Error('malformed JSON'); };
+        await save();
+        assert.deepStrictEqual(messages.map(message => message.type), ['cellUpdateSuccess', 'error']);
+    });
+
     test('provider preserves separate virtual-table editing and deletion capabilities on loads and refreshes', async () => {
         await createRows(2);
         await service.executeQuery('CREATE VIRTUAL TABLE documents USING fts3(title)');
