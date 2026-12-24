@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { DatabaseService, TableInfo } from './databaseService';
+import { plainText } from './plainText';
 
 export class DatabaseTreeItem extends vscode.TreeItem {
     constructor(
@@ -88,7 +89,7 @@ export class DatabaseExplorerProvider implements vscode.TreeDataProvider<Databas
             vscode.commands.executeCommand('setContext', 'sqlite-intelliview-vscode.hasOpenDatabase', true);
             this.refresh();
         } catch (error) {
-            vscode.window.showErrorMessage(`Failed to open database: ${error}`);
+            vscode.window.showErrorMessage(plainText(`Failed to open database: ${error}`));
             throw error;
         }
     }
@@ -145,7 +146,7 @@ export class DatabaseExplorerProvider implements vscode.TreeDataProvider<Databas
                     )
                 );
             } catch (error) {
-                vscode.window.showErrorMessage(`Failed to get table info: ${error}`);
+                vscode.window.showErrorMessage(plainText(`Failed to get table info: ${error}`));
                 return [];
             }
         }

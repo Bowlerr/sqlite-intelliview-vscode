@@ -41,6 +41,8 @@ export interface GetTableDataMessage {
     key?: string;
     page?: number;
     pageSize?: number;
+    /** The rows are to wait while a cell is open. */
+    preserveEditing?: boolean;
 }
 
 export interface UpdateCellDataMessage {
@@ -50,6 +52,8 @@ export interface UpdateCellDataMessage {
     rowIdentity: RowIdentity;
     columnName: string;
     newValue: unknown;
+    /** What the page shows in the cell. Nothing is saved if the database holds something else by now. */
+    expectedValue?: unknown;
     key?: string;
 }
 
@@ -326,7 +330,8 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 isString(value.tableName) &&
                 isOptionalString(value.key) &&
                 isOptionalNumber(value.page) &&
-                isOptionalNumber(value.pageSize)
+                isOptionalNumber(value.pageSize) &&
+                (value.preserveEditing === undefined || typeof value.preserveEditing === 'boolean')
             );
         case 'updateCellData':
             return (
@@ -335,6 +340,7 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 isRowIdentity(value.rowIdentity) &&
                 isString(value.columnName) &&
                 hasDefinedProperty(value, 'newValue') &&
+                (value.expectedValue === undefined || isSQLiteValue(value.expectedValue)) &&
                 isOptionalString(value.key)
             );
         case 'deleteRow':

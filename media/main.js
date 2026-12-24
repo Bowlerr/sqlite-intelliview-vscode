@@ -271,6 +271,11 @@
       openTables = openTables.filter((t) => t.key !== tableKey);
       let newActive = state.activeTable;
       if (state.activeTable === tableKey) {
+        // The press on × does not take the focus, but an open cell is saved when it loses it.
+        const focused = /** @type {HTMLElement | null} */ (
+          document.querySelector("#data-content .data-cell.editing :focus")
+        );
+        focused?.blur();
         newActive =
           openTables.length > 0 ? openTables[openTables.length - 1].key : null;
       }
@@ -561,201 +566,6 @@
     }
 
     /**
-     * Display query result
-     * @param {object} result - Query result object
-     */
-    function displayQueryResult(result) {
-      let html = "";
-      // Modal logic removed: query results are now shown as tabs in the data area.
-    }
-
-    /**
-     * Display table schema
-     * @param {Array} schema - Table schema array
-     * @param {string} tableName - Table name
-     */
-    function displayTableSchema(schema, tableName) {
-      const schemaContent = document.getElementById("schema-content");
-      if (!schemaContent) {
-        return;
-      }
-
-      schemaContent.innerHTML = `
-        <div class="schema-table">
-          <table class="schema-info-table">
-            <thead>
-              <tr>
-                <th>Column</th>
-                <th>Type</th>
-                <th>Not Null</th>
-                <th>Default</th>
-                <th>Primary Key</th>
-                <th>Foreign Key</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${schema
-                .map(
-                  (col) => `
-                <tr>
-                  <td class="column-name">${col.name}</td>
-                  <td class="column-type">${col.type}</td>
-                  <td class="column-not-null">${col.notnull ? "Yes" : "No"}</td>
-                  <td class="column-default">${col.dflt_value || "—"}</td>
-                  <td class="column-pk">${col.pk ? "Yes" : "No"}</td>
-                  <td class="column-fk">${
-                    col.fk
-                      ? `${col.fk.referencedTable}.${col.fk.referencedColumn}`
-                      : "—"
-                  }</td>
-                </tr>
-              `
-                )
-                .join("")}
-            </tbody>
-          </table>
-        </div>
-      `;
-    }
-
-    /**
-     * Display table data
-     * @param {Array} data - Table data array
-     * @param {string} tableName - Table name
-     */
-    function displayTableData(
-      data,
-      tableName,
-      page = 1,
-      pageSize = 100,
-      totalRows = 0,
-      columns = null
-    ) {
-      const dataContent = document.getElementById("data-content");
-      if (!dataContent) {
-        return;
-      }
-
-      // Only render if this table is the active tab
-      let activeTable = null;
-      if (typeof window.getCurrentState === "function") {
-        const state = window.getCurrentState();
-        activeTable = state.activeTable || state.selectedTable;
-      }
-      if (activeTable && tableName !== activeTable) {
-        // Not the active tab, clear content
-        dataContent.innerHTML = "";
-        return;
-      }
-
-      if (!data || data.length === 0) {
-        dataContent.innerHTML = `
-          <div class="no-data">
-            <h3>No Data</h3>
-            <p>Table "${tableName}" is empty.</p>
-          </div>
-        `;
-        return;
-      }
-
-      // Use columns from backend if provided, else fallback
-      columns = columns || Object.keys(data[0] || {});
-      let table = "";
-
-      if (typeof createDataTable === "function") {
-        table = createDataTable(data, columns, tableName, {
-          page,
-          pageSize,
-          totalRows,
-        });
-        // Update pagination state globally
-        /** @type {any} */
-        const win = window;
-        if (typeof win.updateState === "function") {
-          win.updateState({ currentPage: page, pageSize });
-        }
-      } else {
-        // Fallback basic table
-        table = createBasicTable(data, columns);
-      }
-
-      dataContent.innerHTML = `
-        <div class="table-info">
-          <div class="table-stats">
-            <div class="stat-item">
-              <div class="stat-label">Rows</div>
-              <div class="stat-value">${data.length}</div>
-            </div>
-            <div class="stat-item">
-              <div class="stat-label">Columns</div>
-              <div class="stat-value">${columns.length}</div>
-            </div>
-          </div>
-        </div>
-        <div class="table-container">
-          ${table}
-        </div>
-      `;
-
-      // Initialize table features if available
-      const tableWrapper = dataContent.querySelector(".enhanced-table-wrapper");
-      if (tableWrapper && typeof initializeTableEvents === "function") {
-        initializeTableEvents(tableWrapper);
-      }
-
-      // Check for pending foreign key highlight
-      if (tableWrapper && typeof highlightForeignKeyTarget === "function") {
-        highlightForeignKeyTarget(tableWrapper);
-      }
-    }
-
-    /**
-     * Create a basic table (fallback when table.js functions aren't available)
-     * @param {Array} data - Table data
-     * @param {Array} columns - Column names
-     * @returns {string} HTML table string
-     */
-    function createBasicTable(data, columns) {
-      return `
-        <table class="data-table basic-table">
-          <thead>
-            <tr>
-              ${columns.map((col) => `<th>${col}</th>`).join("")}
-            </tr>
-          </thead>
-          <tbody>
-            ${data
-              .map(
-                (row) => `
-              <tr>
-                ${columns
-                  .map((col) => `<td>${formatValue(row[col])}</td>`)
-                  .join("")}
-              </tr>
-            `
-              )
-              .join("")}
-          </tbody>
-        </table>
-      `;
-    }
-
-    /**
-     * Format a value for display (fallback)
-     * @param {any} value - Value to format
-     * @returns {string} Formatted value
-     */
-    function formatValue(value) {
-      if (value === null || value === undefined) {
-        return '<span class="null-value">NULL</span>';
-      }
-      if (typeof window.formatCellValue === "function") {
-        return window.formatCellValue(value);
-      }
-      return String(value);
-    }
-
-    /**
      * Load initial data
      */
     function loadInitialData() {
@@ -797,18 +607,20 @@
       };
     }
   } catch (error) {
-    window.debug.error(
+    window.debug?.error(
       "main",
       "SQLite IntelliView: Fatal error during initialization:",
       error
     );
-    // Show error in the UI
+    // Show error in the UI. This needs no other script, because a missing one can be the reason.
     document.body.innerHTML = `
       <div style="padding: 20px; color: var(--vscode-errorForeground); background: var(--vscode-inputValidation-errorBackground); border: 1px solid var(--vscode-inputValidation-errorBorder); border-radius: 4px; margin: 20px;">
         <h3>SQLite IntelliView Error</h3>
-        <p>Failed to initialize the extension: ${error.message}</p>
+        <p id="startup-error"></p>
         <p>Please check the webview console for more details.</p>
       </div>
     `;
+    document.getElementById("startup-error").textContent =
+      `Failed to initialize the extension: ${error.message}`;
   }
 })();

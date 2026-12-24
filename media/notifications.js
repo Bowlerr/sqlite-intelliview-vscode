@@ -44,7 +44,7 @@ function showError(message) {
 
 /**
  * Show notification
- * @param {string} message - Notification message
+ * @param {string | Node} message - Text, shown exactly as it is, or nodes for a message with markup
  * @param {string} type - Notification type (info, success, error)
  * @param {number} duration - Duration in milliseconds
  */
@@ -59,10 +59,14 @@ function showNotification(message, type = "info", duration = 5000) {
 
   const notification = document.createElement("div");
   notification.className = `notification ${type}`;
-  notification.innerHTML = message;
+  notification.append(message);
   notification.style.zIndex = "2000";
   notification.setAttribute("role", "alert");
   notification.setAttribute("aria-live", "polite");
+  if (typeof message === "string") {
+    // Text can have any length. The two help messages keep their own size.
+    notification.classList.add("notification-text");
+  }
 
   // Add close button
   const closeBtn = document.createElement("button");
@@ -187,7 +191,7 @@ function showKeyboardShortcuts() {
     </div>
   `;
 
-  showNotification(helpContent, "info", 10000);
+  showNotification(document.createRange().createContextualFragment(helpContent), "info", 10000);
 }
 
 /**
@@ -224,7 +228,7 @@ function showConnectionHelp() {
     </div>
   `;
 
-  showNotification(helpMessage, "info", 15000);
+  showNotification(document.createRange().createContextualFragment(helpMessage), "info", 15000);
 }
 
 // Make showNotification available globally for browser context

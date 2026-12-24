@@ -131,12 +131,12 @@ function renderTableTabs(openTables, activeTableKey) {
       return `
         <div class="table-tab${
           key === activeTableKey ? " active" : ""
-        }" data-table-key="${key}"${
+        }" data-table-key="${escapeHtmlFast(key)}"${
         isResultTab ? ' data-result-tab="true"' : ""
       }>
           ${
             isResultTab && isRenaming
-              ? `<input type="text" class="tab-rename-input" value="${escapeHtml(
+              ? `<input type="text" class="tab-rename-input" value="${escapeHtmlFast(
                   inputValue
                 )}" autofocus style="min-width:100px;" />
                  <button class="tick-tab-btn" title="Confirm" tabindex="0">&#10003;</button>`
@@ -146,7 +146,7 @@ function renderTableTabs(openTables, activeTableKey) {
                   isResultTab
                     ? '<span class="tab-icon" title="Query Result">🧮</span> '
                     : ""
-                }${escapeHtml(label)}</span>
+                }${escapeHtmlFast(label)}</span>
                  <button class="close-tab-btn" title="Close">&times;</button>`
           }
         </div>
@@ -853,8 +853,9 @@ function updateActiveTab(activeTableKey) {
 
   // Add active class to the specified tab
   if (activeTableKey) {
-    const activeTab = tabsBar.querySelector(
-      `[data-table-key="${activeTableKey}"]`
+    // Compare the keys instead of building a selector: a table name can contain any character.
+    const activeTab = Array.from(tabsBar.querySelectorAll(".table-tab")).find(
+      (tab) => tab.dataset.tableKey === activeTableKey
     );
     if (activeTab) {
       activeTab.classList.add("active");
@@ -916,17 +917,6 @@ function debugSortableJS() {
     );
   }
   window.debug.debug("SortableJS", "=== End Debug Info ===");
-}
-
-/**
- * Escape HTML for safe rendering
- * @param {string} text
- * @returns {string}
- */
-function escapeHtml(text) {
-  const div = document.createElement("div");
-  div.textContent = text;
-  return div.innerHTML;
 }
 
 // Export globally for main.js

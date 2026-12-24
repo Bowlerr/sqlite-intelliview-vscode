@@ -2,8 +2,11 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as vscode from 'vscode';
 import initSqlJs = require('sql.js');
+import { DatabaseEditorProvider } from '../databaseEditorProvider';
 import { DatabaseService, EditableTableData, RowIdentity } from '../databaseService';
+import { isInternalUpdate, markInternalUpdate } from '../databaseWatcher';
 import { isWebviewToExtensionMessage } from '../webviewMessages';
 
 suite('Stable cell editing', () => {
@@ -402,6 +405,8 @@ suite('Stable cell editing', () => {
 
         assert.deepStrictEqual(message.rowIdentity.parts[0].value, { type: 'blob', base64: 'AAH/' });
         assert.ok(isWebviewToExtensionMessage(message));
+        assert.ok(isWebviewToExtensionMessage({ ...message, expectedValue: null }));
+        assert.ok(!isWebviewToExtensionMessage({ ...message, expectedValue: { shown: 'first' } }));
         assert.strictEqual(message.type, 'updateCellData');
         await service.updateCellData(message.tableName, message.rowIdentity, message.columnName, message.newValue);
 
@@ -440,6 +445,36 @@ suite('Stable cell editing', () => {
         const afterFailure = await service.getTableData('records');
         assert.strictEqual(afterFailure.values[0][1], 'original');
         assert.deepStrictEqual(readRows('SELECT id, value FROM records'), [{ id: 1, value: 'original' }]);
+    });
+
+    test('gives the page the reason for a refused or failed save, without an introduction', async () => {
+        createDatabase(`
+            CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT, low INTEGER, high INTEGER, CHECK (low<high AND length(name)<20));
+            INSERT INTO records VALUES (1, 'short', 1, 2);
+        `);
+        await service.openDatabase(databasePath);
+        const [identity] = (await service.getTableData('records')).rowIdentities;
+        const reasons: string[] = [];
+        const panel = { webview: { postMessage: async ({ message }: { message: string }) => { reasons.push(message); } } };
+        const provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any;
+        provider.getOrCreateConnection = async () => service;
+        const save = (name: string, shown = 'short') =>
+            provider.handleCellUpdateRequest(panel, databasePath, 'records', 'edit', identity, 'name', name, undefined, shown);
+
+        await save('much too long for this table');
+        await save('fits', 'an older value');
+        (service as any).saveChangesToFile = async () => { throw new Error('forced persistence failure'); };
+        await save('fits');
+        (service as any).restoreDatabaseState = () => { throw new Error('forced restore failure'); };
+        await save('fits');
+
+        // The page adds the introduction. Its tests use the first two reasons: media/tests/cellEditTarget.test.cjs.
+        assert.deepStrictEqual(reasons, [
+            'CHECK constraint failed: low<high AND length(name)<20',
+            'The database now holds a different value in this cell. Cancel your change to see it, then edit it again.',
+            'forced persistence failure',
+            'Error: forced persistence failure. Failed to restore the previous database state: Error: forced restore failure'
+        ]);
     });
 
     test('restores deleted rows in memory and on disk when persistence fails', async () => {
@@ -532,6 +567,60 @@ suite('Stable cell editing', () => {
             { id: 2, category: 'duplicate', value: 'two' },
             { id: 3, category: 'unique', value: 'three' }
         ]);
+    });
+
+    test('recognizes every file event of its own save, and a change by another program right after it', async () => {
+        createDatabase("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'before')");
+        assert.strictEqual(isInternalUpdate(databasePath), false);
+        await service.openDatabase(databasePath);
+        const data = await service.getTableData('notes');
+        await service.updateCellData('notes', identityFor(data, 'id', 1), 'body', 'after');
+        // Saving a big file sets off more than one event.
+        assert.strictEqual(isInternalUpdate(databasePath), true);
+        assert.strictEqual(isInternalUpdate(databasePath), true);
+
+        const aSecondLater = Date.now() / 1000 + 1;
+        fs.utimesSync(databasePath, aSecondLater, aSecondLater);
+        assert.strictEqual(isInternalUpdate(databasePath), false);
+        fs.rmSync(databasePath);
+        assert.strictEqual(isInternalUpdate(databasePath), false);
+    });
+
+    test('notices a change by another program on a disk that keeps file times in big steps', () => {
+        createDatabase("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'before')");
+        const step = 1_700_000_000;
+        fs.utimesSync(databasePath, step, step);
+        markInternalUpdate(databasePath);
+        assert.strictEqual(isInternalUpdate(databasePath), true);
+        const { size, mtimeMs } = fs.statSync(databasePath);
+
+        const other = new SQL.Database(fs.readFileSync(databasePath));
+        other.run("UPDATE notes SET body = 'edited'");
+        fs.writeFileSync(databasePath, other.export());
+        other.close();
+        fs.utimesSync(databasePath, step, step);
+        assert.deepStrictEqual([fs.statSync(databasePath).size, fs.statSync(databasePath).mtimeMs], [size, mtimeMs]);
+        assert.strictEqual(isInternalUpdate(databasePath), false);
+    });
+
+    test('replaces only the value that the page shows, whatever its type', async () => {
+        createDatabase(`
+            CREATE TABLE content (id INTEGER PRIMARY KEY, value);
+            INSERT INTO content VALUES (1, 'text'), (2, ''), (3, NULL), (4, 42), (5, 9223372036854775807), (6, 0.1),
+                (7, 9e999), (8, -0.0), (9, 'a' || char(0) || 'b'), (10, '42'), (11, CAST(x'ff41' AS TEXT)), (12, 'gone');
+        `);
+        await service.openDatabase(databasePath);
+        // The page gets the values as JSON and sends them back like that.
+        const data = JSON.parse(JSON.stringify(await service.getTableData('content')));
+        for (const [id, shown] of data.values) {
+            const identity = identityFor(data, 'id', id);
+            await service.updateCellData('content', identity, 'value', `edited ${id}`, shown);
+            await assert.rejects(service.updateCellData('content', identity, 'value', 'must-not-stick', shown), /holds a different value/);
+        }
+        assert.deepStrictEqual(readRows("SELECT id FROM content WHERE value <> 'edited ' || id"), []);
+
+        await service.executeQuery('DELETE FROM content WHERE id = 12');
+        await assert.rejects(service.updateCellData('content', identityFor(data, 'id', 12), 'value', 'must-not-stick', 'gone'), /No row was updated/);
     });
 
     test('serializes persistence for concurrent updates and deletes', async () => {

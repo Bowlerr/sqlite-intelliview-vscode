@@ -329,6 +329,10 @@
 /* ===== TABS ===== */
 .tabs {
   display: flex;
+  /* In a narrow editor the tabs take a second row. The @container rules below look at the bar's width. */
+  flex-wrap: wrap;
+  row-gap: 1px;
+  container-type: inline-size;
   background-color: var(--vscode-tab-unfocusedInactiveBackground);
   border-bottom: 1px solid var(--vscode-panel-border);
   flex-shrink: 0;
@@ -350,6 +354,24 @@
   background: var(--vscode-tab-activeBackground);
   color: var(--vscode-tab-activeForeground);
   border-bottom: 2px solid var(--vscode-tab-activeBorder);
+  /* High contrast themes give the tab no color of its own, only this one for whatever is active. */
+  text-decoration: underline 2px var(--vscode-contrastActiveBorder);
+  text-underline-offset: 5px;
+}
+/* In a narrow editor the tabs first move closer together. */
+@container (max-width: 360px) {
+  .tab {
+    flex-grow: 1;
+    padding: 12px 6px;
+    /* The line between two rows. */
+    box-shadow: 0 -1px var(--vscode-panel-border);
+  }
+}
+/* Two flat rows are hardly higher than one, so they take little room from what is below. */
+@container (max-width: 240px) {
+  .tab {
+    padding: 6px;
+  }
 }
 .tab-content {
   flex: 1;
