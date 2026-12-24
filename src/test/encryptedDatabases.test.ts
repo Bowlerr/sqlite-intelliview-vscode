@@ -201,6 +201,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             return isUnencryptedDatabase(databasePath);
         };
         assert.strictEqual(isUnencrypted(plain), true);
+        assert.strictEqual(isUnencrypted(Buffer.alloc(0)), true);
         // Byte 20 is the space that is left free on every page. The SQLite of macOS leaves 12 bytes, SQLCipher more.
         plain[20] = 12;
         assert.strictEqual(isUnencrypted(plain), true);
@@ -590,13 +591,20 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             editor.send({ type: 'requestDatabaseInfo' });
             editor.showPeople();
             await Promise.all(['databaseInfo', 'tableData'].map(type => editor.waitFor(type)));
-            // Then another program writes the file again, and has not finished yet when it is read.
-            fs.writeFileSync(databasePath, plain.subarray(0, 1000));
-            editor.send({ type: 'reloadDatabase' });
-            await editor.waitFor('error', 2);
-            fs.writeFileSync(databasePath, plain);
-            editor.send({ type: 'requestDatabaseInfo' });
-            await editor.waitFor('databaseInfo', 2);
+            // Then another program writes the file again. It is read while it is missing, empty or not complete yet.
+            const interruptions = [
+                () => fs.rmSync(databasePath),
+                () => fs.writeFileSync(databasePath, ''),
+                () => fs.writeFileSync(databasePath, plain.subarray(0, 1000))
+            ];
+            for (const [index, interrupt] of interruptions.entries()) {
+                interrupt();
+                editor.send({ type: 'reloadDatabase' });
+                await editor.waitFor('error', index + 2);
+                fs.writeFileSync(databasePath, plain);
+                editor.send({ type: 'requestDatabaseInfo' });
+                await editor.waitFor('databaseInfo', index + 2);
+            }
             assert.deepStrictEqual(shownWarnings, ['people.db is not encrypted. Edits are saved unencrypted.']);
             editor.close();
         });

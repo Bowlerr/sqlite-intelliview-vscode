@@ -1168,7 +1168,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     // Connection management methods
     private async getOrCreateConnection(databasePath: string, key?: string): Promise<DatabaseService> {
         const connection = await this.findOrOpenConnection(databasePath, key).catch(error => {
-            if (this.knownEncryption.get(databasePath) === 'unencrypted' && !isUnencryptedDatabase(databasePath)) {
+            if (this.knownEncryption.get(databasePath) === 'unencrypted' && fs.existsSync(databasePath) && !isUnencryptedDatabase(databasePath)) {
                 // Another file has taken its place. If that one is decrypted as well, the user has to know it.
                 this.knownEncryption.delete(databasePath);
             }

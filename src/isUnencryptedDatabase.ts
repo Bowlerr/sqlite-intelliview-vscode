@@ -4,6 +4,7 @@ const START = 'SQLite format 3\0';
 
 /**
  * Whether a file is an ordinary SQLite database, which needs no key.
+ * An empty file counts as one, because nothing in it is encrypted.
  *
  * An encrypted one consists of random bytes, but SQLCipher can leave the first of them readable
  * (cipher_plaintext_header_size). At least one of these parts then still tells it apart:
@@ -16,7 +17,9 @@ export function isUnencryptedDatabase(filePath: string): boolean {
     try {
         file = fs.openSync(filePath, 'r');
         const header = Buffer.alloc(100);
-        fs.readSync(file, header, 0, header.length, 0);
+        if (fs.readSync(file, header, 0, header.length, 0) === 0) {
+            return true;
+        }
         return header.toString('latin1', 0, START.length) === START
             && header.subarray(72, 92).every(byte => byte === 0)
             && header[20] < 16;
