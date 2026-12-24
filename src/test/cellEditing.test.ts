@@ -288,12 +288,13 @@ suite('Stable cell editing', function () {
         ]);
     });
 
-    test('edits a table with as many columns as SQLite allows', async () => {
+    test('edits and deletes in a table with as many columns as SQLite allows', async () => {
         createDatabase(`CREATE TABLE wide(id INTEGER PRIMARY KEY, ${Array.from({ length: 1999 }, (_, index) => `c${index}`).join(', ')});
-            INSERT INTO wide(id, c0) VALUES (1, 'before')`);
+            INSERT INTO wide(id, c0) VALUES (1, 'before'), (2, 'last')`);
         await service.openDatabase(databasePath);
-        const { rowIdentities, values } = await service.getTableData('wide');
-        await service.updateCellData('wide', rowIdentities[0]!, 'c0', 'after', 'before', values[0]);
+        const { rowIdentities: [first, second], values: [firstRow, secondRow] } = await service.getTableData('wide');
+        await service.updateCellData('wide', first!, 'c0', 'after', 'before', firstRow);
+        await service.deleteRows('wide', [second!], [secondRow]);
         assert.deepStrictEqual(readRows('SELECT c0 FROM wide'), [{ c0: 'after' }]);
     });
 

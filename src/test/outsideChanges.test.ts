@@ -358,7 +358,7 @@ suite('Changes by another program', function () {
         });
     }
 
-    test('a rowid that belongs to another row by now is not edited, but other changes are no obstacle', async () => {
+    test('a rowid that belongs to another row by now is only edited if the user agrees, but other changes are no obstacle', async () => {
         const program = start();
         await program.run("CREATE TABLE notes(title, body); INSERT INTO notes VALUES ('one','a'),('two','b'),('three','c'); CREATE TABLE visits(id INTEGER PRIMARY KEY)");
         await service.openDatabase(databasePath);
@@ -372,20 +372,18 @@ suite('Changes by another program', function () {
 
         await program.run("DELETE FROM notes WHERE title = 'one'; VACUUM");
         assert.strictEqual(await program.run("SELECT rowid FROM notes WHERE title = 'three'"), '2');
-        await assert.rejects(edit('for the second'), OutdatedRowError);
+        let refusal: OutdatedCellError | undefined;
+        await assert.rejects(edit('for the second'), (error: OutdatedCellError) => {
+            refusal = error;
+            return error.message === 'This may be a different row by now: its "title" is "three", and this cell holds "c". Nothing was saved.';
+        });
         assert.strictEqual(await program.run('SELECT * FROM notes'), 'two|edited three|c');
-    });
+        await service.updateCellData('notes', refusal!.identity!, 'body', 'for the third', refusal!.value);
+        assert.strictEqual(await program.run('SELECT * FROM notes'), 'two|edited three|for the third');
 
-    test('a value is not offered to be replaced if it can belong to another row', async () => {
-        const program = start();
-        await program.run("CREATE TABLE notes(title, done); INSERT INTO notes VALUES ('one',0),('two',0),('three',0)");
-        await service.openDatabase(databasePath);
-        const { rowIdentities } = await service.getTableData('notes');
-        await program.run("DELETE FROM notes WHERE title = 'three'; INSERT INTO notes VALUES ('four',0)");
-        assert.strictEqual(await program.run("SELECT rowid FROM notes WHERE title = 'four'"), '3');
-        await assert.rejects(service.updateCellData('notes', rowIdentities[2]!, 'title', 'edited', 'three', ['three', 0]), (error: unknown) =>
-            error instanceof OutdatedRowError && /^No row was updated, because this row was changed or deleted meanwhile\.$/.test(error.message));
-        assert.strictEqual(await program.run('SELECT title FROM notes'), 'one two four');
+        await program.run("DELETE FROM notes WHERE title = 'three'");
+        await assert.rejects(edit('for none'), (error: unknown) => error instanceof OutdatedRowError &&
+            error.message === 'No row was updated, because this row was changed or deleted meanwhile.');
     });
 
     // A new row gets the number of the deleted last one, and a table that is filled again starts at 1.
@@ -472,9 +470,9 @@ suite('Changes by another program', function () {
         await program.run(TASKS);
         await service.openDatabase(databasePath);
         const questions = await editAndAnswer('tasks', 'done_at', 'today', attempt =>
-            program.run(attempt === 1 ? replaceLastTask('Pay rent', 'me') : "UPDATE tasks SET owner = 'you', place = 7 WHERE id = 3"));
-        assert.deepStrictEqual(questions, ['"title" is "Pay rent"']);
-        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|7|Pay rent|you|todo|today');
+            program.run(attempt === 1 ? replaceLastTask('Pay the rent', 'me') : "UPDATE tasks SET owner = 'you', place = 7 WHERE id = 3"));
+        assert.deepStrictEqual(questions, ['"title" is "Pay the rent"']);
+        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|7|Pay the rent|you|todo|today');
     });
 
     for (const [what, type, value, questions] of [
@@ -501,9 +499,67 @@ suite('Changes by another program', function () {
         const { rowIdentities, values } = await service.getTableData('tasks');
         await program.run("UPDATE tasks SET place = 7, owner = 'you', status = 'doing' WHERE id = 3");
         await service.updateCellData('tasks', rowIdentities[2]!, 'done_at', 'today', null, values[2]);
-        await program.run("UPDATE tasks SET place = 8, owner = 'they' WHERE id = 3");
-        await service.updateCellData('tasks', rowIdentities[2]!, 'title', 'Write it', 'Write report', values[2]);
-        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|8|Write it|they|doing|today');
+        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|7|Write report|you|doing|today');
+    });
+
+    test('a short text is enough if the rows have many different ones', async () => {
+        const program = start();
+        await program.run(`CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, seen, city TEXT);
+            INSERT INTO users(name, seen, city) VALUES ('Ann',0,'Rome'),('Ben',0,'Rome'),('Cat',0,'Rome'),('Dan',0,'Rome'),('Eve',0,'Rome'),('Flo',0,'Rome'),('Gus',0,'Rome'),('Hal',0,'Rome'),('Ida',0,'Rome'),('Jim',0,'Rome')`);
+        await service.openDatabase(databasePath);
+        const { rowIdentities, values } = await service.getTableData('users');
+        await program.run('UPDATE users SET seen = seen + 1');
+        await service.updateCellData('users', rowIdentities[9]!, 'city', 'Oslo', 'Rome', values[9]);
+        assert.strictEqual(await program.run('SELECT * FROM users WHERE id = 10'), '10|Jim|1|Oslo');
+    });
+
+    for (const [what, { columns = 'title TEXT, status TEXT, note TEXT', id = '1', note, status = 'todo' }] of Object.entries<{ columns?: string; id?: string; note?: string; status?: string }>({
+        'the text of the edited cell itself': { status: 'waiting for an answer' },
+        'the date of today': { note: '2026-12-24' },
+        'a short text that no other row has at the moment': { note: 'Ben' },
+        'a text that is made from the number of the row': { columns: "title TEXT, status TEXT, note TEXT, code TEXT AS ('Task number ' || id)" },
+        'the number itself, even if it is so large that the page gets it as a text': { id: '9007199254740993' }
+    })) {
+        test(`it is no sign of the same row if it has kept ${what}`, async () => {
+            const program = start();
+            const last = (title: string) => `INSERT INTO tasks(title, status, note) VALUES ('${title}','${status}',${note ? `'${note}'` : 'NULL'})`;
+            await program.run(`CREATE TABLE tasks(id INTEGER PRIMARY KEY, ${columns}); INSERT INTO tasks(id, title, status) VALUES (${id},'Buy milk','done');
+                INSERT INTO tasks(title, status) VALUES ('Call Ben','done'); ${last('Write report')}`);
+            await service.openDatabase(databasePath);
+            const { rowIdentities: { 2: shown }, values: { 2: shownRow } } = await service.getTableData('tasks');
+            await program.run(`DELETE FROM tasks WHERE title = 'Write report'; ${last('Pay rent')}`);
+            await assert.rejects(service.updateCellData('tasks', shown!, 'status', 'by me', status, shownRow), (error: Error) =>
+                error.message === 'This may be a different row by now: its "title" is "Pay rent". Nothing was saved.');
+            assert.strictEqual(await program.run("SELECT status FROM tasks WHERE title = 'Pay rent'"), status);
+        });
+    }
+
+    test('the user is asked again if a row has a title that had none when the question came', async () => {
+        const program = start();
+        await program.run(TASKS);
+        await service.openDatabase(databasePath);
+        const questions = await editAndAnswer('tasks', 'done_at', 'today', attempt =>
+            program.run([replaceLastTask('Pay rent', 'me').replace("'Pay rent'", 'NULL'), replaceLastTask('Pay rent', 'me')][attempt - 1] ?? 'SELECT 1'));
+        assert.deepStrictEqual(questions, ['"title" is NULL', '"title" is "Pay rent"']);
+        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|3|Pay rent|me|todo|today');
+    });
+
+    test('a saved edit is recognized even if another program changes the row before the file is read again', async function () {
+        if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
+            this.skip(); // The other program is started by a shell.
+        }
+        const program = start();
+        await program.run(`${TASKS}; CREATE TABLE edits(id INTEGER PRIMARY KEY); CREATE TRIGGER edited AFTER UPDATE OF status ON tasks BEGIN INSERT INTO edits VALUES (NULL); END`);
+        await service.openDatabase(databasePath);
+        const { rowIdentities: { 2: shown }, values: { 2: shownRow } } = await service.getTableData('tasks');
+        const change = path.join(folder, 'change.sql');
+        fs.writeFileSync(change, 'UPDATE tasks SET place = 9 WHERE id = 3;');
+        databaseLock.replacePages = (...pages) => {
+            databaseLock.replacePages = replacePages;
+            return [...replacePages(...pages), 'COMMIT;', `.shell '${sqlite3}' '${databasePath}' < '${change}'`, '.quit'];
+        };
+        await service.updateCellData('tasks', shown!, 'status', 'by me', 'todo', shownRow);
+        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3; SELECT count(*) FROM edits'), '3|9|Write report|me|by me| 1');
     });
 
     test('what a trigger changes in the row after an edit is no reason to ask before the next one', async () => {
@@ -549,7 +605,7 @@ suite('Changes by another program', function () {
         assert.strictEqual(withKey!.kind, 'rowid');
         await program.run('UPDATE people SET age = age + 10');
         await service.updateCellData('people', withKey!, 'name', 'edited', 'one', first);
-        await assert.rejects(service.updateCellData('people', withoutKey!, 'name', 'edited', 'two', second), OutdatedRowError);
+        await assert.rejects(service.updateCellData('people', withoutKey!, 'name', 'edited', 'two', second), /This may be a different row by now: its "age" is 12\./);
         await program.run("UPDATE people SET name = 'theirs'");
         await assert.rejects(service.updateCellData('people', withKey!, 'name', 'edited again', 'edited', first), (error: unknown) =>
             error instanceof OutdatedCellError && error.value === 'theirs');
