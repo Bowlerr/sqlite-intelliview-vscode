@@ -2,7 +2,9 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import * as vscode from 'vscode';
 import initSqlJs = require('sql.js');
+import { DatabaseEditorProvider } from '../databaseEditorProvider';
 import { DatabaseService, EditableTableData, RowIdentity } from '../databaseService';
 import { isInternalUpdate, markInternalUpdate } from '../databaseWatcher';
 import { isWebviewToExtensionMessage } from '../webviewMessages';
@@ -443,6 +445,36 @@ suite('Stable cell editing', () => {
         const afterFailure = await service.getTableData('records');
         assert.strictEqual(afterFailure.values[0][1], 'original');
         assert.deepStrictEqual(readRows('SELECT id, value FROM records'), [{ id: 1, value: 'original' }]);
+    });
+
+    test('gives the page the reason for a refused or failed save, without an introduction', async () => {
+        createDatabase(`
+            CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT, low INTEGER, high INTEGER, CHECK (low<high AND length(name)<20));
+            INSERT INTO records VALUES (1, 'short', 1, 2);
+        `);
+        await service.openDatabase(databasePath);
+        const [identity] = (await service.getTableData('records')).rowIdentities;
+        const reasons: string[] = [];
+        const panel = { webview: { postMessage: async ({ message }: { message: string }) => { reasons.push(message); } } };
+        const provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any;
+        provider.getOrCreateConnection = async () => service;
+        const save = (name: string, shown = 'short') =>
+            provider.handleCellUpdateRequest(panel, databasePath, 'records', 'edit', identity, 'name', name, undefined, shown);
+
+        await save('much too long for this table');
+        await save('fits', 'an older value');
+        (service as any).saveChangesToFile = async () => { throw new Error('forced persistence failure'); };
+        await save('fits');
+        (service as any).restoreDatabaseState = () => { throw new Error('forced restore failure'); };
+        await save('fits');
+
+        // The page adds the introduction. Its tests use the first two reasons: media/tests/cellEditTarget.test.cjs.
+        assert.deepStrictEqual(reasons, [
+            'CHECK constraint failed: low<high AND length(name)<20',
+            'The database now holds a different value in this cell. Cancel your change to see it, then edit it again.',
+            'forced persistence failure',
+            'Error: forced persistence failure. Failed to restore the previous database state: Error: forced restore failure'
+        ]);
     });
 
     test('restores deleted rows in memory and on disk when persistence fails', async () => {

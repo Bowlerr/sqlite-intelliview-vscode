@@ -807,7 +807,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             this.postWebviewMessage(webviewPanel.webview, {
                 type: 'cellUpdateError',
                 success: false,
-                message: `Failed to update cell: ${error}`,
+                message: error instanceof Error ? error.message : String(error),
                 outdated: error instanceof OutdatedCellError,
                 tableName: tableName,
                 requestId,

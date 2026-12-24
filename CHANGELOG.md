@@ -19,6 +19,8 @@
 - A query result that arrives while you type in a cell now waits in its own tab. Before, it closed the cell, and only the letters typed so far were saved.
 - When the rows are read again after a save or a change by another program, the search box, the page number and the custom page size keep the focus and what you typed. A table that you are scrolling no longer jumps, and a scrolled table no longer shows its first rows for a moment.
 - Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
+- The cancel button of a cell no longer saves the text. It did when it was pressed for longer than a moment, pressed near its right edge, or reached with the Tab key. Enter now works on the cancel and save buttons, and Escape cancels from them too. A cell also stays open when another window takes the focus only for an instant.
+- The message for a cell that could not be saved now says "Failed to update cell" once instead of three times, and always gives the whole reason.
 - Starting a cell edit no longer logs a `tables is not defined` error.
 
 ## [0.5.3] - 2026-12-23

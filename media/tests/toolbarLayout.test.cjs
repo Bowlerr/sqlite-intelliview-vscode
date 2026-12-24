@@ -120,3 +120,13 @@ test('double-clicking a cell opens that cell for editing without a page error', 
   assert.deepEqual(Array.from(wrapper.querySelectorAll('.data-cell.editing')), [target]);
   assert.equal(win.document.activeElement, target.querySelector('.cell-input'));
 });
+
+test('the cancel button of an open cell ends before the strip that resizes the column', t => {
+  const { win, cell } = fixture(t);
+  win.startCellEditing(cell(5));
+  // The strip lies over the right edge of the cell. A press on it takes the focus from the cell, which saves the text.
+  // Chromium also counts presses up to a pixel before the strip as presses on it.
+  const strip = Array.from(win.document.styleSheets[0].cssRules).find(rule => rule.selectorText === '.data-table td::after').style.width;
+  const room = win.getComputedStyle(cell(5).querySelector('.cell-editing-controls')).paddingRight;
+  assert.ok(parseInt(room, 10) > parseInt(strip, 10), `${room} of room for a strip of ${strip}`);
+});
