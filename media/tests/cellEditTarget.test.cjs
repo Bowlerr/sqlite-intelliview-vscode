@@ -10,6 +10,7 @@ const source = ['state.js', 'dom.js', 'notifications.js', 'utils.js', 'table.js'
   .map(file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8')).join('\n');
 const html = `<!doctype html><body>
   <div id="tables-list"></div>
+  <div id="schema-content"></div>
   <button class="tab active" data-tab="data">Data</button>
   <div id="data-panel" class="tab-panel active"><div id="table-tabs-bar"></div><div id="data-content"></div></div>
 </body>`;
@@ -18,7 +19,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const PRESS_OVER = 750;
 
 /** Open the page on two tables with the same keys and columns, one with only its visible rows in the page, and one that cannot be loaded. */
-async function openDatabase(t) {
+async function openDatabase(t, moreTables = {}) {
   // The address is for sessionStorage, which the page uses when it starts. Without one, Node 20 stops it there with an error.
   const dom = new JSDOM(html, { url: 'https://webview.test/', runScripts: 'outside-only', pretendToBeVisual: true });
   t.after(() => dom.window.close());
@@ -26,7 +27,7 @@ async function openDatabase(t) {
   // The page watches its body for changes. Closing the window sets that off when the document is already gone.
   win.MutationObserver = class { observe() {} };
   const tables = { first: { 1: 'first 1', 2: 'first 2' }, second: { 1: 'second 1', 2: 'second 2' },
-    long: Object.fromEntries(Array.from({ length: 300 }, (_, i) => [i + 1, `long ${i + 1}`])), notes: 'no such module: fts5' };
+    long: Object.fromEntries(Array.from({ length: 300 }, (_, i) => [i + 1, `long ${i + 1}`])), notes: 'no such module: fts5', ...moreTables };
   const saves = [];
   const extension = {
     refuses: null,
@@ -103,6 +104,7 @@ async function openDatabase(t) {
     openFromSidebar: table => find('.table-item', 'table', table).click(),
     openTab: table => find('.table-tab', 'tableKey', table).click(),
     openDataTab: () => win.document.querySelector('.tab[data-tab="data"]').click(),
+    openSchema: tableName => send({ type: 'tableSchema', success: true, tableName, columns: ['cid', 'name'], data: [[0, 'id'], [1, 'name']], foreignKeys: [] }),
     closeTab: table => find('.table-tab', 'tableKey', table).querySelector('.close-tab-btn').click(),
     openQueryResult: () => send({ type: 'queryResult', success: true, columns: ['id', 'name'], data: [[1, 'result 1']], query: 'SELECT 1' }),
     openTabs: () => Array.from(win.document.querySelectorAll('.table-tab[data-table-key]'), tab => tab.dataset.tableKey),
@@ -152,9 +154,12 @@ async function openDatabase(t) {
       win.document.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', { key, bubbles: true }));
       await sleep(20);
     },
-    /** Click somewhere else. The page saves a cell a moment after it loses the focus, when the click has already done its work. */
-    async leaveBy(click) {
-      win.document.activeElement.blur();
+    /**
+     * Click somewhere else. The page saves a cell a moment after it loses the focus, when the click has already done its work.
+     * The × of a tab does not take the focus: SortableJS, which lets the tabs be dragged, cancels the press on it.
+     */
+    async leaveBy(click, takesFocus = true) {
+      if (takesFocus) win.document.activeElement.blur();
       click();
       await sleep(200);
     },
@@ -163,11 +168,11 @@ async function openDatabase(t) {
 }
 
 const SECOND = ['second', 'second 1', 'second 2'];
-for (const [leaving, { open = ['second', 'first'], leave, shows }] of Object.entries({
+for (const [leaving, { open = ['second', 'first'], leave, takesFocus, shows }] of Object.entries({
   'opening another table from the sidebar': { open: ['first'], leave: page => page.openFromSidebar('second'), shows: SECOND },
   'going to the tab of another table': { leave: page => page.openTab('second'), shows: SECOND },
-  'closing the tab, with another table to show': { leave: page => page.closeTab('first'), shows: SECOND },
-  'closing the only tab': { open: ['first'], leave: page => page.openTabs().forEach(page.closeTab), shows: [undefined] },
+  'closing the tab, with another table to show': { leave: page => page.closeTab('first'), takesFocus: false, shows: SECOND },
+  'closing the only tab': { open: ['first'], leave: page => page.openTabs().forEach(page.closeTab), takesFocus: false, shows: [undefined] },
   'opening a query result': { leave: page => page.openQueryResult(), shows: [/^Results \(/, 'result 1'] },
   'opening a table that cannot be loaded': { leave: page => page.openFromSidebar('notes') },
 })) {
@@ -176,7 +181,7 @@ for (const [leaving, { open = ['second', 'first'], leave, shows }] of Object.ent
     open.forEach(page.openFromSidebar);
     await page.doubleClick(1);
     page.type('typed in first');
-    await page.leaveBy(() => leave(page));
+    await page.leaveBy(() => leave(page), takesFocus);
 
     assert.deepEqual(page.saves, ['first']);
     assert.deepEqual(page.tables.first, { 1: 'typed in first', 2: 'first 2' });
@@ -504,6 +509,33 @@ for (const table of ['first', 'long']) {
     });
   }
 }
+
+test('a cell stays open in a table that is called schema, although the Schema view has a table too', async t => {
+  const page = await openDatabase(t, { schema: { 1: 'schema 1', 2: 'schema 2' } });
+  page.openSchema('schema');
+  page.openFromSidebar('schema');
+  await page.doubleClick(1);
+  page.type('typed');
+  page.extension.changeFile('schema', 2, 'changed elsewhere');
+  page.type(' in full');
+  await page.press('Enter');
+  await sleep(PRESS_OVER);
+  assert.equal(page.tables.schema[1], 'typed in full');
+  assert.deepEqual(page.shown(), ['schema', 'typed in full', 'changed elsewhere']);
+});
+
+test('typing in a cell goes on when the tab of another table is closed', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('second');
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed');
+  await page.leaveBy(() => page.closeTab('second'), false);
+  page.type(' in full');
+  await page.press('Enter');
+  assert.deepEqual(page.saves, ['first']);
+  assert.equal(page.tables.first[1], 'typed in full');
+});
 
 test('a query result and rows that arrive while a cell is being typed in do not close the cell', async t => {
   const page = await openDatabase(t);

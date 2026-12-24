@@ -2379,7 +2379,7 @@ function displayTableSchema(data, columns, foreignKeys = []) {
   }
 
   const table = createDataTable
-    ? createDataTable(data, columns, "schema", { foreignKeys })
+    ? createDataTable(data, columns, "", { foreignKeys, isSchemaTable: true })
     : "";
   elements.schemaContent.innerHTML = table;
 
@@ -2737,10 +2737,15 @@ function initializeTableEvents(tableWrapper) {
           ),
           10,
         );
-        if (!isNaN(val) && typeof window.updateTablePage === "function") {
+        if (
+          !isNaN(val) &&
+          val !== Number(wrapper.getAttribute("data-current-page")) &&
+          typeof window.updateTablePage === "function"
+        ) {
           window.updateTablePage(wrapper, val);
         } else {
-          // An empty box asks for no page, but rows can have waited for it.
+          // No other page is asked for. Loading this one again would undo the click that
+          // has left the box, so do it only if rows have waited for the box.
           refreshTableAfterEdit(wrapper);
         }
       });

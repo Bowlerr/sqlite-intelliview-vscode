@@ -271,6 +271,11 @@
       openTables = openTables.filter((t) => t.key !== tableKey);
       let newActive = state.activeTable;
       if (state.activeTable === tableKey) {
+        // The press on × does not take the focus, but an open cell is saved when it loses it.
+        const focused = /** @type {HTMLElement | null} */ (
+          document.querySelector("#data-content .data-cell.editing :focus")
+        );
+        focused?.blur();
         newActive =
           openTables.length > 0 ? openTables[openTables.length - 1].key : null;
       }
