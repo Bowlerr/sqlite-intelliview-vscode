@@ -85,6 +85,9 @@ async function openDatabase(t, moreTables = {}) {
     load(lastLoaded.tableName, true, lastLoaded.page);
   };
   win.debug = { debug() {}, info() {}, warn() {}, error() {} };
+  // JSDOM has no layout and no scrolling, so the tests see only which cells the page brings into view.
+  const broughtIntoView = [];
+  win.Element.prototype.scrollIntoView = function () { broughtIntoView.push(this); };
   win.acquireVsCodeApi = () => ({
     getState() {}, setState() {},
     postMessage(message) {
@@ -112,7 +115,7 @@ async function openDatabase(t, moreTables = {}) {
   const find = (selector, key, table) => Array.from(win.document.querySelectorAll(selector)).find(element => element.dataset[key] === table);
   const cellIn = (row, column) => panel.querySelector(`tr[data-row-index="${row - 1}"] td[data-column-name="${column}"]`);
   const page = {
-    tables, saves, extension, panel, connect,
+    tables, saves, extension, panel, connect, broughtIntoView, window: win,
     openFromSidebar: table => find('.table-item', 'table', table).click(),
     openTab: table => find('.table-tab', 'tableKey', table).click(),
     openDataTab: () => win.document.querySelector('.tab[data-tab="data"]').click(),
@@ -988,6 +991,28 @@ test('a cell of a long table that is being saved and the open one after it are b
   assert.deepEqual(page.shown().slice(0, 3), ['long', 'typed second', 'typed first']);
 });
 
+test('a cell keeps the focus when the rows of two open cells change places', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('long');
+  await page.drawnTwice();
+  page.sortByName();
+  await page.doubleClick(1, 0, 'id');
+  page.type('2'); // refused, because row 2 has this key
+  await page.doubleClick(1);
+  page.type('zz'); // now row 1 belongs at the end, but it is not moved while a cell is open
+  await page.doubleClick(100);
+  await sleep(LEFT_CELL_SAVED);
+  page.type('typed ');
+  assert.deepEqual(page.editors(), [[1, '2'], [100, 'typed ']]);
+
+  page.resizeRow();
+  assert.deepEqual(page.editors(), [[100, 'typed '], [1, '2']]);
+  page.type('in full');
+  await page.press('Enter');
+  assert.equal(page.tables.long[100], 'typed in full');
+  assert.deepEqual(page.editors(), [[1, '2']]);
+});
+
 for (const table of ['first', 'long']) {
   test(`refused text in ${table === 'long' ? 'a long' : 'a'} table is still in its cell after a search that hid its row`, async t => {
     const page = await openDatabase(t);
@@ -1000,6 +1025,9 @@ for (const table of ['first', 'long']) {
     assert.deepEqual(page.messages(), ['Failed to update cell: CHECK constraint failed: name']);
     const row = page.panel.querySelector('.data-cell.editing').closest('tr');
     assert.equal(row.style.display, 'none');
+    page.window.confirmRowDeletion(page.panel.querySelector('.enhanced-table-wrapper'), [1]);
+    assert.equal(page.messages().at(-1), 'Finish editing before deleting rows. The search hides the open cell.');
+    assert.equal(row.style.display, 'none', 'or it could be selected and deleted with the rows found');
 
     page.search('');
     assert.deepEqual(page.editors(), [[1, 'refused']]);
@@ -1008,8 +1036,75 @@ for (const table of ['first', 'long']) {
   });
 }
 
-for (const [moment, { ms, saved, open }] of Object.entries({
-  'at once': { ms: 50, saved: 'typed in full', open: [[1, 'typed in full']] },
+for (const [what, act] of Object.entries({
+  'turning the page': page => page.panel.querySelector('[data-action="next"]').click(),
+  'another page size': page => {
+    const select = page.panel.querySelector('.page-size-select');
+    select.value = '50';
+    select.dispatchEvent(new page.window.Event('change', { bubbles: true }));
+  },
+  'deleting a row': page => page.window.confirmRowDeletion(page.panel.querySelector('.enhanced-table-wrapper'), [0]),
+})) {
+  test(`${what} has to wait for a cell with refused text, and shows that cell`, async t => {
+    const page = await openDatabase(t);
+    page.extension.pageSize = 100;
+    page.openFromSidebar('long');
+    await page.drawnTwice();
+    page.extension.refuses = REFUSAL;
+    await page.doubleClick(5);
+    page.type('refused');
+    await page.leaveBy(() => {});
+    assert.deepEqual(page.broughtIntoView, []);
+
+    act(page);
+    assert.match(page.messages().at(-1), /^(Save or cancel|Finish)/);
+    const cell = page.panel.querySelector('.data-cell.editing');
+    assert.equal(page.window.document.activeElement, cell.querySelector('.cell-input'));
+    assert.deepEqual(page.broughtIntoView, [cell]);
+
+    page.extension.refuses = null;
+    page.type(' no more');
+    await page.press('Enter');
+    assert.equal(page.tables.long[5], 'refused no more');
+  });
+
+  test(`${what} right after typing does not stop the text from being saved`, async t => {
+    const page = await openDatabase(t);
+    page.extension.pageSize = 100;
+    page.openFromSidebar('long');
+    await page.drawnTwice();
+    await page.doubleClick(5);
+    page.type('typed in long');
+    await page.leaveBy(() => act(page));
+    assert.equal(page.tables.long[5], 'typed in long');
+    assert.deepEqual(page.editors(), []);
+  });
+}
+
+test('turning the page while a cell is being saved does not lead to another one with refused text', async t => {
+  const page = await openDatabase(t);
+  page.extension.pageSize = 100;
+  page.openFromSidebar('long');
+  await page.drawnTwice();
+  page.extension.refuses = REFUSAL;
+  await page.doubleClick(5);
+  page.type('refused');
+  await page.doubleClick(7);
+  page.type('takes long');
+  Object.assign(page.extension, { refuses: null, waiting: [] });
+  await page.press('Enter');
+
+  page.panel.querySelector('[data-action="next"]').click();
+  assert.equal(page.messages().at(-1), 'Wait for the cell update to finish before changing pages.');
+  assert.deepEqual(page.broughtIntoView, []);
+  page.extension.finish();
+  assert.equal(page.tables.long[7], 'takes long');
+});
+
+// VS Code gives the focus back to the page's window, for example after another window opened, and not to the cell.
+for (const [moment, { ms, saved, open, back = page => page.window.dispatchEvent(new page.window.Event('focus')) }] of Object.entries({
+  'at once': { ms: 50, saved: 'typed in full', open: [[1, 'typed in full']], back: (_page, input) => input.focus() },
+  'at once from VS Code': { ms: 50, saved: 'typed in full', open: [[1, 'typed in full']] },
   'after it was saved': { ms: 200, saved: 'typed ', open: [] },
 })) {
   test(`a cell that gets the focus back ${moment} ${open.length ? 'takes more text' : 'stays closed'}`, async t => {
@@ -1020,7 +1115,7 @@ for (const [moment, { ms, saved, open }] of Object.entries({
     const input = page.panel.querySelector('.data-cell.editing .cell-input');
     input.blur();
     await sleep(ms);
-    input.focus();
+    back(page, input);
     await sleep(200);
     page.type('in full');
     assert.deepEqual(page.editors(), open);

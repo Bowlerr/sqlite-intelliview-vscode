@@ -15,6 +15,7 @@ function fixture(t, rows = [[2, 'Bob'], [1, 'Alice']], options = {}) {
   t.after(() => dom.window.close());
   const win = dom.window;
   win.TextEncoder = TextEncoder;
+  win.Element.prototype.scrollIntoView = () => {}; // JSDOM has no layout
   const messages = [], errors = [], copies = [], exports = [];
   // What is typed in an open cell is reported all the time. cellEditTarget.test.cjs covers that.
   win.vscode = { postMessage: message => message.type === 'openCellChanged' || messages.push(plain(message)) };

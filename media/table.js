@@ -1400,10 +1400,16 @@ function replaceVirtualRows(tbody, html) {
   Array.from(tbody.children).forEach((row) => {
     if (!openRows.has(row.dataset.rowIndex)) row.remove();
   });
-  // Moving an open row would take the focus from its cell, so the others go around it.
+  // Moving an open row would take the focus from its cell, so the others go around it. If open
+  // rows have changed places, those that stand before the one with the focus move behind it.
   let place = tbody.firstElementChild;
   newRows.forEach((newRow) => {
     const openRow = openRows.get(newRow.dataset.rowIndex);
+    while (openRow && openRow !== place && openRow.contains(document.activeElement)) {
+      const later = place;
+      place = later.nextElementSibling;
+      tbody.append(later);
+    }
     if (openRow && openRow === place) place = place.nextElementSibling;
     else tbody.insertBefore(openRow || newRow, place);
   });
@@ -2351,10 +2357,26 @@ function tableNavigationBlockedByEdit(wrapper) {
   if (select) select.value = wrapper.getAttribute("data-page-size") || "100";
   const pageInput = wrapper.querySelector(".page-input");
   if (pageInput) pageInput.value = wrapper.getAttribute("data-current-page") || "1";
-  if (typeof showError === "function") {
-    showError(hasPendingSave ? "Wait for the cell update to finish before changing pages." : "Save or cancel the cell edit before changing pages.");
+  if (hasPendingSave) {
+    if (typeof showError === "function") showError("Wait for the cell update to finish before changing pages.");
+  } else {
+    askToFinishEditing(wrapper, "Save or cancel the cell edit before changing pages.");
   }
   return true;
+}
+
+/**
+ * Say that an open cell has to be saved or cancelled first, and go there. One that has only just lost
+ * the focus is saved by itself.
+ */
+function askToFinishEditing(wrapper, message) {
+  const open = Array.from(wrapper.querySelectorAll(".data-cell.editing:not(.saving):not([data-save-due]) .cell-input"));
+  // A row that a search hides must stay hidden, or it could be selected and deleted with the rows found.
+  const input = open.find((candidate) => candidate.closest("tr").style.display !== "none");
+  if (typeof showError === "function") showError(open.length && !input ? `${message} The search hides the open cell.` : message);
+  if (!input) return;
+  input.focus({ preventScroll: true });
+  showOpenCell(input);
 }
 
 /**
@@ -2608,7 +2630,7 @@ function requestTableSnapshot(wrapper, totalRows, preserveEditing = false) {
 function confirmRowDeletion(wrapper, indices) {
   if (!tableAllowsRowDeletion(wrapper) || wrapper.dataset.deletePending || !indices.length) return;
   if (wrapper.querySelector(".data-cell.editing, .data-cell.saving")) {
-    if (typeof showError === "function") showError("Finish editing before deleting rows.");
+    askToFinishEditing(wrapper, "Finish editing before deleting rows.");
     return;
   }
   const identities = getSelectedRowIdentities(wrapper, indices);

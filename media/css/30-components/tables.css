@@ -307,16 +307,12 @@
      along with them, the table would draw them again, and so on without an end. */
   overflow-anchor: none;
 }
-/* Typing in a cell that was scrolled away brings it back beside the pinned columns, not under them. */
-.table-scroll-container:has(.cell-input:focus) {
-  scroll-padding-left: var(--pinned-columns-width);
-}
-
-/* Typing in a cell that was scrolled away brings it back into view, below the header that
-   covers the top. Only while a cell is open: otherwise, moving the focus from header to
-   header would scroll the table. */
-.table-scroll-container:has(.data-cell.editing) {
+/* Typing in a cell that was scrolled away brings it back into view, below the header and beside the
+   pinned columns, which cover the edges. Only while that cell has the focus: otherwise, moving the
+   focus from header to header would scroll the table. */
+.table-scroll-container:has(.cell-editing-controls:focus-within) {
   scroll-padding-top: 64px;
+  scroll-padding-left: var(--pinned-columns-width);
 }
 
 /* This bar must stay the same height when a row is selected or a control loses focus.

@@ -13,6 +13,7 @@ function fixture(t, options = {}) {
   t.after(() => dom.window.close());
   const win = dom.window;
   win.tables = [];
+  win.Element.prototype.scrollIntoView = () => {}; // JSDOM has no layout
   win.getCurrentTableName = () => 'items';
   const messages = [], persisted = [];
   win.debug = { debug() {}, warn() {}, error() {} };

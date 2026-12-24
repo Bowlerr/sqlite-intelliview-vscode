@@ -154,7 +154,7 @@ test('the editor of a cell stays inside the cell after its column was pinned and
   assert.deepEqual(positions(), new Set(['relative']));
 });
 
-test('typing in a cell that was scrolled away shows the cell beside the pinned columns, not under them', t => {
+test('changing the text of a cell that was scrolled away shows the cell, and not under the header or the pinned columns', t => {
   const { win, wrapper, find, cell } = fixture(t);
   Object.defineProperty(find('th[data-column="0"]'), 'offsetWidth', { value: 150 });
   win.toggleColumnPin(find('table'), 0);
@@ -162,16 +162,28 @@ test('typing in a cell that was scrolled away shows the cell beside the pinned c
 
   const room = Array.from(win.document.styleSheets[0].cssRules).find(rule => rule.style?.getPropertyValue('scroll-padding-left'));
   assert.equal(room.style.getPropertyValue('scroll-padding-left'), 'var(--pinned-columns-width)');
-  assert.equal(find('.table-scroll-container').matches(room.selectorText), false);
+  assert.equal(room.style.getPropertyValue('scroll-padding-top'), '64px');
+  // If there was room while the focus is in the header, the browser would scroll the table on every step from header to header.
+  const makesRoom = () => find('.table-scroll-container').matches(room.selectorText);
   win.startCellEditing(cell(5));
+  assert.equal(makesRoom(), false);
   const input = cell(5).querySelector('.cell-input');
+  cell(5).querySelector('.cell-save-btn').focus();
+  assert.equal(makesRoom(), true);
   input.focus();
-  assert.equal(find('.table-scroll-container').matches(room.selectorText), true);
+  assert.equal(makesRoom(), true);
 
   const shown = [];
   win.Element.prototype.scrollIntoView = function () { shown.push(this); };
   input.dispatchEvent(new win.InputEvent('beforeinput', { bubbles: true }));
-  assert.deepEqual(shown, [cell(5)]);
+  for (const type of ['paste', 'cut']) {
+    input.select();
+    const event = new win.Event(type, { bubbles: true, cancelable: true });
+    event.clipboardData = { getData: () => 'pasted', setData() {} };
+    input.dispatchEvent(event);
+  }
+  assert.equal(input.value, '');
+  assert.deepEqual(shown, [cell(5), cell(5), cell(5)]);
 });
 
 test('a long table does not scroll by itself when its rows are drawn again', t => {

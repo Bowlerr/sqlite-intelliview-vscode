@@ -3054,11 +3054,7 @@ function initializeTableEvents(tableWrapper) {
       markCellEdited(target.closest(".data-cell"));
     });
 
-    // Typing in a cell that was scrolled away brings the caret back into view, but no other part
-    // of the cell, and maybe under a pinned column. So show the cell first.
-    tableWrapper.addEventListener("beforeinput", (e) => {
-      e.target.closest(".data-cell.editing")?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-    });
+    tableWrapper.addEventListener("beforeinput", (e) => showOpenCell(e.target));
 
     // Plain text is the decoded value for other applications. The private format
     // retains exact editor fragments, including selections inside escape sequences.
@@ -3076,6 +3072,7 @@ function initializeTableEvents(tableWrapper) {
       event.clipboardData.setData(editorClipboardType, JSON.stringify({ version: 1, escaped, plain }));
       event.preventDefault();
       if (event.type === "cut" && !target.readOnly && !target.disabled) {
+        showOpenCell(target);
         target.setRangeText("", start, end, "end");
         markCellEdited(target.closest(".data-cell"));
       }
@@ -3097,6 +3094,7 @@ function initializeTableEvents(tableWrapper) {
       } catch (_) {
         // Other applications supply ordinary raw clipboard text.
       }
+      showOpenCell(target);
       target.setRangeText(encoded, target.selectionStart ?? 0, target.selectionEnd ?? 0, "end");
       markCellEdited(target.closest(".data-cell"));
     });
@@ -3130,6 +3128,14 @@ function initializeTableEvents(tableWrapper) {
   // After initializing row/cell events for new rows, ensure resizing is re-initialized
   if (typeof initializeResizing === "function" && tableWrapper) {
   }
+}
+
+/**
+ * Bring an open cell back into view before its text changes. For typed text, a browser shows only
+ * the caret, maybe under a pinned column. For a paste or cut by the page, it does nothing.
+ */
+function showOpenCell(input) {
+  input.closest(".data-cell.editing")?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
 }
 
 /**
@@ -4340,4 +4346,10 @@ if (typeof window !== "undefined") {
   /** @type {any} */ (window).tryInitialConnection = tryInitialConnection;
   /** @type {any} */ (window).handleExecuteQuery = handleExecuteQuery;
   /** @type {any} */ (window).handleExtensionMessage = handleExtensionMessage;
+
+  // After another window or part of VS Code had the focus, VS Code gives it back to the page, but not
+  // to the cell that had it. What the user typed on would be lost.
+  window.addEventListener("focus", () => {
+    document.querySelector(".data-cell.editing[data-save-due] .cell-input")?.focus();
+  });
 }
