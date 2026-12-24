@@ -40,13 +40,7 @@ class DiagramManager {
 
     this.data = data;
 
-    // Cleanup previous diagram
-    if (this.currentDiagram && this.currentDiagram.destroy) {
-      if (window.debug) {
-        window.debug.debug("Destroying previous diagram");
-      }
-      this.currentDiagram.destroy();
-    }
+    this.removeDiagram();
 
     const container = document.getElementById("diagram-container");
     if (!container) {
@@ -200,6 +194,7 @@ class DiagramManager {
     controls.className = "diagram-controls";
 
     const actions = {
+      Refresh: (event) => this.refresh(event),
       "Zoom In": () => this.currentDiagram.zoomIn(),
       "Zoom Out": () => this.currentDiagram.zoomOut(),
       Reset: () => this.currentDiagram.resetZoom(),
@@ -221,6 +216,28 @@ class DiagramManager {
     }
 
     container.prepend(controls);
+
+    // Give the focus back to Refresh, unless the user has gone elsewhere since.
+    if (
+      this.refreshHadFocus &&
+      document.hasFocus() &&
+      document.activeElement === document.body
+    ) {
+      controls.firstElementChild.focus();
+    }
+  }
+
+  // Something else takes the place of the diagram
+  removeDiagram() {
+    this.currentDiagram?.destroy();
+    this.currentDiagram = null;
+  }
+
+  // Read the tables again and draw a new diagram
+  refresh({ currentTarget: button }) {
+    // The bar goes with the diagram, and the keyboard focus with the button.
+    this.refreshHadFocus = button === document.activeElement;
+    requestERDiagram();
   }
 
   showNoTables() {
@@ -309,6 +326,8 @@ function requestERDiagram() {
     window.debug.debug("requestERDiagram function called!");
   }
 
+  diagramManager?.removeDiagram();
+
   // Check connection state first
   const currentState =
     typeof getCurrentState === "function" ? getCurrentState() : {};
@@ -355,16 +374,17 @@ function requestERDiagram() {
   }
 
   if (vscode) {
-    const message = {
-      type: "generateERDiagram",
-      key: window.appState?.encryptionKey || "",
-    };
-
     if (window.debug) {
-      window.debug.debug("Sending message to extension:", message);
-      window.debug.debug("App state:", window.appState);
+      window.debug.debug(
+        "Diagram",
+        "Requesting ER diagram with encryption key:",
+        currentState.encryptionKey ? "[PROVIDED]" : "[EMPTY]"
+      );
     }
-    vscode.postMessage(message);
+    vscode.postMessage({
+      type: "generateERDiagram",
+      key: currentState.encryptionKey || "",
+    });
   } else {
     if (window.debug) {
       window.debug.error("vscode API not available");

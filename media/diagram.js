@@ -855,6 +855,8 @@ class D3ERDiagram {
     if (this.simulation) {
       this.simulation.stop();
     }
+    // The pointer may be on a table
+    d3.selectAll(".diagram-tooltip").remove();
     this.container.html("");
   }
 
