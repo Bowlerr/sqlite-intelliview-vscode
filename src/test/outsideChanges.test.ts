@@ -556,18 +556,8 @@ suite('Changes by another program', function () {
         assert.strictEqual(await program.run('SELECT * FROM people'), 'a@example.com|theirs|11 |theirs|12');
     });
 
-    for (const journal of ['delete', 'wal']) {
-        test(`an edit goes into the file that another program has just put in place of the old one (${journal})`, async function () {
-            if (process.platform === 'win32') {
-                this.skip(); // Windows does not let a program do that while another one has the file open.
-            }
-            const newPath = path.join(folder, 'new.sqlite');
-            for (const [file, visits] of [[databasePath, 0], [newPath, 1]] as const) {
-                const program = new Program(sqlite3, file);
-                await program.run(`PRAGMA journal_mode=${journal}; ${PEOPLE}; ${visits ? 'INSERT INTO visits VALUES (1)' : ''}`);
-                await program.close();
-            }
-            await service.openDatabase(databasePath);
+    for (const [when, onceAtThatMoment] of Object.entries<(newPath: string) => void>({
+        'right before a save': newPath => {
             const takeInOutsideChanges = (service as any).takeInOutsideChanges.bind(service);
             (service as any).takeInOutsideChanges = async (locked: string) => {
                 // The old file is locked at this moment.
@@ -575,9 +565,44 @@ suite('Changes by another program', function () {
                 fs.renameSync(newPath, databasePath);
                 await takeInOutsideChanges(locked);
             };
-            await service.updateCellData('people', person(1), 'name', 'edited', 'one');
-            assert.strictEqual(await start().run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 1 ok');
-        });
+        },
+        'during a save': newPath => {
+            for (const name of ['replacePages', 'copyPages'] as const) {
+                const getStatements = databaseLock[name];
+                databaseLock[name] = (...pages) => {
+                    Object.assign(databaseLock, { replacePages, copyPages });
+                    return [...getStatements(...pages), `.shell mv '${newPath}' '${databasePath}'`];
+                };
+            }
+        },
+        'while it is overwritten': newPath => {
+            databaseLock.replacePages = databaseLock.copyPages = () => ['SELECT * FROM something_missing;'];
+            originalFs.fsyncSync = file => {
+                originalFs.fsyncSync = fsyncSync;
+                fsyncSync(file);
+                fs.renameSync(newPath, databasePath);
+            };
+        }
+    })) {
+        for (const [journal, key] of [['delete'], ['wal'], ['delete', 'secret'], ['wal', 'secret']]) {
+            test(`edits go into the file that another program puts in place of the old one ${when} (${journal}${key ? ', encrypted' : ''})`, async function () {
+                if (process.platform === 'win32' || !canReplacePages(key ? 'sqlcipher' : sqlite3)) {
+                    this.skip(); // Windows does not let a program do that while another one has the file open.
+                }
+                const newPath = path.join(folder, 'new.sqlite');
+                for (const [file, visits] of [[databasePath, 0], [newPath, 1]] as const) {
+                    const program = new Program(key ? 'sqlcipher' : sqlite3, file, key);
+                    await program.run(`PRAGMA journal_mode=${journal}; ${PEOPLE}; ${visits ? 'INSERT INTO visits VALUES (1)' : ''}`);
+                    await program.close();
+                }
+                await service.openDatabase(databasePath, key);
+                onceAtThatMoment(newPath);
+                await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+                assert.ok(!fs.existsSync(newPath), 'the file was replaced');
+                await service.updateCellData('people', person(2), 'name', 'edited too', 'two');
+                assert.strictEqual(await start(key).run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|edited too 3|three 1 ok');
+            });
+        }
     }
 
     test('a row that was deleted is reported as such', async () => {

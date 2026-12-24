@@ -11,6 +11,13 @@ export class FileChangedError extends Error {
     }
 }
 
+/** Another program can put a new file in the place of a database at any time, even of a locked one. What is written to the old file then is lost. */
+export function throwIfReplaced(databasePath: string, ino: number): void {
+    if (fs.statSync(databasePath, { throwIfNoEntry: false })?.ino !== ino) {
+        throw new FileChangedError();
+    }
+}
+
 /** Turns the error of a program that could not use a locked database into one that is worth another try. */
 export function asFileChangedError(error: unknown): unknown {
     return /database is locked/.test(String(error)) ? new FileChangedError() : error;
@@ -51,7 +58,7 @@ export async function canLockFilesBeside(program: string, databasePath: string):
 export interface DatabaseLock {
     /**
      * Runs the statements that replacePages or copyPages has returned. If this fails, nothing has changed, unless the
-     * program ended before it could say that the database is saved.
+     * program ended before it could say that the database is saved, or another program has replaced the file meanwhile.
      * Returns the state of the file, unless another program has changed it again already.
      */
     save(pages: string[]): Promise<string | undefined>;
@@ -93,16 +100,15 @@ export async function lockDatabase(program: string, databasePath: string, key: s
 
     return {
         async save(pages) {
-            if (fs.statSync(databasePath).ino !== ino) {
-                // Another program has put a new file in its place, which is not the locked one.
-                throw new FileChangedError();
-            }
+            throwIfReplaced(databasePath, ino);
             await run([...pages, 'COMMIT;']);
-            // The database is saved, whatever happens now. Without a lock, the state could belong to the next change.
-            return lock().then(
+            // The locked file is saved, whatever happens now. Without a lock, the state could belong to the next change.
+            const state = await lock().then(
                 newVersion => newVersion && newVersion === version ? readDatabaseFileState(databasePath) : undefined,
                 () => undefined
             );
+            throwIfReplaced(databasePath, ino);
+            return state;
         },
         release() {
             return released ??= run(['ROLLBACK;', emptyWal]).then(() => sql.end()).catch(() => undefined);

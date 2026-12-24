@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'util';
 import * as vscode from 'vscode';
 import { randomUUID } from 'crypto';
 import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readSavedFileState } from './databaseFileState';
-import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages } from './databaseLock';
+import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages, throwIfReplaced } from './databaseLock';
 import { replaceFile } from './replaceFile';
 import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing } from './sqlcipher';
 import { hasWalFiles, checkpointWalWithRetry, getWalFilePaths, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
@@ -1657,6 +1657,7 @@ export class DatabaseService {
         const lockForOverwriting = await this.lockFile(databasePath, encryptionKey, true);
         try {
             const newContent = content();
+            const { ino } = fs.statSync(databasePath);
             replaceFile(newContent, databasePath, () => {
                 // In WAL mode there is a -shm file as long as a program has the database open.
                 const isInUse = !lockForOverwriting &&
@@ -1665,7 +1666,9 @@ export class DatabaseService {
                     throw new FileChangedError();
                 }
             });
-            return readSavedFileState(databasePath, newContent);
+            const savedState = readSavedFileState(databasePath, newContent);
+            throwIfReplaced(databasePath, ino);
+            return savedState;
         } finally {
             await lockForOverwriting?.release();
         }
