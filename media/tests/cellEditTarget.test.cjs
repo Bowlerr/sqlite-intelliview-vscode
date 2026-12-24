@@ -113,6 +113,13 @@ async function openDatabase(t) {
       .filter(text => !/^(Database connected|Query executed)/.test(text)),
     /** Rows and texts of the cells that are open for editing. */
     editors: () => Array.from(panel.querySelectorAll('.data-cell.editing'), cell => [Number(cell.closest('tr').dataset.rowIndex) + 1, cell.querySelector('.cell-input').value]),
+    /** A long table draws its rows a second time a few frames after they arrive. That can take a while on a busy computer. */
+    async drawnTwice() {
+      for (let tries = 0; panel.querySelector('[data-viewstate-restoring-scroll]'); tries++) {
+        assert.ok(tries < 1000, 'the table is still not finished');
+        await sleep(10);
+      }
+    },
     /** Click a cell, by default the name in a row. The press takes the focus from the cell that is open. */
     click(row, column = 'name') {
       const cell = cellIn(row, column);
@@ -222,7 +229,7 @@ for (const table of ['first', 'long']) {
     test(`text typed in two cells of ${table === 'long' ? 'a long' : 'a'} table is saved in full when the second is double-clicked ${moment}`, async t => {
       const page = await openDatabase(t);
       page.openFromSidebar(table);
-      await sleep(100); // the rows of a long table are drawn again in the first frames
+      await page.drawnTwice();
       await page.doubleClick(1);
       page.type('typed first');
       if (slow) page.extension.waiting = [];
@@ -244,7 +251,7 @@ for (const table of ['first', 'long']) {
     const page = await openDatabase(t);
     page.extension.trigger = rows => { rows[2] = 'changed by a trigger'; };
     page.openFromSidebar(table);
-    await sleep(100);
+    await page.drawnTwice();
     await page.doubleClick(1);
     page.type('typed first');
     await page.doubleClick(2, 200);
@@ -472,7 +479,7 @@ for (const table of ['first', 'long']) {
     test(`text typed in a cell of ${table === 'long' ? 'a long' : 'a'} table does not replace a newer value written there by ${how}`, async t => {
       const page = await openDatabase(t);
       page.openFromSidebar(table);
-      await sleep(100);
+      await page.drawnTwice();
       await page.doubleClick(1);
       change(page, 'changed elsewhere');
       page.type('typed here');
@@ -484,7 +491,7 @@ for (const table of ['first', 'long']) {
       await page.press('Escape');
       await sleep(PRESS_OVER);
       assert.deepEqual(page.shown().slice(0, 2), [table, 'changed elsewhere']);
-      await sleep(100); // the rows of a long table are drawn again in the first frames
+      await page.drawnTwice();
       await page.doubleClick(1);
       page.type('typed again');
       await page.press('Enter');
