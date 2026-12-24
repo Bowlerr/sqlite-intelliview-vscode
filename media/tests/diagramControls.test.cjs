@@ -448,9 +448,13 @@ test('Refresh reads the tables again and draws a new diagram, fitted like the fi
 });
 
 test('a second answer takes the place of the first', async t => {
-  const { errors, observers, send, pass, shown } = await openDiagram(t);
+  const { win, errors, observers, send, pass, shown } = await openDiagram(t);
+  send(diagram);
+  const { currentDiagram: second } = win.diagramManager;
+  pass(40);
   send(diagram);
   pass(4200);
+  assert.equal(second.svg, null, 'a diagram that is replaced before it is drawn stays undrawn');
   assert.deepEqual(shown(), actions);
   assert.equal(observers.size, 1, 'only the new diagram is watched');
   assert.deepEqual(errors, []);
@@ -475,7 +479,18 @@ test('nothing of the old diagram is left while Refresh waits for the answer', as
 test('the keyboard focus stays on Refresh, unless the user has gone elsewhere', async t => {
   for (const [what, leave, stays] of [
     ['waiting for the diagram', () => {}, true],
+    ['trying again after an error', ({ find, send }) => {
+      send({ type: 'erDiagram', success: false, error: 'no such table' });
+      find('.retry-button').focus();
+      find('.retry-button').click();
+    }, true],
     ['on another tab', ({ find }) => find('.tab[data-tab="schema"]').focus(), false],
+    ['on something that is gone by now', ({ find }) => { const tab = find('.tab[data-tab="schema"]'); tab.focus(); tab.blur(); }, false],
+    ['pressing Generate after there were no tables', ({ find, send }) => {
+      send({ ...diagram, tables: [] });
+      find('#generate-diagram').focus();
+      find('#generate-diagram').click();
+    }, false],
     ['in another part of VS Code', ({ win }) => { win.document.hasFocus = () => false; }, false],
   ]) {
     await t.test(what, async t => {

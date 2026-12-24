@@ -27,6 +27,13 @@ class DiagramManager {
         requestERDiagram();
       });
     }
+
+    // Refresh doesn't get the focus back once the user has gone elsewhere.
+    document.addEventListener("focusin", ({ target }) => {
+      if (!document.getElementById("diagram-container")?.contains(target)) {
+        this.refreshHadFocus = false;
+      }
+    });
   }
 
   render(data) {
@@ -217,12 +224,8 @@ class DiagramManager {
 
     container.prepend(controls);
 
-    // Give the focus back to Refresh, unless the user has gone elsewhere since.
-    if (
-      this.refreshHadFocus &&
-      document.hasFocus() &&
-      document.activeElement === document.body
-    ) {
+    // The user may be in another part of VS Code by now.
+    if (this.refreshHadFocus && document.hasFocus()) {
       controls.firstElementChild.focus();
     }
   }
@@ -241,6 +244,7 @@ class DiagramManager {
   }
 
   showNoTables() {
+    this.refreshHadFocus = false;
     const container = document.getElementById("diagram-container");
     container.innerHTML = `
             <div class="empty-state">
