@@ -3,8 +3,8 @@
   position: fixed;
   top: 10px;
   right: 10px;
-  max-width: 380px;
-  min-width: 280px;
+  max-width: min(380px, 100vw - 20px); /* never wider than a narrow editor */
+  min-width: min(280px, 100vw - 20px);
   padding: 12px 16px;
   border-radius: 8px;
   box-shadow: 0 8px 32px var(--sqlite-shadow-medium);
@@ -17,6 +17,12 @@
   backdrop-filter: blur(8px);
   animation: slideInFromRight 0.3s ease-out;
   padding-right: 44px; /* room for close */
+}
+/* A long name wraps, and a long text scrolls instead of filling the window. */
+.notification-text {
+  max-height: 40vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
 }
 @keyframes slideInFromRight {
   from {

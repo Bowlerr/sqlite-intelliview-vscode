@@ -342,7 +342,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                                     <button id="main-help-btn" class="help-button" title="Keyboard Shortcuts">?</button>
                                 </div>
                             </div>
-                            <div class="database-path">${uri.fsPath}</div>
+                            <div class="database-path">${escapeHtml(uri.fsPath)}</div>
                         </div>
                     </div>
                     
@@ -1292,6 +1292,11 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             }
         }
     }
+}
+
+/** Make text safe to put into the page's HTML. */
+function escapeHtml(text: string): string {
+    return text.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`);
 }
 
 function getNonce() {
