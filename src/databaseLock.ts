@@ -50,7 +50,8 @@ export async function canLockFilesBeside(program: string, databasePath: string):
 /** A database that no other program can change until it is saved or released. */
 export interface DatabaseLock {
     /**
-     * Runs the statements that replacePages or copyPages has returned. If this fails, nothing has changed.
+     * Runs the statements that replacePages or copyPages has returned. If this fails, nothing has changed, unless the
+     * program ended before it could say that the database is saved.
      * Returns the state of the file, unless another program has changed it again already.
      */
     save(pages: string[]): Promise<string | undefined>;

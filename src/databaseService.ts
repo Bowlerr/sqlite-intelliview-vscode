@@ -1059,7 +1059,7 @@ export class DatabaseService {
     }
 
     /** Refuse an edit if the user sees something else than the database holds. */
-    private checkShownValues(tableName: string, identity: RowIdentity, nullableKey: string[], whereClause: string, identityValues: SQLiteValue[], columnName: string, expectedValue: unknown, expectedRow?: unknown[]): void {
+    private checkShownValues(tableName: string, identity: RowIdentity, nullableKey: string[], whereClause: string, identityValues: SQLiteValue[], columnName: string, newValue: unknown, expectedValue: unknown, expectedRow?: unknown[]): void {
         const lookup = this.db.prepare(`SELECT * FROM ${this.quoteIdentifier(tableName)} WHERE ${whereClause}`);
         try {
             lookup.bind(identityValues);
@@ -1101,7 +1101,9 @@ export class DatabaseService {
                     );
                 }
             }
-            if (!isCellShown) {
+            // The cell can already hold the new value, for example because the first try was saved, but the program ended before it could say so.
+            const isAlreadySaved = ['string', 'number'].includes(typeof row[edited]) && String(row[edited]) === String(newValue);
+            if (!isCellShown && !isAlreadySaved) {
                 throw new OutdatedCellError(`This cell was changed to ${describeValue(row[edited], isLargeInteger(edited))} meanwhile.`,
                     row[edited], isLargeInteger(edited));
             }
@@ -1143,7 +1145,7 @@ export class DatabaseService {
         const identityValues = this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value)));
         const parameters = [processedValue, ...identityValues];
         if (expectedValue !== undefined) {
-            this.checkShownValues(tableName, identity, definition.nullableKey ?? [], whereClause, identityValues, columnName, expectedValue, expectedRow);
+            this.checkShownValues(tableName, identity, definition.nullableKey ?? [], whereClause, identityValues, columnName, newValue, expectedValue, expectedRow);
         }
         let stmt: any = null;
         let transactionOpen = false;
@@ -1359,6 +1361,10 @@ export class DatabaseService {
                 this.db.run('BEGIN IMMEDIATE TRANSACTION');
                 transactionOpen = true;
                 lookupStatement = this.db.prepare(lookup);
+                // The first try can have deleted them, although the program ended before it could say so.
+                if (!parameters.some(values => { lookupStatement.bind(values); return lookupStatement.step(); })) {
+                    throw new OutdatedRowError(`The selected row${identities.length === 1 ? ' no longer exists' : 's no longer exist'}. The table shows the current rows.`);
+                }
                 const storedIdentities = new Set<string>();
                 // Validate the whole selection before triggers can remove or
                 // create later targets. Canonical stored keys also detect

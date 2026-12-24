@@ -291,6 +291,28 @@ suite('Changes by another program', function () {
                 assert.strictEqual(await read(), '0 ok');
             });
 
+            test('what was saved is not called refused if the program ended before it could say so', async function () {
+                if (!canReplacePages(key ? 'sqlcipher' : sqlite3)) {
+                    this.skip(); // The extension overwrites the file itself then.
+                }
+                const endAfterSaving = () => {
+                    for (const name of ['replacePages', 'copyPages'] as const) {
+                        const getStatements = databaseLock[name];
+                        databaseLock[name] = (...pages) => {
+                            Object.assign(databaseLock, { replacePages, copyPages });
+                            return [...getStatements(...pages), 'COMMIT;', '.quit'];
+                        };
+                    }
+                };
+                endAfterSaving();
+                await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+                assert.strictEqual(await read(), '1|edited 2|two 3|three 0 ok');
+                endAfterSaving();
+                await assert.rejects(service.deleteRows('people', [person(1), person(2)], [[1, 'edited'], [2, 'two']]), (error: Error) =>
+                    error.message === 'The selected rows no longer exist. The table shows the current rows.');
+                assert.strictEqual(await read(), '3|three 0 ok');
+            });
+
             test('a program that writes while an edit is being saved either has to wait or is heard', async () => {
                 let answer: string | undefined;
                 beforeSaving(async () => { answer = await program.run('INSERT INTO visits VALUES (1)'); });
