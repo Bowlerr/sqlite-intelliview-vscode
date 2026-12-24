@@ -132,8 +132,8 @@ export class DatabaseService {
     /** Counts how often the database was closed, so that an opening notices when it has been overtaken. */
     private closings = 0;
     private editQueue: Promise<void> = Promise.resolve();
-    /** The new keys of rows whose key was changed here. An edit that was asked for before that still names the old one. */
-    private changedKeys: Map<string, RowIdentity> = new Map();
+    /** Where rows are whose key was changed here, by their earlier keys. An edit that was asked for before that still names such a key. */
+    private changedKeys: Map<string, string> = new Map();
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
     constructor(private readonly readRowLimit: RowLimitReader = (setting, defaultValue) =>
@@ -869,6 +869,23 @@ export class DatabaseService {
         return this.enqueueEdit(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue));
     }
 
+    /** Call this when a row was changed, with the key that it has now, or when it was deleted. */
+    private noteChangedKey(tableName: string, identity: RowIdentity, newIdentity?: RowIdentity): void {
+        const key = JSON.stringify([tableName, identity]);
+        const newKey = newIdentity && JSON.stringify([tableName, newIdentity]);
+        for (const [earlierKey, currentKey] of this.changedKeys) {
+            if (currentKey === key && newKey) {
+                this.changedKeys.set(earlierKey, newKey);
+            } else if (currentKey === key || currentKey === newKey) {
+                this.changedKeys.delete(earlierKey); // this row is gone, or another one has taken its key
+            }
+        }
+        if (newKey) {
+            this.changedKeys.set(key, newKey);
+            this.changedKeys.delete(newKey);
+        }
+    }
+
     private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown): Promise<CellUpdateResult> {
         if (!this.db) {
             throw new Error('Database not opened');
@@ -915,9 +932,9 @@ export class DatabaseService {
             } finally {
                 lookup.free();
             }
-            const newIdentity = rowExists ? undefined : this.changedKeys.get(JSON.stringify([tableName, identity]));
-            if (newIdentity) {
-                return this.updateCellDataSerialized(tableName, newIdentity, columnName, newValue, expectedValue);
+            const newKey = rowExists ? undefined : this.changedKeys.get(JSON.stringify([tableName, identity]));
+            if (newKey) {
+                return this.updateCellDataSerialized(tableName, JSON.parse(newKey)[1], columnName, newValue, expectedValue);
             }
         }
         let stmt: any = null;
@@ -979,10 +996,7 @@ export class DatabaseService {
             if (this.currentDatabasePath) {
                 markInternalUpdate(this.currentDatabasePath);
             }
-            if (JSON.stringify(nextIdentity) !== JSON.stringify(identity)) {
-                this.changedKeys.set(JSON.stringify([tableName, identity]), nextIdentity);
-                this.changedKeys.delete(JSON.stringify([tableName, nextIdentity]));
-            }
+            this.noteChangedKey(tableName, identity, nextIdentity);
 
             return {
                 changes,
@@ -1221,6 +1235,7 @@ export class DatabaseService {
             if (this.currentDatabasePath) {
                 markInternalUpdate(this.currentDatabasePath);
             }
+            identities.forEach(identity => this.noteChangedKey(tableName, identity));
             return parameters.length;
         });
     }

@@ -40,7 +40,7 @@
 - Next and the other page buttons, and the page size, now work with one click while you are typing in a cell. The cell is saved first. Before, the first click only brought up a message.
 - Escape no longer closes a cell that is already being saved, because the save can't be stopped any more. Before, your next change to that cell was refused as if another program had changed it.
 - Enter and Escape no longer end an edit while you are composing Japanese or Chinese text. Before, Enter saved the cell too early and Escape threw the text away.
-- An edit that is still being saved when you close or reload its database is now saved completely.
+- If you close or reload a database while an edit or a deletion is still being saved, it is now completed.
 - Double-clicking a cell now opens that cell even if you pause between the two clicks while a cell in a row with several lines is open. Before, the first click changed the height of that row and moved the rows below it, so the second click landed on a different row.
 - Selected rows now stay selected when the rows are read again after a save or a change by another program, also while a search is active, unless a row itself has changed. Double-clicking a word, or dragging the mouse out of an open cell, no longer leaves its row selected.
 - A long table no longer turns blank further down after you made its first row higher, and no longer keeps redrawing itself at its end if its rows have different heights.
