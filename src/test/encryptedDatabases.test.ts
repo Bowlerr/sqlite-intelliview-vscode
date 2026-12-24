@@ -207,19 +207,22 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         assert.strictEqual(program.runs, 1);
     });
 
-    test('looks again whether the key is needed after writing back the changes that wait in the -wal file', async () => {
+    test('starts again if the file is replaced by one of the other kind while its -wal file is written back', async () => {
         const plain = await createPlainDatabase();
         for (const [content, laterContent] of [[plain, template], [template, plain]]) {
             fs.writeFileSync(databasePath, content);
             fs.writeFileSync(`${databasePath}-wal`, 'changes');
-            (service as any).debugLog = (_: string, message: string) => {
-                if (message.startsWith('WAL files detected')) {
-                    fs.rmSync(`${databasePath}-wal`);
+            let checkpoints = 0;
+            const log = (_: string, message: string) => {
+                if (/^(WAL checkpoint completed|Could not checkpoint)/.test(message) && ++checkpoints === 1) {
                     fs.writeFileSync(databasePath, laterContent);
+                    fs.writeFileSync(`${databasePath}-wal`, 'changes of the new file');
                 }
             };
+            Object.assign(service, { debugLog: log, debugWarn: log });
             await service.openDatabase(databasePath, KEY);
             assert.strictEqual(service.isEncrypted, laterContent === template);
+            assert.strictEqual(checkpoints, 2);
         }
     });
 
@@ -569,17 +572,28 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             editor.close();
         });
 
-        test('says that a database was decrypted while the page asked for its key', async () => {
-            // An encrypted file, unlike that of the stand-in, does not begin with text.
-            fs.writeFileSync(databasePath, Buffer.alloc(4096, 7));
+        test('says once that a database is not encrypted if the page sends a key', async () => {
             const editor = await openEditor();
             editor.send({ type: 'requestDatabaseInfo', key: '' });
             await editor.waitFor('error');
-            assert.match(editor.received('error')[0].message, /appears to be encrypted/);
+            // While the page asks for the key, another program decrypts the file.
             fs.writeFileSync(databasePath, await createPlainDatabase());
             editor.send({ type: 'requestDatabaseInfo' });
+            editor.showPeople();
+            await Promise.all(['databaseInfo', 'tableData'].map(type => editor.waitFor(type)));
+            assert.deepStrictEqual(shownWarnings, ['people.db is not encrypted. Edits are saved unencrypted.']);
+            editor.close();
+        });
+
+        test('says nothing about encryption if something else than a database is replaced by one', async () => {
+            fs.writeFileSync(databasePath, 'version https://git-lfs.github.com/spec/v1\n');
+            const editor = await openEditor();
+            editor.send({ type: 'requestDatabaseInfo', key: '' });
+            await editor.waitFor('error');
+            fs.writeFileSync(databasePath, await createPlainDatabase());
+            editor.send({ type: 'requestDatabaseInfo', key: '' });
             await editor.waitFor('databaseInfo');
-            assert.deepStrictEqual(shownWarnings, ['people.db is no longer encrypted. Edits are saved unencrypted.']);
+            assert.deepStrictEqual(shownWarnings, []);
             editor.close();
         });
 
@@ -609,6 +623,16 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             await editor.waitFor('cellUpdateSuccess');
             assert.strictEqual(fs.readFileSync(databasePath).toString('latin1', 0, 15), 'SQLite format 3');
             assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Eve', 'Cleo']);
+            editor.close();
+        });
+
+        test('says only in one message that the command opened an unencrypted database', async () => {
+            fs.writeFileSync(databasePath, await createPlainDatabase());
+            const { provider, connect, shownMessages } = activateExtension();
+            const editor = await openEditor(provider);
+            await connect();
+            assert.strictEqual(shownMessages.pop(), 'This database is not encrypted, so it was opened without the key.');
+            assert.deepStrictEqual(shownWarnings, []);
             editor.close();
         });
 

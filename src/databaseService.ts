@@ -446,8 +446,12 @@ export class DatabaseService {
             // Taken before reading, so that a change made while reading counts as new.
             this.lastFileState = readDatabaseFileState(databasePath);
 
+            if (neededKey() !== encryptionKey) {
+                // The file was replaced meanwhile. The new one may have a -wal file of its own, which needs the other program.
+                await this.readDatabase(databasePath, enteredKey);
+                return;
+            }
             // If encryption key is provided, try to decrypt the database
-            encryptionKey = neededKey();
             if (encryptionKey) {
                 ({ data: dataToLoad, settings: encryptedFileSettings } = await this.decryptDatabase(databasePath, encryptionKey));
             } else {

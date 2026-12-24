@@ -25,8 +25,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     private activeConnections: Map<string, DatabaseService> = new Map();
     /** The keys of open files. The page leaves the key out of some requests, which can come while there is no connection. */
     private encryptionKeys: Map<string, string> = new Map();
-    /** Databases that were encrypted when an editor last opened them, or tried to. They stay here after it was closed. */
-    private encryptedDatabases: Set<string> = new Set();
+    /** What the user knows about the encryption of a database, or takes for granted because the page sent a key */
+    private knownEncryption: Map<string, 'encrypted' | 'key sent' | 'unencrypted'> = new Map();
     /** Connections that are still being opened, with the same keys as activeConnections */
     private openings: Map<string, { dbService: DatabaseService; connection: Promise<DatabaseService> }> = new Map();
     /** Databases whose files were touched while they were being opened */
@@ -226,7 +226,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             }
 
             this.debugLog('onDidReceiveMessage', `Received message type: ${e.type}`);
-            
+            if ('key' in e && e.key && !this.knownEncryption.has(document.uri.fsPath)) {
+                this.knownEncryption.set(document.uri.fsPath, 'key sent');
+            }
+
             switch (e.type) {
                 case 'requestDatabaseInfo':
                     this.handleDatabaseInfoRequest(webviewPanel, document.uri.fsPath, e.key);
@@ -1164,18 +1167,15 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
     // Connection management methods
     private async getOrCreateConnection(databasePath: string, key?: string): Promise<DatabaseService> {
-        const connection = await this.findOrOpenConnection(databasePath, key).catch(error => {
-            if (String(error).includes('Database appears to be encrypted')) {
-                this.encryptedDatabases.add(databasePath);
-            }
-            throw error;
-        });
+        const connection = await this.findOrOpenConnection(databasePath, key);
+        const known = this.knownEncryption.get(databasePath);
         if (connection.isEncrypted) {
-            this.encryptedDatabases.add(databasePath);
-        } else if (connection.isEncrypted === false && this.encryptedDatabases.delete(databasePath)) {
+            this.knownEncryption.set(databasePath, 'encrypted');
+        } else if (connection.isEncrypted === false && known && known !== 'unencrypted') {
+            this.knownEncryption.set(databasePath, 'unencrypted');
             // The editor goes on without the key, so nothing else would tell.
             void vscode.window.showWarningMessage(plainText(
-                `${path.basename(databasePath)} is no longer encrypted. Edits are saved unencrypted.`
+                `${path.basename(databasePath)} is ${known === 'encrypted' ? 'no longer' : 'not'} encrypted. Edits are saved unencrypted.`
             ));
         }
         return connection;
