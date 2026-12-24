@@ -312,6 +312,10 @@
    focus from header to header would scroll the table. */
 .table-scroll-container:has(.cell-editing-controls:focus-within) {
   scroll-padding-top: 64px;
+}
+/* Pinned columns cover only the columns after them. A pinned cell itself never moves sideways, so
+   there the browser would scroll the table on and on. */
+.table-scroll-container:has(td.pinned ~ td:not(.pinned) .cell-editing-controls:focus-within) {
   scroll-padding-left: var(--pinned-columns-width);
 }
 
@@ -908,22 +912,7 @@
   /* Add more resets if future pinned styles are added */
 }
 .data-table td.unpinned {
-  left: auto !important;
-  z-index: 10 !important;
-  box-shadow: none !important;
-  color: var(--vscode-foreground) !important;
-  background: var(--sqlite-table-row-background) !important;
-  background-color: var(--sqlite-table-row-background) !important;
-  /* Remove any transform or pinned-specific styles */
-  transform: none !important;
-  will-change: auto !important;
-  overflow: visible;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  min-height: 100%;
-  display: table-cell;
-  vertical-align: middle;
-  /* Add more resets if future pinned styles are added */
+  left: auto !important; /* the place it had while it was pinned stays in its style attribute */
 }
 
 /* ===== COLUMN RESIZE HANDLES & FEEDBACK ===== */

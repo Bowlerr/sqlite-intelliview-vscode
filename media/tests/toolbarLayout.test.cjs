@@ -160,19 +160,8 @@ test('changing the text of a cell that was scrolled away shows the cell, and not
   win.toggleColumnPin(find('table'), 0);
   assert.equal(wrapper.style.getPropertyValue('--pinned-columns-width'), '150px');
 
-  const room = Array.from(win.document.styleSheets[0].cssRules).find(rule => rule.style?.getPropertyValue('scroll-padding-left'));
-  assert.equal(room.style.getPropertyValue('scroll-padding-left'), 'var(--pinned-columns-width)');
-  assert.equal(room.style.getPropertyValue('scroll-padding-top'), '64px');
-  // If there was room while the focus is in the header, the browser would scroll the table on every step from header to header.
-  const makesRoom = () => find('.table-scroll-container').matches(room.selectorText);
-  win.startCellEditing(cell(5));
-  assert.equal(makesRoom(), false);
   const input = cell(5).querySelector('.cell-input');
-  cell(5).querySelector('.cell-save-btn').focus();
-  assert.equal(makesRoom(), true);
-  input.focus();
-  assert.equal(makesRoom(), true);
-
+  win.startCellEditing(cell(5));
   const shown = [];
   win.Element.prototype.scrollIntoView = function () { shown.push(this); };
   input.dispatchEvent(new win.InputEvent('beforeinput', { bubbles: true }));
@@ -184,6 +173,43 @@ test('changing the text of a cell that was scrolled away shows the cell, and not
   }
   assert.equal(input.value, '');
   assert.deepEqual(shown, [cell(5), cell(5), cell(5)]);
+});
+
+// A browser keeps this much free at the edges of the table when it brings something into view.
+const LEFT = 'var(--pinned-columns-width)';
+for (const [what, { pinned, column, left }] of Object.entries({
+  'after a pinned column': { pinned: 0, column: 1, left: [LEFT] },
+  // Such a cell does not move sideways with the table. The browser would scroll on and on, with every letter typed.
+  'of a pinned column itself': { pinned: 1, column: 1, left: [] },
+  'before a pinned column, which can never cover it': { pinned: 1, column: 0, left: [] },
+})) {
+  test(`the table makes room for the header, and at the left only for what covers a cell ${what}`, t => {
+    const { win, find } = fixture(t);
+    win.toggleColumnPin(find('table'), pinned);
+    const room = side => Array.from(win.document.styleSheets[0].cssRules)
+      .filter(rule => rule.style?.getPropertyValue(`scroll-padding-${side}`) && find('.table-scroll-container').matches(rule.selectorText))
+      .map(rule => rule.style.getPropertyValue(`scroll-padding-${side}`));
+    const cell = find(`tr[data-row-index="4"] td[data-column="${column}"]`);
+    // If there was room while the focus is in the header, the browser would scroll the table on every step from header to header.
+    win.startCellEditing(cell);
+    assert.deepEqual([room('top'), room('left')], [[], []]);
+    for (const part of ['.cell-save-btn', '.cell-input']) {
+      cell.querySelector(part).focus();
+      assert.deepEqual([room('top'), room('left')], [['64px'], left], part);
+    }
+  });
+}
+
+test('the strip that resizes a row lies above the cells of a column that was pinned and unpinned', t => {
+  const { win, find, cell } = fixture(t);
+  const rules = Array.from(win.document.styleSheets[0].cssRules).filter(rule => rule.style?.getPropertyValue('z-index'));
+  const layer = rule => Number(rule.style.getPropertyValue('z-index'));
+  const strip = layer(rules.find(rule => rule.selectorText === '.data-table tr::after'));
+  const above = () => rules.filter(rule => !rule.selectorText.includes('::') && cell(5).matches(rule.selectorText)).map(layer).filter(z => z >= strip);
+  win.toggleColumnPin(find('table'), 1);
+  assert.equal(above().length, 1, 'a pinned cell has to cover the others');
+  win.toggleColumnPin(find('table'), 1);
+  assert.deepEqual(above(), []);
 });
 
 test('a long table does not scroll by itself when its rows are drawn again', t => {
