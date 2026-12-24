@@ -942,6 +942,26 @@ for (const [what, ms] of [['its rows', 100], ['a message that it is loading', 40
   });
 }
 
+test('refused text is still there in a cell that was opened just before another table with refused text came back', async t => {
+  const page = await openDatabase(t);
+  page.extension.refuses = REFUSAL;
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('refused in first');
+  await page.leaveBy(() => page.openFromSidebar('second'));
+  page.extension.waiting = [];
+  page.openTab('first');
+  // Without a pause, as the page soon says that it is loading, in the place of this table.
+  page.panel.querySelector('tr[data-row-index="1"] [data-column-name="name"]').dispatchEvent(new page.window.MouseEvent('dblclick', { bubbles: true }));
+  page.goToText().select();
+  page.type('refused in second');
+  page.extension.finish();
+  assert.deepEqual([page.shown()[0], ...page.editors()], ['first', [1, 'refused in first']]);
+  assert.deepEqual(knownTexts(page), [[1, 'name', 'refused in first'], [2, 'name', 'refused in second']]);
+  page.openTab('second');
+  assert.deepEqual([page.shown()[0], ...page.editors()], ['second', [2, 'refused in second']]);
+});
+
 for (const isRefused of [false, true]) for (const [when, savedLate] of [['was left', false], ['was opened again', true]]) {
   test(`a table shows ${isRefused ? 'the refused text' : 'its current rows'} if its cell was still being saved when it ${when}`, async t => {
     const page = await openDatabase(t);
@@ -1067,6 +1087,18 @@ for (const table of ['first', 'long']) {
     assert.deepEqual(selected(), [1, 3]);
   });
 }
+
+test('a row with a blob stays selected when it is read again, but not if the blob has changed without changing its size', async t => {
+  const blob = (...bytes) => new Uint8Array(bytes);
+  const page = await openDatabase(t, { blobs: { 1: blob(1, 2, 3), 2: blob(4, 5, 6), 3: blob(7, 8, 9) } });
+  page.openFromSidebar('blobs');
+  page.panel.querySelectorAll('.row-select-checkbox').forEach(box => box.click());
+  const selected = () => Array.from(page.panel.querySelectorAll('.row-select-checkbox:checked'), box => Number(box.closest('tr').dataset.rowIndex) + 1);
+  assert.deepEqual(selected(), [1, 2, 3]);
+  page.tables.blobs[1] = blob(1, 2, 3);
+  page.extension.changeFile('blobs', 2, blob(4, 5, 7));
+  assert.deepEqual(selected(), [1, 3]);
+});
 
 test('a saved row keeps its height until the rows are read again, so that a double-click opens the row it is aimed at', async t => {
   const page = await openDatabase(t);
@@ -1439,6 +1471,47 @@ test('a page number that is left with a double-click does not move the row away 
   assert.deepEqual(page.broughtIntoView, [page.window.document.activeElement.closest('.data-cell')]);
   assert.equal(page.window.document.activeElement.value, 'long 8');
 });
+
+for (const [what, { act, opens }] of Object.entries({
+  'the last page if that is asked for next': { act: page => page.panel.querySelector('[data-action="last"]').click(), opens: 'long 201' },
+  'the first page if the name of the table is clicked next': { act: page => page.openFromSidebar('long'), opens: 'long 1' },
+})) {
+  test(`a page number that is left with a click on a cell does not replace ${what}`, async t => {
+    const page = await openDatabase(t);
+    page.extension.pageSize = 100;
+    page.openFromSidebar('long');
+    await page.drawnTwice();
+    const box = page.panel.querySelector('.page-input');
+    box.focus();
+    box.value = '2';
+    page.panel.querySelector('tr[data-row-index="7"] [data-column-name="name"]').focus(); // the press gives the focus to the cell
+    act(page);
+    await sleep(PRESS_OVER);
+    await page.drawnTwice();
+    assert.equal(page.shown()[1], opens);
+  });
+}
+
+for (const [what, { act, opens }] of Object.entries({
+  'another page that is asked for as soon as the cell is saved': { act: page => { page.extension.finish(); page.panel.querySelector('[data-action="last"]').click(); }, opens: 'long 201' },
+  'the first page, which a click on the name of the table opens': { act: page => { page.openFromSidebar('long'); page.extension.finish(); }, opens: 'long 1' },
+})) {
+  test(`a page that waits for a cell to be saved does not replace ${what}`, async t => {
+    const page = await openDatabase(t);
+    page.extension.pageSize = 100;
+    page.openFromSidebar('long');
+    await page.drawnTwice();
+    await page.doubleClick(5);
+    page.type('typed');
+    page.extension.waiting = [];
+    await page.leaveBy(() => page.panel.querySelector('[data-action="next"]').click());
+    act(page);
+    await sleep(LEFT_CELL_SAVED);
+    await page.drawnTwice();
+    assert.equal(page.tables.long[5], 'typed');
+    assert.equal(page.shown()[1], opens);
+  });
+}
 
 for (const [how, askForLastPage] of Object.entries({
   'a click': page => page.panel.querySelector('[data-action="last"]').click(),

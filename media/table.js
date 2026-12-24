@@ -2344,11 +2344,12 @@ function belongsToOpenTable(wrapper) {
   return !openTable || openTable === wrapper.dataset.table;
 }
 
-/** The page, or page size, that waits until a cell is saved. */
+/** The page, or page size, that waits until a cell is saved, or for the second click of a double-click. */
 let waitingNavigation;
 
 /** Navigation must not invalidate the identity needed by a delayed blur save. */
 function tableNavigationBlockedByEdit(wrapper, tryAgain) {
+  clearTimeout(waitingNavigation); // the last page that was asked for opens, also if it does not have to wait
   const tableId = wrapper.getAttribute("data-table-id");
   const pendingEdits = window.__pendingCellEdits;
   const hasPendingSave = pendingEdits instanceof Map && Array.from(pendingEdits.values())
@@ -2362,7 +2363,6 @@ function tableNavigationBlockedByEdit(wrapper, tryAgain) {
   if (pageInput !== document.activeElement) resetPageInput();
   if (tryAgain && !openCellInputs(wrapper).length) {
     // The click has also left the cell, so it is saved by itself. If that is refused, the next try says so.
-    clearTimeout(waitingNavigation);
     waitingNavigation = setTimeout(() => {
       // The rows have been read again after the save.
       const shown = Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
@@ -2532,21 +2532,30 @@ function clearSelection(wrapper) {
   updateSelectedUI(wrapper);
 }
 
+/** The table only shows the size of a blob, so the user can't see that its bytes have changed. */
+function isSameValue(a, b) {
+  if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) return JSON.stringify(a) === JSON.stringify(b);
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index++) { // much faster than every()
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
+
 /** Select the rows that were selected in the table that this one replaces, unless they have changed. */
 function keepRowSelection(wrapper, replacedWrapper) {
   const selection = getSelectionStore(replacedWrapper);
   const before = getTableSnapshot(replacedWrapper);
   const now = getTableSnapshot(wrapper);
   if (!selection.size || !before?.rowIdentities || !now?.rowIdentities) return;
-  // Of a blob, the table only shows the size. Comparing the whole of it can take long.
-  const textOf = row => JSON.stringify(row, (_, value) => ArrayBuffer.isView(value) ? value.length : value);
   // The rows of a view have no identity. They can only be exported, so one that shows the same in the same place will do.
   const keyOf = (snapshot, index) => JSON.stringify(snapshot.rowIdentities[index] ?? snapshot.startIndex + index);
   const selectedRows = new Map(Array.from(selection, index => index - before.startIndex)
-    .map(index => [keyOf(before, index), textOf(before.pageData[index])]));
+    .map(index => [keyOf(before, index), before.pageData[index]]));
   now.rowIdentities.forEach((_, index) => {
     const row = selectedRows.get(keyOf(now, index));
-    if (row && row === textOf(now.pageData[index])) {
+    const other = now.pageData[index];
+    if (row && row.length === other?.length && row.every((value, column) => isSameValue(value, other[column]))) {
       getSelectionStore(wrapper).add(now.startIndex + index);
     }
   });

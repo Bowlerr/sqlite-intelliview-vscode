@@ -1311,6 +1311,7 @@ function handleTableData(message) {
     const left = tablesLeftWithOpenCell.get(message.tableName);
     tablesLeftWithOpenCell.delete(message.tableName);
     if (left && !left.isConnected) {
+      rememberOpenCells(getRenderedDataTableWrapper());
       getAllDOMElements().dataContent.replaceChildren(left);
       restoreScrollPosition(left);
       const [input] = openCellInputs(left);
@@ -2890,7 +2891,8 @@ function initializeTableEvents(tableWrapper) {
           // The click that has left the box gives the focus to its target first. If that is a cell,
           // it can be the first of a double-click, and its row must stay under the mouse.
           const toCell = e.relatedTarget?.closest(".data-cell");
-          setTimeout(() => window.updateTablePage(wrapper, val), toCell ? DOUBLE_CLICK_MS : 0);
+          clearTimeout(waitingNavigation);
+          waitingNavigation = setTimeout(() => window.updateTablePage(wrapper, val), toCell ? DOUBLE_CLICK_MS : 0);
         } else {
           // No other page is asked for. Loading this one again would undo the click that
           // has left the box, so do it only if rows have waited for the box.

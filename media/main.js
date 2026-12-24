@@ -235,6 +235,7 @@
           : vs.pageSize || 100;
 
         if (hasExplicitPaging) {
+          clearTimeout(waitingNavigation); // this page was asked for later than the one that waits
           tabObj.viewState = {
             ...(tabObj.viewState || {}),
             page: desiredPage,
