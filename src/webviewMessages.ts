@@ -16,6 +16,8 @@ export interface WebviewSettingsPayload {
 export interface RequestDatabaseInfoMessage {
     type: 'requestDatabaseInfo';
     key?: string;
+    /** The first message of a page. VS Code loads it anew when its editor moves to another window. */
+    pageLoaded?: boolean;
 }
 
 export interface ReloadDatabaseMessage {
@@ -57,13 +59,16 @@ export interface UpdateCellDataMessage {
     key?: string;
 }
 
-/** What is typed in an open cell and not saved yet. Without an edit, there is no such text any more. */
-export interface OpenCellMessage {
-    type: 'openCellChanged';
-    edit?: Omit<UpdateCellDataMessage, 'type' | 'requestId'> & {
-        /** Why the text can't be saved */
-        error?: string;
-    };
+/** What is typed in an open cell. */
+export interface OpenCellEdit extends Omit<UpdateCellDataMessage, 'type' | 'requestId'> {
+    /** Why the text can't be saved */
+    error?: string;
+}
+
+/** Everything that is typed in the open cells of a page, except what it has just sent to be saved. */
+export interface OpenCellsMessage {
+    type: 'openCellsChanged';
+    edits: OpenCellEdit[];
 }
 
 export interface DeleteRowMessage {
@@ -101,7 +106,7 @@ export type WebviewToExtensionMessage =
     | GetTableSchemaMessage
     | GetTableDataMessage
     | UpdateCellDataMessage
-    | OpenCellMessage
+    | OpenCellsMessage
     | DeleteRowMessage
     | DeleteRowsMessage
     | GenerateERDiagramMessage
@@ -272,7 +277,7 @@ const WEBVIEW_TO_EXTENSION_TYPES = new Set<WebviewToExtensionMessage['type']>([
     'getTableSchema',
     'getTableData',
     'updateCellData',
-    'openCellChanged',
+    'openCellsChanged',
     'deleteRow',
     'deleteRows',
     'generateERDiagram',
@@ -354,11 +359,11 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 (value.expectedValue === undefined || isSQLiteValue(value.expectedValue)) &&
                 isOptionalString(value.key)
             );
-        case 'openCellChanged':
-            return value.edit === undefined || (
-                isRecord(value.edit) &&
-                isOptionalString(value.edit.error) &&
-                isWebviewToExtensionMessage({ ...value.edit, type: 'updateCellData', requestId: '' })
+        case 'openCellsChanged':
+            return Array.isArray(value.edits) && value.edits.every(edit =>
+                isRecord(edit) &&
+                isOptionalString(edit.error) &&
+                isWebviewToExtensionMessage({ ...edit, type: 'updateCellData', requestId: '' })
             );
         case 'deleteRow':
             return isString(value.tableName) && hasDefinedProperty(value, 'rowId') && isOptionalString(value.key);

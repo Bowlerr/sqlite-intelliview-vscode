@@ -13,7 +13,7 @@ function setupCell(value) {
   win.tables = [];
   win.getCurrentState = () => ({ selectedTable: 'notes', encryptionKey: '' });
   // What is typed in an open cell is reported all the time. cellEditTarget.test.cjs covers that.
-  win.vscode = { postMessage: (message) => message.type === 'openCellChanged' || messages.push(message) };
+  win.vscode = { postMessage: (message) => message.type === 'openCellsChanged' || messages.push(message) };
   win.showError = (message) => errors.push(message);
   win.showSuccess = () => {};
   for (const name of ['utils.js', 'table.js', 'events.js']) {

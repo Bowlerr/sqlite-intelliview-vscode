@@ -69,7 +69,8 @@ export async function encryptDatabase(
     await inPrivateFolder(async folder => {
         const plainPath = path.join(folder, 'decrypted.db');
         const encryptedPath = path.join(folder, 'encrypted.db');
-        fs.writeFileSync(plainPath, data, { mode: 0o600 });
+        // A large file can take seconds. Waiting for it would hold up finishSqlCipherWork.
+        await fs.promises.writeFile(plainPath, data, { mode: 0o600 });
         await runSqlCipher(plainPath, [
             `ATTACH DATABASE ${quoteText(encryptedPath)} AS encrypted KEY ${quoteText(encryptionKey)};`,
             ...(settings.salt ? [`PRAGMA encrypted.cipher_salt = "x'${settings.salt}'";`] : []),
@@ -140,8 +141,10 @@ export async function finishSqlCipherWork(maxMs: number = 4000): Promise<void> {
             new Promise(resolve => { timer = setTimeout(resolve, end - Date.now()); })
         ]);
         clearTimeout(timer);
-        // An edit that was waiting for this work starts its own now.
-        await new Promise(resolve => setImmediate(resolve));
+        if (Date.now() < end) {
+            // An edit that was waiting for this work starts its own now.
+            await new Promise(resolve => setImmediate(resolve));
+        }
     }
     isShuttingDown = true;
     runningPrograms.forEach(program => program.kill());

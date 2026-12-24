@@ -816,6 +816,8 @@ function handleExtensionMessage(event) {
         window.debug.debug(`[Events] Unknown message type: ${message.type}`);
       }
   }
+  // A save can be refused, or it can change the key of a row or the value in it.
+  reportOpenCells();
 }
 
 /**
@@ -1306,11 +1308,20 @@ function handleTableData(message) {
     // With every tab closed, nothing is shown. The extension reloads a table after
     // saving a cell in it, which can be just after the table's tab was closed.
     if (message.tableName && message.tableName !== active) return;
+    const left = tablesLeftWithOpenCell.get(message.tableName);
+    tablesLeftWithOpenCell.delete(message.tableName);
+    if (left && !left.isConnected) {
+      getAllDOMElements().dataContent.replaceChildren(left);
+      const { scrollTop, scrollLeft } = window.getTabViewState(message.tableName);
+      left.querySelector(".table-scroll-container").scrollTo({ top: scrollTop, left: scrollLeft, behavior: "instant" });
+      const [input] = openCellInputs(left);
+      if (input) showOpenCell(input);
+    }
     const currentWrapper = Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.table === message.tableName);
-    // Rows that were asked for also wait if the user has started to type in a cell since.
-    if (currentWrapper && (message.preserveEditing || currentWrapper.dataset.refreshAfterEdit || isTypingInCell()) &&
-        tableIsInUse(currentWrapper)) {
+    // Rows that the user asked for wait only for an open cell.
+    const hasToWait = message.preserveEditing ? tableIsInUse : tableHasUnsettledEdits;
+    if (currentWrapper && hasToWait(currentWrapper)) {
       // The payload may already be stale by the time an edit finishes. Remember
       // only that a fresh read is needed, never a deferred copy of the rows.
       currentWrapper.dataset.refreshAfterEdit = "true";
@@ -1558,6 +1569,9 @@ function getRenderedDataTableWrapper() {
   return elements.dataContent.querySelector(".enhanced-table-wrapper");
 }
 
+/** Tables that were left for another one, or for a query result, while a cell was open. If its text can't be saved, it is still there on the way back. */
+const tablesLeftWithOpenCell = new Map();
+
 function captureCurrentDataViewState() {
   const wrapper = getRenderedDataTableWrapper();
   if (!wrapper) {
@@ -1569,6 +1583,7 @@ function captureCurrentDataViewState() {
   if (!tableKey || typeof window.setTabViewState !== "function") {
     return;
   }
+  if (tableHasUnsettledEdits(wrapper)) tablesLeftWithOpenCell.set(tableKey, wrapper);
 
   const currentPage = parseInt(wrapper.dataset.currentPage || "1", 10);
   const pageSize = parseInt(wrapper.dataset.pageSize || "100", 10);
@@ -2566,7 +2581,7 @@ function displayTableMessage(container, tableName, icon, title, description = ""
 /** What the first click of a possible double-click did to a row. The rows can be drawn again before the second. */
 let clickedRow = null;
 
-/** Whether the first press of a possible double-click was in an open cell. Its rows can be drawn again before the second. */
+/** Whether the last press, or the first one of a double-click, was in an open cell. It can end elsewhere, and the rows can be drawn again before the second. */
 let pressedInEditor = false;
 
 /**
@@ -2938,7 +2953,7 @@ function initializeTableEvents(tableWrapper) {
       if (firstClick && tableWrapper.querySelector(`tr.resizable-row[data-row-index="${firstClick.index}"]`)) {
         setRowSelection(tableWrapper, firstClick.index, firstClick.wasSelected);
       }
-      if (event.detail > 1 || window.getSelection()?.toString()) return;
+      if (event.detail > 1 || pressedInEditor || window.getSelection()?.toString()) return;
       const row = target.closest("tr.resizable-row");
       if (!row) return;
       const index = Number(row.dataset.rowIndex);
@@ -3056,7 +3071,7 @@ function initializeTableEvents(tableWrapper) {
         keyEvent.preventDefault();
         const cell = target.closest(".data-cell");
         saveCellEdit(cell);
-      } else if (keyEvent.key === "Escape") {
+      } else if (keyEvent.key === "Escape" && !keyEvent.defaultPrevented) {
         keyEvent.preventDefault();
         const cell = target.closest(".data-cell:not(.saving)");
         cancelCellEdit(cell);
@@ -3069,6 +3084,26 @@ function initializeTableEvents(tableWrapper) {
         return;
       }
       markCellEdited(target.closest(".data-cell"));
+    });
+
+    // A composition that is discarded, for example with Escape, is as if it had never started. A browser
+    // does not bring back the text that it replaced: all of it in a cell that was just opened, which would
+    // then be saved as an empty text.
+    let beforeComposing;
+    tableWrapper.addEventListener("compositionstart", ({ target }) => {
+      const edited = target.closest(".data-cell.editing")?.getAttribute("data-edit-dirty");
+      beforeComposing = edited && { value: target.value, selection: [target.selectionStart, target.selectionEnd], edited };
+    });
+    tableWrapper.addEventListener("compositionend", ({ target, data }) => {
+      if (data || !beforeComposing) return;
+      if (target.value !== beforeComposing.value) {
+        target.select();
+        document.execCommand("insertText", false, beforeComposing.value); // unlike setting the value, this keeps undo working
+      }
+      target.setSelectionRange(...beforeComposing.selection);
+      if (beforeComposing.edited === "true") return;
+      target.closest(".data-cell").setAttribute("data-edit-dirty", "false");
+      reportOpenCells();
     });
 
     tableWrapper.addEventListener("beforeinput", (e) => showOpenCell(e.target));
@@ -3229,12 +3264,30 @@ function startCellEditing(cell) {
   }
 }
 
-/**
- * The page saves a cell when it is left, but not once its editor is closed. So the extension
- * always knows what is typed in an open cell, and saves it then.
- */
 function markCellEdited(cell) {
   cell.setAttribute("data-edit-dirty", "true");
+  reportOpenCells();
+}
+
+let openCellsAreKnown = false;
+
+/**
+ * The page saves a cell when it is left, but not once its editor is closed. So the extension
+ * always knows what is typed in the open cells, and saves it then. This leaves out those that are being saved.
+ */
+function reportOpenCells() {
+  tablesLeftWithOpenCell.forEach((table, name) => {
+    if (!tableHasUnsettledEdits(table)) tablesLeftWithOpenCell.delete(name);
+  });
+  const places = [document, ...Array.from(tablesLeftWithOpenCell.values()).filter(table => !table.isConnected)];
+  const edits = places
+    .flatMap(place => Array.from(place.querySelectorAll('.data-cell.editing[data-edit-dirty="true"]:not(.saving)'), getOpenCellEdit))
+    .filter(Boolean);
+  if (edits.length || openCellsAreKnown) window.vscode?.postMessage({ type: "openCellsChanged", edits });
+  openCellsAreKnown = edits.length > 0;
+}
+
+function getOpenCellEdit(cell) {
   const wrapper = cell.closest(".enhanced-table-wrapper");
   const snapshot = getTableSnapshot(wrapper);
   const localIndex = Number(cell.closest("tr").dataset.localIndex);
@@ -3253,7 +3306,7 @@ function markCellEdited(cell) {
     edit.error = error.message;
   }
   const isOldText = !edit.error && content.dataset.originalIsNull !== "true" && edit.newValue === getCellOriginalText(content);
-  window.vscode?.postMessage({ type: "openCellChanged", edit: isOldText ? undefined : edit });
+  return isOldText ? null : edit;
 }
 
 /**
@@ -3292,7 +3345,6 @@ function saveCellEdit(cell) {
     if (typeof showError === "function") {
       showError(`The cell was not saved. ${error.message}`);
     }
-    window.vscode?.postMessage({ type: "openCellChanged" });
     return;
   }
   const cellContent = cell.querySelector(".cell-content");
@@ -3373,6 +3425,7 @@ function saveCellEdit(cell) {
       expectedValue: stashedTable.pageData?.[localIndex]?.[columnIndex],
       key: currentState.encryptionKey,
     });
+    reportOpenCells();
   } else {
     if (window.debug) {
       window.debug.error("vscode API not available");
@@ -3460,9 +3513,6 @@ function cancelCellEdit(cell) {
   if (requestId && win.__pendingCellEdits instanceof Map) {
     win.__pendingCellEdits.delete(requestId);
   }
-  if (cell.getAttribute("data-edit-dirty") === "true") {
-    window.vscode?.postMessage({ type: "openCellChanged" });
-  }
   cell.classList.remove("editing", "saving", "error");
   cell.removeAttribute("data-edit-request-id");
   cell.removeAttribute("data-edit-dirty");
@@ -3471,6 +3521,7 @@ function cancelCellEdit(cell) {
   if (input) {
     /** @type {HTMLInputElement} */ (input).value = "";
   }
+  reportOpenCells();
   refreshTableAfterEdit(cell.closest(".enhanced-table-wrapper"));
 }
 
@@ -3545,7 +3596,7 @@ function handleCellUpdateSuccess(message) {
     virtualState.pageData[localIndex][columnIndex] = newValue;
   }
 
-  if (cell && cell.isConnected) {
+  if (cell) {
     // Update the cell content
     const cellContent = cell.querySelector(".cell-content");
     if (cellContent) {
@@ -3719,6 +3770,7 @@ function tryInitialConnection() {
     window.vscode.postMessage({
       type: "requestDatabaseInfo",
       key: "", // Try without key first
+      pageLoaded: true,
     });
   } else {
     if (window.debug) {

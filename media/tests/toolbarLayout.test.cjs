@@ -194,16 +194,19 @@ for (const [what, { pinned, column, left }] of Object.entries({
   test(`the table makes room for the header, and at the left only for what covers a cell ${what}`, t => {
     const { win, find } = fixture(t);
     win.toggleColumnPin(find('table'), pinned);
-    const room = side => Array.from(win.document.styleSheets[0].cssRules)
-      .filter(rule => rule.style?.getPropertyValue(`scroll-padding-${side}`) && find('.table-scroll-container').matches(rule.selectorText))
-      .map(rule => rule.style.getPropertyValue(`scroll-padding-${side}`));
     const cell = find(`tr[data-row-index="4"] td[data-column="${column}"]`);
-    // If there was room while the focus is in the header, the browser would scroll the table on every step from header to header.
+    const roomFor = (element, property) => ['top', 'left'].map(side => Array.from(win.document.styleSheets[0].cssRules)
+      .filter(rule => rule.style?.getPropertyValue(`${property}-${side}`) && element.matches(rule.selectorText))
+      .map(rule => rule.style.getPropertyValue(`${property}-${side}`)));
+    const room = () => [roomFor(find('.table-scroll-container'), 'scroll-padding'), roomFor(cell, 'scroll-margin')];
+    assert.deepEqual(room(), [[[], []], [[], []]]);
+    // If the table made room while the focus is in the header, the browser would scroll it on every step from
+    // header to header. The page can bring an open cell into view at that time, so then the cell itself has it.
     win.startCellEditing(cell);
-    assert.deepEqual([room('top'), room('left')], [[], []]);
+    assert.deepEqual(room(), [[[], []], [['64px'], left]]);
     for (const part of ['.cell-save-btn', '.cell-input']) {
       cell.querySelector(part).focus();
-      assert.deepEqual([room('top'), room('left')], [['64px'], left], part);
+      assert.deepEqual(room(), [[['64px'], left], [[], []]], part);
     }
   });
 }

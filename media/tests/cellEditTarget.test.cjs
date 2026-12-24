@@ -46,14 +46,24 @@ async function openDatabase(t, moreTables = {}) {
       tables[tableName][id] = name;
       load(tableName, true, lastLoaded.page);
     },
-    /** What it knows of the text in an open cell. It saves that if the editor is closed. src/test/cellEditing.test.ts checks how. */
-    openCell: undefined,
+    /** What it knows of the texts in open cells. It saves them if the editor is closed. src/test/cellEditing.test.ts checks how. */
+    openCells: [],
+    /** What the page has said each time it asked for the tables. */
+    askedForTables: [],
+    /** The last page of rows that it asked for. */
+    askedForRows: null,
     /** A big database takes a while to save. Until then, everything the page sends has to wait. */
     waiting: null,
-    finish() {
-      const answers = extension.waiting;
-      extension.waiting = null;
+    /** Answer only the waiting messages of one type. */
+    answer(type) {
+      const isThis = answer => answer.message.type === type, answers = extension.waiting.filter(isThis);
+      assert.notEqual(answers.length, 0, `no ${type} is waiting`);
+      extension.waiting = extension.waiting.filter(answer => !isThis(answer));
       answers.forEach(answer => answer());
+    },
+    finish() {
+      while (extension.waiting.length) extension.waiting.shift()();
+      extension.waiting = null;
     },
   };
   const send = message => win.handleExtensionMessage({ data: message });
@@ -89,21 +99,20 @@ async function openDatabase(t, moreTables = {}) {
   // JSDOM has no layout and no scrolling, so the tests see only which cells the page brings into view.
   const broughtIntoView = [];
   win.Element.prototype.scrollIntoView = function () { broughtIntoView.push(this); };
+  win.Element.prototype.scrollTo = function ({ top, left }) { Object.assign(this, { scrollTop: top, scrollLeft: left }); };
   win.acquireVsCodeApi = () => ({
     getState() {}, setState() {},
     postMessage(message) {
       const answer = () => {
         if (message.type === 'getTableData') {
-          lastLoaded = message;
+          lastLoaded = extension.askedForRows = message;
           load(message.tableName, message.preserveEditing, message.page);
         }
-        if (message.type === 'openCellChanged') extension.openCell = message.edit;
-        if (message.type === 'updateCellData') {
-          extension.openCell = undefined;
-          save(message);
-        }
+        if (message.type === 'requestDatabaseInfo') extension.askedForTables.push(message.pageLoaded);
+        if (message.type === 'openCellsChanged') extension.openCells = message.edits;
+        if (message.type === 'updateCellData') save(message);
       };
-      if (extension.waiting) extension.waiting.push(answer);
+      if (extension.waiting) extension.waiting.push(Object.assign(answer, { message }));
       else answer();
     },
   });
@@ -186,6 +195,18 @@ async function openDatabase(t, moreTables = {}) {
       const goesOn = target.dispatchEvent(new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...details }));
       if (goesOn && target.matches('button') && ['Enter', ' '].includes(key)) target.click();
       await sleep(20);
+    },
+    /** Compose text over what is selected, and discard it with Escape. A browser does not bring back what was selected. */
+    async composeAndDiscard(text) {
+      const input = win.document.activeElement;
+      const report = type => input.dispatchEvent(new win.CompositionEvent(type, { data: '', bubbles: true }));
+      win.document.execCommand = (_command, _ui, inserted) => page.type(inserted); // JSDOM has none
+      report('compositionstart');
+      page.type(text);
+      await page.press('Escape', { isComposing: true, code: 'Escape' });
+      input.setSelectionRange(input.selectionEnd - text.length, input.selectionEnd);
+      page.type('');
+      report('compositionend');
     },
     /** Scroll a long table until this row is at the top. */
     async scrollTo(row) {
@@ -714,23 +735,79 @@ for (const [what, { change, text }] of Object.entries({
   'cannot be saved': { change: page => page.type('C:\\new folder\\q'), text: 'C:\\new folder\\q' },
   'is cancelled': { change: page => { page.type('changed'); return page.press('Escape'); } },
   'is saved': { change: page => { page.type('changed'); return page.press('Enter'); } },
-  'was refused with a message': { change: page => { page.type('not an \\escape'); return page.press('Enter'); } },
+  'cannot be saved, and Enter was pressed': { change: page => { page.type('not an \\escape'); return page.press('Enter'); }, text: 'not an \\escape' },
+  'was refused by the database': { change: page => { page.extension.refuses = REFUSAL; page.type('refused'); return page.press('Enter'); }, text: 'refused' },
 })) {
   test(`the extension knows the text of an open cell, or that there is none, when it ${what}`, async t => {
     const page = await openDatabase(t);
     page.openFromSidebar('first');
     await page.doubleClick(1);
-    assert.equal(page.extension.openCell, undefined);
+    assert.deepEqual(page.extension.openCells, []);
     await change(page);
 
-    const { openCell } = page.extension;
+    const [openCell] = page.extension.openCells;
     assert.equal(openCell?.newValue, text);
     if (!text) return;
     const { tableName, rowIdentity: { parts: [key] }, columnName, expectedValue } = openCell;
     assert.deepEqual([tableName, key.column, key.value, columnName, expectedValue], ['first', 'id', 1, 'name', 'first 1']);
-    assert.equal(/Invalid escape/.test(openCell.error), what === 'cannot be saved');
+    assert.equal(/Invalid escape/.test(openCell.error), what.startsWith('cannot be saved'));
   });
 }
+
+const knownTexts = page => Array.from(page.extension.openCells, ({ rowIdentity, columnName, newValue }) => [rowIdentity.parts[0].value, columnName, newValue]);
+
+test('the extension does not count a cell as open while it is being saved, or it would save it twice', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed');
+  assert.deepEqual(knownTexts(page), [[1, 'name', 'typed']]);
+  page.extension.waiting = [];
+  await page.press('Enter');
+  page.extension.answer('openCellsChanged');
+  assert.deepEqual(knownTexts(page), []);
+});
+
+test('the extension still knows refused text while other text is typed in another cell', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.refuses = REFUSAL;
+  await page.doubleClick(1);
+  page.type('refused');
+  await page.press('Enter');
+  await page.doubleClick(2);
+  page.type('typed');
+  assert.deepEqual(knownTexts(page), [[1, 'name', 'refused'], [2, 'name', 'typed']]);
+});
+
+test('the extension knows open text by the new key of its row, also when another cell of that row had to be sent twice', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.waiting = [];
+  await page.doubleClick(1, 0, 'id');
+  page.type('7');
+  await page.press('Enter');
+  await page.doubleClick(1);
+  page.type('sent with the old key');
+  await page.press('Enter');
+  await page.doubleClick(2);
+  page.type('typed');
+  page.extension.finish();
+  await sleep(PRESS_OVER);
+  assert.deepEqual(page.tables.first, { 2: 'first 2', 7: 'sent with the old key' });
+  assert.deepEqual(knownTexts(page), [[2, 'name', 'typed']]);
+
+  await page.press('Escape');
+  await sleep(PRESS_OVER);
+  page.extension.waiting = [];
+  await page.doubleClick(1, 0, 'id');
+  page.type('8');
+  await page.press('Enter');
+  await page.doubleClick(1);
+  page.type('typed before the key was saved');
+  page.extension.finish();
+  assert.deepEqual(knownTexts(page), [[8, 'name', 'typed before the key was saved']]);
+});
 
 // The page asks for the rows again when one of these is clicked.
 for (const [what, { readAgain, shows = 'corrected' }] of Object.entries({
@@ -739,6 +816,8 @@ for (const [what, { readAgain, shows = 'corrected' }] of Object.entries({
   'its own tab was clicked': { readAgain: page => page.openTab('first') },
   'another tab was closed': { readAgain: page => page.closeTab('second') },
   'the database was connected again': { readAgain: page => page.connect() },
+  'a query was run': { readAgain: page => { page.openQueryResult(); assert.match(page.shown()[0], /^Results/); page.openTab('first'); } },
+  'another table was opened': { readAgain: page => { page.openFromSidebar('second'); assert.equal(page.shown()[0], 'second'); page.openTab('first'); } },
 })) {
   test(`text that was refused can still be corrected after ${what}`, async t => {
     const page = await openDatabase(t);
@@ -762,6 +841,63 @@ for (const [what, { readAgain, shows = 'corrected' }] of Object.entries({
     await sleep(PRESS_OVER);
     assert.deepEqual(page.tables.first, { 1: 'first 1', 2: 'corrected' });
     assert.deepEqual(page.shown(), ['first', shows]);
+  });
+}
+
+test('refused text in a table that was left is known to the extension, and can be saved however much was shown since', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.refuses = REFUSAL;
+  await page.doubleClick(1);
+  page.type('refused');
+  await page.leaveBy(() => page.openFromSidebar('second'));
+  assert.deepEqual(page.shown(), SECOND);
+  assert.equal(page.messages().at(-1), `Failed to update cell: ${REFUSAL}`);
+  assert.deepEqual(knownTexts(page), [[1, 'name', 'refused']]);
+
+  page.extension.refuses = null;
+  for (let i = 0; i < 30; i++) page.extension.changeFile('second', 1, `change ${i}`);
+  await page.doubleClick(2);
+  page.type('typed');
+  assert.deepEqual(knownTexts(page), [[2, 'name', 'typed'], [1, 'name', 'refused']]);
+  await page.press('Enter');
+  assert.deepEqual(knownTexts(page), [[1, 'name', 'refused']]);
+
+  await sleep(PRESS_OVER);
+  page.openTab('first');
+  assert.deepEqual(page.editors(), [[1, 'refused']]);
+  assert.equal(page.broughtIntoView.at(-1), page.panel.querySelector('.data-cell.editing'));
+  page.goToText().select();
+  page.type('corrected');
+  await page.press('Enter');
+  assert.equal(page.tables.first[1], 'corrected');
+  assert.deepEqual(knownTexts(page), []);
+});
+
+for (const isRefused of [false, true]) for (const [when, savedLate] of [['was left', false], ['was opened again', true]]) {
+  test(`a table shows ${isRefused ? 'the refused text' : 'its current rows'} if its cell was still being saved when it ${when}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('second');
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('typed');
+    page.extension.waiting = [];
+    await page.leaveBy(() => page.openTab('second'));
+    if (isRefused) page.extension.refuses = REFUSAL;
+    page.extension.answer('getTableData');
+    assert.deepEqual(page.shown(), SECOND);
+    if (!savedLate) page.extension.answer('updateCellData');
+    page.openTab('first');
+    page.extension.answer('getTableData');
+    page.extension.finish();
+    await sleep(PRESS_OVER);
+    assert.deepEqual(page.editors(), isRefused ? [[1, 'typed']] : []);
+    assert.deepEqual(page.shown(), ['first', isRefused ? 'first 1' : 'typed', 'first 2']);
+    await page.doubleClick(2);
+    page.type('goes on');
+    page.extension.refuses = null;
+    await page.press('Enter');
+    assert.equal(page.tables.first[2], 'goes on');
   });
 }
 
@@ -805,6 +941,34 @@ for (const [browser, details] of Object.entries({ Chromium: { isComposing: true 
     assert.equal(page.tables.first[1], '東京');
   });
 }
+
+// The whole text of a cell is selected when it is opened, so the first letter that is composed replaces it.
+for (const [what, before] of Object.entries({ 'a text': 'before', NULL: null })) {
+  test(`a composition that is discarded leaves ${what} in the cell as it was`, async t => {
+    const page = await openDatabase(t, { composed: { 1: before, 2: 'other' } });
+    page.openFromSidebar('composed');
+    await page.doubleClick(1);
+    await page.composeAndDiscard('にほ');
+    assert.deepEqual(page.editors(), [[1, before ?? '']]);
+    assert.deepEqual(knownTexts(page), [], 'or closing the editor would save it');
+    await page.leaveBy(() => {});
+    assert.deepEqual(page.saves, []);
+    assert.equal(page.tables.composed[1], before);
+    assert.deepEqual(page.editors(), []);
+  });
+}
+
+test('discarding a composition keeps what was typed before it', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('東京');
+  await page.composeAndDiscard('に');
+  assert.deepEqual(page.editors(), [[1, '東京']]);
+  assert.deepEqual(knownTexts(page), [[1, 'name', '東京']]);
+  await page.leaveBy(() => {});
+  assert.equal(page.tables.first[1], '東京');
+});
 
 for (const table of ['first', 'long']) {
   test(`rows of ${table === 'long' ? 'a long' : 'a'} table stay selected when they are read again after a save, except those that changed`, async t => {
@@ -1068,6 +1232,12 @@ for (const [what, act] of Object.entries({
     assert.equal(page.window.document.activeElement, cell.querySelector('.cell-input'));
     assert.deepEqual(page.broughtIntoView, [cell]);
 
+    // The user did not go to the cell. If they close the message with Escape, the text must not be lost with it.
+    act(page);
+    await page.press('Escape');
+    assert.equal(page.window.document.querySelector('.notification.error'), null);
+    assert.deepEqual(page.editors(), [[5, 'refused']]);
+
     page.extension.refuses = null;
     page.type(' no more');
     await page.press('Enter');
@@ -1084,6 +1254,10 @@ for (const [what, act] of Object.entries({
     await page.leaveBy(() => act(page));
     assert.equal(page.tables.long[5], 'typed in long');
     assert.deepEqual(page.editors(), []);
+    // Another page, or page size, opens by itself then.
+    await sleep(100);
+    const asked = { 'turning the page': [2, 100], 'another page size': [1, 50] }[what] ?? [1, 100];
+    assert.deepEqual([page.extension.askedForRows.page, page.extension.askedForRows.pageSize], asked);
   });
 }
 
@@ -1107,13 +1281,91 @@ for (const [what, act] of Object.entries({ 'refreshing the table': refresh, 'the
       act(page);
       assert.equal(page.messages().at(-1), 'Save or cancel the cell edit to see the current rows.');
       assert.equal(page.window.document.activeElement, activeElement);
+      assert.equal(page.broughtIntoView.at(-1), activeElement.closest('.data-cell') ?? page.panel.querySelector('.data-cell.editing'));
       page.type(rest);
       check(page);
     });
   }
 }
 
-test('the end of a reload does not take the focus from another part of VS Code', async t => {
+test('the extension hears that the page was loaded, after which it knows of no open cell', async t => {
+  const page = await openDatabase(t);
+  await sleep(150);
+  refresh(page);
+  assert.deepEqual(page.extension.askedForTables, [true, undefined]);
+});
+
+for (const [how, { leave, focused = '.data-cell.editing .cell-input' }] of Object.entries({
+  'Enter': { leave: page => page.press('Enter') },
+  'a click beside it': { leave: page => page.window.document.activeElement.blur() },
+  'a click on the search box': { leave: page => page.searchBox().focus(), focused: '.search-input' },
+})) {
+  test(`a page number that is entered with ${how} has to wait for refused text, and ${focused.includes('search') ? 'the user can go on in the search box' : 'leads to that cell'}`, async t => {
+    const page = await openDatabase(t);
+    page.extension.pageSize = 100;
+    page.openFromSidebar('long');
+    await page.drawnTwice();
+    page.extension.refuses = REFUSAL;
+    await page.doubleClick(5);
+    page.type('refused');
+    await page.leaveBy(() => {});
+    const box = page.panel.querySelector('.page-input'), focusedNext = [];
+    box.focus();
+    box.value = '2';
+    page.panel.addEventListener('focusin', event => focusedNext.push(event.target.className));
+    await leave(page);
+    await sleep(20);
+    assert.equal(focusedNext.length, 1, 'a browser does not give the focus to what was clicked if the page gives it to the cell at that moment');
+    assert.equal(page.messages().at(-1), 'Save or cancel the cell edit before changing pages.');
+    assert.equal(box.value, '1');
+    assert.equal(page.window.document.activeElement, page.panel.querySelector(focused));
+    assert.deepEqual(page.broughtIntoView, [page.panel.querySelector('.data-cell.editing')]);
+  });
+}
+
+test('of several pages that wait for a cell to be saved, the last one opens', async t => {
+  const page = await openDatabase(t);
+  page.extension.pageSize = 100;
+  page.openFromSidebar('long');
+  await page.drawnTwice();
+  await page.doubleClick(5);
+  page.type('typed');
+  page.extension.waiting = [];
+  await page.leaveBy(() => page.panel.querySelector('[data-action="next"]').click());
+  await sleep(50);
+  page.panel.querySelector('[data-action="last"]').click();
+  await sleep(70);
+  page.extension.finish();
+  await sleep(LEFT_CELL_SAVED);
+  await page.drawnTwice();
+  assert.equal(page.tables.long[5], 'typed');
+  assert.equal(page.shown()[1], 'long 201');
+  assert.deepEqual(page.messages(), ['Cell updated successfully']);
+});
+
+for (const [what, { begin, end = () => {} }] of Object.entries({
+  'a double-click': { begin: page => page.click(2) },
+  'scrolling': { begin: page => page.panel.querySelector('.table-scroll-container').dispatchEvent(new page.window.Event('scroll')) },
+  'typing a page number': { begin: page => page.panel.querySelector('.page-input').focus(), end: page => page.panel.querySelector('.page-input').blur() },
+})) {
+  test(`the end of a reload does not interrupt ${what}`, async t => {
+    const page = await openDatabase(t);
+    page.extension.pageSize = 100;
+    page.openFromSidebar('long');
+    await page.drawnTwice();
+    begin(page);
+    page.tables.long[1] = 'changed by another program';
+    const row = page.panel.querySelector('tr[data-row-index="0"]');
+    reloaded(page);
+    assert.equal(row.isConnected, true);
+    end(page);
+    await sleep(PRESS_OVER);
+    await page.drawnTwice();
+    assert.equal(page.shown()[1], 'changed by another program');
+  });
+}
+
+test('the end of a reload brings an open cell into view, but does not take the focus from another part of VS Code', async t => {
   const page = await openDatabase(t);
   page.openFromSidebar('long');
   await page.drawnTwice();
@@ -1124,7 +1376,7 @@ test('the end of a reload does not take the focus from another part of VS Code',
   page.window.document.hasFocus = () => false;
   reloaded(page);
   assert.equal(page.window.document.activeElement, page.window.document.body);
-  assert.deepEqual(page.broughtIntoView, []);
+  assert.deepEqual(page.broughtIntoView, [page.panel.querySelector('.data-cell.editing')]);
 });
 
 test('refreshing the table shows its current rows once the cell with refused text is saved', async t => {
@@ -1140,6 +1392,7 @@ test('refreshing the table shows its current rows once the cell with refused tex
   assert.deepEqual(page.shown(), ['first', 'first 1', 'first 2']);
   assert.equal(page.messages().at(-1), 'Save or cancel the cell edit to see the current rows.');
 
+  await page.press('Escape'); // closes the message
   await page.press('Escape');
   await sleep(PRESS_OVER);
   assert.deepEqual(page.shown(), ['first', 'first 1', 'changed by another program']);

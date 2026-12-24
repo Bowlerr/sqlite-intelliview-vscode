@@ -167,23 +167,12 @@ function encodeCellText(value) {
 /** Decode the visible text editor representation; reject ambiguous escape sequences. */
 function decodeCellText(value) {
   const escapes = { "\\": "\\", n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" };
-  let result = "";
-  for (let index = 0; index < value.length; index += 1) {
-    if (value[index] !== "\\") {
-      result += value[index];
-      continue;
-    }
-    const escape = value[++index];
-    if (Object.prototype.hasOwnProperty.call(escapes, escape)) {
-      result += escapes[escape];
-    } else if (escape === "u" && /^[0-9a-fA-F]{4}$/.test(value.slice(index + 1, index + 5))) {
-      result += String.fromCharCode(parseInt(value.slice(index + 1, index + 5), 16));
-      index += 4;
-    } else {
-      throw new Error("Invalid escape. Use \\n, \\r, \\t, \\b, \\f, \\u0000, or \\\\ for a literal backslash.");
-    }
-  }
-  return result;
+  // This happens with every letter typed in a cell, so a long text should not take long.
+  return value.replace(/\\(u[0-9a-fA-F]{4}|[^]?)/g, (_, escape) => {
+    if (escape.length === 5) return String.fromCharCode(parseInt(escape.slice(1), 16));
+    if (escape in escapes) return escapes[escape];
+    throw new Error("Invalid escape. Use \\n, \\r, \\t, \\b, \\f, \\u0000, or \\\\ for a literal backslash.");
+  });
 }
 
 /** Read original text independently of HTML attribute/newline normalization. */

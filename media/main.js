@@ -250,7 +250,7 @@
             selectedTable: tabObj.key,
           });
         }
-        selectTableInternal(tabObj.key, desiredPage, desiredPageSize);
+        selectTableInternal(tabObj.key, desiredPage, desiredPageSize, !hasExplicitPaging);
       }
     }
 
@@ -349,7 +349,7 @@
     /**
      * Internal: select table and load data (does not update tab state)
      */
-    function selectTableInternal(tableKey, page = 1, pageSize = 100) {
+    function selectTableInternal(tableKey, page = 1, pageSize = 100, isRefresh = false) {
       window.debug.debug(
         "main",
         "[selectTableInternal] called with:",
@@ -460,7 +460,7 @@
       if (schemaIsActive) {
         requestTableSchema(tableKey);
       }
-      requestTableData(tableKey, page, pageSize);
+      requestTableData(tableKey, page, pageSize, isRefresh);
       if (typeof window.announceTableLoading === "function") {
         window.announceTableLoading(tableKey);
       }
@@ -535,8 +535,9 @@
     /**
      * Request table data from extension
      * @param {string} tableName - Table name
+     * @param {boolean} isRefresh - These rows can wait until the table is not in use. What a click asks for waits only for an open cell.
      */
-    function requestTableData(tableName, page = 1, pageSize = 100) {
+    function requestTableData(tableName, page = 1, pageSize = 100, isRefresh = false) {
       const state =
         typeof getCurrentState === "function" ? getCurrentState() : {};
       window.debug.debug(
@@ -544,15 +545,13 @@
         "Requesting table data with encryption key:",
         state.encryptionKey ? "[PROVIDED]" : "[EMPTY]"
       );
-      const shown = getRenderedDataTableWrapper();
       window.vscode.postMessage({
         type: "getTableData",
         tableName: tableName,
         key: state.encryptionKey,
         page: page,
         pageSize: pageSize,
-        // Only for the text in an open cell. What a click asks for does not wait for scrolling or a press just before.
-        preserveEditing: !!shown && tableHasUnsettledEdits(shown),
+        preserveEditing: isRefresh,
       });
     }
 

@@ -6,7 +6,7 @@ import { DatabaseService, OutdatedCellError, RowIdentity } from './databaseServi
 import { DatabaseWatcher } from './databaseWatcher';
 import { isUnencryptedDatabase } from './isUnencryptedDatabase';
 import { plainText } from './plainText';
-import type { ExtensionToWebviewMessage, OpenCellMessage, WebviewSettingsPayload } from './webviewMessages';
+import type { ExtensionToWebviewMessage, OpenCellEdit, WebviewSettingsPayload } from './webviewMessages';
 import { isWebviewToExtensionMessage } from './webviewMessages';
 import { readRowLimitSettings, RowLimitReader } from './rowLimits';
 
@@ -41,8 +41,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     private lastSync: Map<string, TableSyncState> = new Map();
     private databaseWatcher: DatabaseWatcher = new DatabaseWatcher();
     private webviewPanels: Map<string, vscode.WebviewPanel> = new Map();
-    /** What is typed in the open cell of an editor and not saved yet. Once the editor closes, its page can't send it any more. */
-    private openCells: Map<vscode.WebviewPanel, OpenCellMessage & { databasePath: string }> = new Map();
+    /** What is typed in the open cells of an editor and not saved yet. Once the editor closes, its page can't send it any more. */
+    private openCells: Map<vscode.WebviewPanel, { databasePath: string; edits: OpenCellEdit[] }> = new Map();
     /** cache full pages keyed by `${db}:${table}:${page}:${pageSize}` → QueryResult.values */
     private lastPageCache = new Map<string, any[][]>();
     /** cache row counts keyed by `${db}:${table}` → COUNT(*) */
@@ -236,7 +236,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
             switch (e.type) {
                 case 'requestDatabaseInfo':
-                    this.handleDatabaseInfoRequest(webviewPanel, document.uri.fsPath, e.key);
+                    this.handleDatabaseInfoRequest(webviewPanel, document.uri.fsPath, e.key, e.pageLoaded);
                     return;
                 case 'reloadDatabase':
                     // Hard reload: close cached connections and re-open from disk.
@@ -261,11 +261,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 case 'getTableData':
                     this.handleTableDataRequest(webviewPanel, document.uri.fsPath, e.tableName, e.key, e.page, e.pageSize, true, undefined, e.preserveEditing);
                     return;
-                case 'openCellChanged':
-                    this.openCells.set(webviewPanel, { ...e, databasePath: document.uri.fsPath });
+                case 'openCellsChanged':
+                    this.openCells.set(webviewPanel, { databasePath: document.uri.fsPath, edits: e.edits });
                     return;
                 case 'updateCellData':
-                    this.openCells.delete(webviewPanel);
                     this.handleCellUpdateRequest(webviewPanel, document.uri.fsPath, e.tableName, e.requestId, e.rowIdentity, e.columnName, e.newValue, e.key, e.expectedValue);
                     return;
                 case 'deleteRow':
@@ -290,7 +289,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         // Handle webview disposal
         webviewPanel.onDidDispose(() => {
             this.closedPanels.add(webviewPanel);
-            void this.saveOpenCell(webviewPanel);
+            void this.saveOpenCells(webviewPanel);
             this.closeConnection(document.uri.fsPath);
             this.webviewPanels.delete(document.uri.fsPath);
         });
@@ -605,7 +604,11 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         }
     }
 
-    private async handleDatabaseInfoRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, key?: string) {
+    private async handleDatabaseInfoRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, key?: string, pageLoaded?: boolean) {
+        if (pageLoaded) {
+            // What was typed in the page before this one is saved first, so that this one shows it.
+            await this.saveOpenCells(webviewPanel);
+        }
         try {
             const dbService = await this.getOrCreateConnection(databasePath, key);
             const tables = await dbService.getTables();
@@ -828,43 +831,68 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     }
 
     /** When VS Code closes, it does not close the editors one by one before. */
-    public async saveOpenCells(): Promise<void> {
-        await Promise.all(Array.from(this.openCells.keys(), panel => this.saveOpenCell(panel)));
+    public async saveAllOpenCells(): Promise<void> {
+        await Promise.all(Array.from(this.openCells.keys(), panel => this.saveOpenCells(panel)));
     }
 
-    /** Save the text of a cell that was still open when its editor closed, as the page does when a cell is left. */
-    private async saveOpenCell(webviewPanel: vscode.WebviewPanel): Promise<void> {
-        const openCell = this.openCells.get(webviewPanel);
+    /** Save what was typed in the cells that were still open when their page went away, as the page does when a cell is left. */
+    private async saveOpenCells(webviewPanel: vscode.WebviewPanel): Promise<void> {
+        const openCells = this.openCells.get(webviewPanel);
         this.openCells.delete(webviewPanel);
-        if (!openCell?.edit) {
+        if (openCells) {
+            await this.saveEditsOfClosedPage(openCells.databasePath, openCells.edits);
+        }
+    }
+
+    private async saveEditsOfClosedPage(databasePath: string, edits: OpenCellEdit[]): Promise<void> {
+        edits.filter(edit => edit.error).forEach(edit => this.reportUnsavedChange(databasePath, new Error(edit.error)));
+        const validEdits = edits.filter(edit => !edit.error);
+        if (!validEdits.length) {
             return;
         }
-        const { databasePath, edit } = openCell;
-        const connection = this.findConnection(databasePath);
+        const save = (dbService: DatabaseService) => Promise.all(validEdits.map(edit =>
+            dbService.updateCellData(edit.tableName, edit.rowIdentity, edit.columnName, edit.newValue, edit.expectedValue)
+                .catch(error => this.reportUnsavedChange(databasePath, error))
+        ));
         try {
-            if (edit.error) {
-                throw new Error(edit.error);
-            }
-            // An open connection has to know about the edit before it is closed, right after this. A new one must be opened later.
-            if (!connection) {
-                await this.lastEdits.get(databasePath);
-            }
-            const dbService = connection ?? await this.getOrCreateConnection(databasePath, edit.key);
-            await dbService.updateCellData(edit.tableName, edit.rowIdentity, edit.columnName, edit.newValue, edit.expectedValue);
-            this.invalidateCachesForDatabase(databasePath);
+            // An open connection has to know about the edits before it is closed, right after this.
+            const connection = this.findConnection(databasePath);
+            await (connection ? save(connection) : this.useOwnConnection(databasePath, validEdits[0].key, save));
         } catch (error) {
             this.reportUnsavedChange(databasePath, error);
-        } finally {
-            if (!connection && !this.webviewPanels.has(databasePath)) {
-                this.closeConnection(databasePath);
-            }
         }
+        this.invalidateCachesForDatabase(databasePath);
+    }
+
+    /**
+     * Once an editor is closed, its document is closed as well. That ends whatever is being opened for it, and forgets
+     * its key. This connection is not affected by that. Later ones read the file only after this one is closed.
+     */
+    private useOwnConnection(databasePath: string, key: string | undefined, work: (dbService: DatabaseService) => Promise<unknown>): Promise<void> {
+        const dbService = new DatabaseService(this.readRowLimit);
+        // If the key was entered as a command, the page doesn't know it, or still has a wrong one.
+        const knownKey = this.encryptionKeys.get(databasePath) || key || undefined;
+        const earlierEdits = this.lastEdits.get(databasePath);
+        const end = (async () => {
+            await earlierEdits;
+            try {
+                await dbService.openDatabase(databasePath, knownKey);
+                this.noteEncryption(databasePath, dbService);
+                await work(dbService);
+            } finally {
+                dbService.closeDatabase();
+            }
+        })();
+        this.lastEdits.set(databasePath, Promise.allSettled([end]));
+        return end;
     }
 
     private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string, expectedValue?: unknown) {
         const rowsOnScreen = this.lastSync.get(databasePath)?.lastPageData;
+        const knownKey = this.encryptionKeys.get(databasePath) || key;
+        let dbService: DatabaseService | undefined;
         try {
-            const dbService = await this.getOrCreateConnection(databasePath, key);
+            dbService = await this.getOrCreateConnection(databasePath, key);
             const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue, expectedValue);
             if (this.closedPanels.has(webviewPanel)) {
                 this.invalidateCachesForDatabase(databasePath);
@@ -886,7 +914,12 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         } catch (error) {
             this.debugError('handleCellUpdateRequest', 'Cell update failed:', error);
             if (this.closedPanels.has(webviewPanel)) {
-                this.reportUnsavedChange(databasePath, error);
+                if (dbService) {
+                    this.reportUnsavedChange(databasePath, error);
+                } else {
+                    // Closing the editor has ended the opening that this edit was waiting for.
+                    await this.saveEditsOfClosedPage(databasePath, [{ tableName, rowIdentity, columnName, newValue, expectedValue, key: knownKey }]);
+                }
                 return;
             }
             this.postWebviewMessage(webviewPanel.webview, {
@@ -1217,6 +1250,11 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             }
             throw error;
         });
+        this.noteEncryption(databasePath, connection);
+        return connection;
+    }
+
+    private noteEncryption(databasePath: string, connection: DatabaseService): void {
         const known = this.knownEncryption.get(databasePath);
         if (connection.isEncrypted) {
             this.knownEncryption.set(databasePath, 'encrypted');
@@ -1227,7 +1265,6 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 `${path.basename(databasePath)} is ${known === 'encrypted' ? 'no longer' : 'not'} encrypted. Edits are saved unencrypted.`
             ));
         }
-        return connection;
     }
 
     private async findOrOpenConnection(databasePath: string, key?: string): Promise<DatabaseService> {
@@ -1277,12 +1314,17 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
     private async openConnection(dbService: DatabaseService, databasePath: string, connectionKey: string, key?: string): Promise<DatabaseService> {
         const isCurrent = () => this.openings.get(connectionKey)?.dbService === dbService;
-        try {
-            await this.lastEdits.get(databasePath);
-            await dbService.openDatabase(databasePath, key);
+        const throwIfClosed = () => {
             if (!isCurrent()) {
                 throw new Error('The database was closed.');
             }
+        };
+        try {
+            await this.lastEdits.get(databasePath);
+            // From here on, openDatabase notices by itself if it is ended. Before, it would read the file for nobody and stay open.
+            throwIfClosed();
+            await dbService.openDatabase(databasePath, key);
+            throwIfClosed();
             this.activeConnections.set(connectionKey, dbService);
             this.encryptionKeys.set(databasePath, key ?? '');
             this.failedFileStates.delete(databasePath);

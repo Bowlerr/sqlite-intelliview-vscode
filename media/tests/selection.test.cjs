@@ -18,7 +18,7 @@ function fixture(t, rows = [[2, 'Bob'], [1, 'Alice']], options = {}) {
   win.Element.prototype.scrollIntoView = () => {}; // JSDOM has no layout
   const messages = [], errors = [], copies = [], exports = [];
   // What is typed in an open cell is reported all the time. cellEditTarget.test.cjs covers that.
-  win.vscode = { postMessage: message => message.type === 'openCellChanged' || messages.push(plain(message)) };
+  win.vscode = { postMessage: message => message.type === 'openCellsChanged' || messages.push(plain(message)) };
   win.getCurrentState = () => ({ selectedTable: tableName });
   win.showError = message => errors.push(message);
   win.showSuccess = () => {};
@@ -718,15 +718,20 @@ test('no click of a double-click or triple-click changes which rows are selected
   [1, 2, 3].forEach(detail => click(detail, cell.querySelector('.cell-content')));
   assert.deepEqual(selected(), []);
 
-  // In an open cell, a second press can be drawn over more words, and released over the next cell.
+  // In an open cell, a press can be drawn over its text, and released over the next cell. A second press selects words.
   win.startCellEditing(cell);
   selectedText = '';
+  const press = target => target.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true, detail: 1 }));
+  press(cell.querySelector('.cell-input'));
+  click(1, cell.closest('tr'));
+  assert.deepEqual(selected(), []);
   click(1, cell.querySelector('.cell-input'));
   selectedText = 'Bob';
   click(2, cell.closest('tr'));
   assert.deepEqual(selected(), []);
 
   selectedText = '';
+  press(cell.closest('tr'));
   click(1, cell.closest('tr'));
   assert.deepEqual(selected(), [0]);
   // A row that was selected before stays so.

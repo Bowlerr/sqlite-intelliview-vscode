@@ -318,6 +318,13 @@
 .table-scroll-container:has(td.pinned ~ td:not(.pinned) .cell-editing-controls:focus-within) {
   scroll-padding-left: var(--pinned-columns-width);
 }
+/* The same for an open cell that the page shows without giving it the focus. */
+.data-table .data-cell.editing:not(:focus-within) {
+  scroll-margin-top: 64px;
+}
+.data-table td.pinned ~ .data-cell.editing:not(.pinned, :focus-within) {
+  scroll-margin-left: var(--pinned-columns-width);
+}
 
 /* This bar must stay the same height when a row is selected or a control loses focus.
    Otherwise the table moves between the two clicks of a double-click, and a different

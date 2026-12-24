@@ -132,6 +132,8 @@ export class DatabaseService {
     /** Counts how often the database was closed, so that an opening notices when it has been overtaken. */
     private closings = 0;
     private editQueue: Promise<void> = Promise.resolve();
+    /** The new keys of rows whose key was changed here. An edit that was asked for before that still names the old one. */
+    private changedKeys: Map<string, RowIdentity> = new Map();
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
     constructor(private readonly readRowLimit: RowLimitReader = (setting, defaultValue) =>
@@ -900,16 +902,22 @@ export class DatabaseService {
         const identityValues = this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value)));
         const parameters = [processedValue, ...identityValues];
         if (expectedValue !== undefined) {
+            let rowExists = false;
             const lookup = this.db.prepare(`SELECT ${this.quoteIdentifier(columnName)} FROM ${this.quoteIdentifier(tableName)} WHERE ${whereClause}`);
             try {
                 lookup.bind(identityValues);
+                rowExists = lookup.step();
                 // The page got its value as JSON, which knows no infinity and no negative zero.
-                if (lookup.step() &&
+                if (rowExists &&
                     JSON.stringify(this.serializeResultRow(this.readStatementRow(lookup, true), 0, {})[0]) !== JSON.stringify(expectedValue)) {
                     throw new OutdatedCellError('The database now holds a different value in this cell. Cancel your change to see it, then edit it again.');
                 }
             } finally {
                 lookup.free();
+            }
+            const newIdentity = rowExists ? undefined : this.changedKeys.get(JSON.stringify([tableName, identity]));
+            if (newIdentity) {
+                return this.updateCellDataSerialized(tableName, newIdentity, columnName, newValue, expectedValue);
             }
         }
         let stmt: any = null;
@@ -970,6 +978,10 @@ export class DatabaseService {
             persistenceComplete = true;
             if (this.currentDatabasePath) {
                 markInternalUpdate(this.currentDatabasePath);
+            }
+            if (JSON.stringify(nextIdentity) !== JSON.stringify(identity)) {
+                this.changedKeys.set(JSON.stringify([tableName, identity]), nextIdentity);
+                this.changedKeys.delete(JSON.stringify([tableName, nextIdentity]));
             }
 
             return {
@@ -1529,5 +1541,6 @@ export class DatabaseService {
         // Clear stored paths and keys
         this.currentDatabasePath = null;
         this.currentEncryptionKey = null;
+        this.changedKeys.clear();
     }
 }
