@@ -1,0 +1,173 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { readDatabaseFileState } from '../databaseFileState';
+import { replaceFile } from '../replaceFile';
+
+suite('Database files', () => {
+    let folder: string;
+    let databasePath: string;
+    let newPath: string;
+
+    setup(() => {
+        folder = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-intelliview-files-'));
+        databasePath = path.join(folder, 'test.sqlite');
+        newPath = path.join(folder, 'new.sqlite');
+    });
+
+    teardown(() => fs.rmSync(folder, { recursive: true, force: true }));
+
+    for (const [description, newContent] of [['longer', 'n'.repeat(5000)], ['shorter', 'new']]) {
+        test(`a file stays the same file when it gets ${description} content`, () => {
+            fs.writeFileSync(databasePath, 'the old content');
+            fs.chmodSync(databasePath, 0o640);
+            const { ino, mode } = fs.statSync(databasePath);
+            fs.writeFileSync(newPath, newContent);
+            replaceFile(newPath, databasePath);
+            assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), newContent);
+            assert.deepStrictEqual([fs.statSync(databasePath).ino, fs.statSync(databasePath).mode], [ino, mode]);
+        });
+    }
+
+    test('a file gets its old content back when the disk is full', () => {
+        fs.writeFileSync(databasePath, 'the old content');
+        fs.writeFileSync(newPath, 'n'.repeat(5000));
+        let writes = 0;
+        // The first half fits, and then there is no space left.
+        const restore = replaceFunction('writeSync', original => (file, content, offset, length, position) => {
+            writes++;
+            if (writes === 2) {
+                throw fileError('ENOSPC');
+            }
+            return original(file, content, offset, writes === 1 ? length / 2 : length, position);
+        });
+        try {
+            assert.throws(() => replaceFile(newPath, databasePath), /^Error: ENOSPC$/);
+        } finally {
+            restore();
+        }
+        assert.ok(writes > 2);
+        assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
+    });
+
+    test('a copy of the old content is kept if a file cannot get it back', () => {
+        fs.writeFileSync(databasePath, 'the old content');
+        fs.writeFileSync(newPath, 'n'.repeat(5000));
+        let databaseFile: number | undefined;
+        // The drive is unplugged in the middle of writing.
+        const restore = replaceFunction('writeSync', original => (file, content, offset, length, position) => {
+            if (file === databaseFile) {
+                throw fileError('EIO');
+            }
+            databaseFile ??= file;
+            return original(file, content, offset, file === databaseFile ? length / 2 : length, position);
+        });
+        let message = '';
+        try {
+            replaceFile(newPath, databasePath);
+        } catch (error) {
+            message = String(error);
+        } finally {
+            restore();
+        }
+        const copy = /Its previous content is in (.*)$/.exec(message)?.[1] ?? assert.fail(message);
+        try {
+            assert.strictEqual(fs.readFileSync(copy, 'utf8'), 'the old content');
+            assert.strictEqual(path.basename(copy), path.basename(databasePath));
+            if (process.platform !== 'win32') {
+                assert.strictEqual(fs.statSync(copy).mode & 0o777, 0o600);
+            }
+        } finally {
+            fs.rmSync(path.dirname(copy), { recursive: true });
+        }
+    });
+
+    test('a file keeps its end until the shorter new content is on the disk', () => {
+        fs.writeFileSync(databasePath, 'the old content');
+        fs.writeFileSync(newPath, 'new');
+        const contents: string[] = [];
+        // A full disk can be noticed only now, and then there may be no space to add the end again.
+        const restore = replaceFunction('fsyncSync', () => () => {
+            contents.push(fs.readFileSync(databasePath, 'utf8'));
+            throw fileError('ENOSPC');
+        });
+        try {
+            assert.throws(() => replaceFile(newPath, databasePath), /^Error: ENOSPC$/);
+        } finally {
+            restore();
+        }
+        assert.deepStrictEqual(contents, ['new old content', 'the old content']);
+        assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
+    });
+
+    test('a file can be saved on a drive that has no way to flush it', () => {
+        fs.writeFileSync(databasePath, 'the old content');
+        fs.writeFileSync(newPath, 'new');
+        const restore = replaceFunction('fsyncSync', () => () => {
+            throw fileError('EINVAL');
+        });
+        try {
+            replaceFile(newPath, databasePath);
+        } finally {
+            restore();
+        }
+        assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'new');
+    });
+
+    test('a file that is gone is not created again', () => {
+        fs.writeFileSync(newPath, 'new');
+        assert.throws(() => replaceFile(newPath, databasePath), /ENOENT/);
+        assert.ok(!fs.existsSync(databasePath));
+    });
+
+    test('the state of a database changes with its file and with what waits in its -wal file', () => {
+        assert.strictEqual(readDatabaseFileState(databasePath), undefined);
+        const states: Array<string | undefined> = [undefined];
+        const readNext = () => {
+            const state = readDatabaseFileState(databasePath);
+            assert.ok(!states.includes(state), 'This should be a new state');
+            states.push(state);
+        };
+        fs.writeFileSync(databasePath, 'content');
+        readNext();
+        fs.writeFileSync(`${databasePath}-wal`, 'changes');
+        readNext();
+        fs.writeFileSync(`${databasePath}-wal`, 'more changes');
+        readNext();
+        fs.writeFileSync(databasePath, 'more content');
+        readNext();
+    });
+
+    test('the state of a database stays the same while it is only read', () => {
+        fs.writeFileSync(databasePath, 'content');
+        const state = readDatabaseFileState(databasePath);
+        fs.writeFileSync(`${databasePath}-wal`, '');
+        fs.writeFileSync(`${databasePath}-shm`, 'an index of the -wal file');
+        assert.strictEqual(readDatabaseFileState(databasePath), state);
+    });
+
+    test('the state of a database changes even if its size and time stay the same', () => {
+        const time = new Date('2026-01-01');
+        fs.writeFileSync(databasePath, 'content 1');
+        fs.utimesSync(databasePath, time, time);
+        const state = readDatabaseFileState(databasePath);
+        fs.writeFileSync(databasePath, 'content 2');
+        fs.utimesSync(databasePath, time, time);
+        assert.notStrictEqual(readDatabaseFileState(databasePath), state);
+    });
+});
+
+function fileError(code: string): Error {
+    return Object.assign(new Error(code), { code });
+}
+
+/** Puts another function in the place of one in Node's `fs`, and returns a way to undo that. */
+function replaceFunction(name: 'writeSync' | 'fsyncSync', create: (original: any) => (...parameters: any[]) => unknown): () => void {
+    const originalFs = require('fs') as any;
+    const original = originalFs[name];
+    originalFs[name] = create(original);
+    return () => {
+        originalFs[name] = original;
+    };
+}

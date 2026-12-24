@@ -8,9 +8,19 @@
 
 ### Fixed
 
+- Suggestions in the SQL editor now show their icons. They were empty squares, because the page did not allow the editor's own icon font.
+- The SQL editor now marks characters outside quoted text that are invisible or easy to confuse, such as a non-breaking space copied from a web page. This needs a web worker, which could never start inside VS Code. The page also logged an error 30 seconds after a database was opened.
+- The suggestions in the SQL editor and the box with details beside them are now shown in full. The edge of the panel cut them off, in a narrow editor so far that the names could not be read. The text in the box also sat too low.
+- The SQL editor now shows partly transparent colors of the theme. They were bright red, such as the border of the suggestions in most themes and selected text in Monokai. The text of the suggestions has the colors of the theme now, too.
+- The SQL editor can now be read in the light high contrast theme. It had the colors for a black background, so numbers were white on white.
+- The SQL editor now also suggests tables when the first letters of the name are already there, for example after you close the suggestions and press Ctrl+Space. Before, tables only appeared right after a word like FROM and a space. Tables are no longer suggested after words like DESC, where Enter could write the name of a table instead of LIMIT.
+- Clicking Execute Query no longer freezes the page when the SQL editor holds a long script, moves the cursor to the start, or empties the undo history.
+- Running a query with Cmd+Enter on a Mac, or Ctrl+Enter on Windows and Linux, no longer adds an empty line to the SQL.
 - The Schema, Query, Data, and ER Diagram tabs now stay in reach in a narrow editor. They move closer together and then take two rows. Before, the ER Diagram tab could end up outside the page, where it could not be clicked. A wide list of tables now gives way so that the tabs keep some room.
 - High contrast themes now show which tab is active, and give the Generate ER Diagram, Retry, and Try Again buttons a visible edge.
 - The ER diagram now shows its Zoom In, Zoom Out, Reset, Fit, and Export PNG buttons, in a bar above the drawing. They were always hidden and could not have worked. Export PNG saves the whole diagram in the colors of your theme.
+- A new Refresh button above the ER diagram draws it again with the tables as they are now. Before, a table that was added later appeared only after you closed the file and opened it again.
+- The ER diagram of an encrypted database no longer fails with "Database appears to be encrypted" after another program has changed the file.
 - The ER diagram now stays fitted when the editor gets narrower or lower, until you zoom or move it. Before, tables ended up outside the page. A diagram that is drawn while another tab is open is now fitted when you come back.
 - Tables and lines in the ER diagram now keep their colors after the pointer has moved over a table.
 - For a database without tables, the ER Diagram tab now says so. Before, it stayed empty.
@@ -40,6 +50,11 @@
 - Names, file paths and error messages now appear as plain text, in the page and in VS Code's own messages and lists. Before, some were shown wrongly or cut off, and a table with a quote or a backslash in its name could have a tab that was not highlighted, or that could not be switched to or closed. Long names in messages and in the ER diagram's pop-up and error box now wrap instead of running out of the box. Messages fit into a narrow editor, and a very long one scrolls instead of filling the window.
 - The cancel button of a cell no longer saves the text. It did when it was pressed for longer than a moment, pressed near its right edge, or reached with the Tab key. Enter now works on the cancel and save buttons, and Escape cancels from them too. A cell also stays open when another window or another part of VS Code takes the focus only for an instant, and you can go on typing.
 - The message for a cell that could not be saved now says "Failed to update cell" once instead of three times, and always gives the whole reason.
+- Saving an edit could leave an encrypted (SQLCipher) database empty. Now the new content is checked first, and only a complete one replaces the old. If a save fails, the file stays as it was and a message says so, even if its tab is already closed. If a drive is unplugged in the middle of a save, the message says where a copy of the old content is.
+- Encrypted databases no longer leave decrypted copies in the temporary folder. A copy now exists only while `sqlcipher` reads or writes the database, and only your user account can open it. Earlier versions could leave files named `decrypted_*.db` there. You can delete them after restarting VS Code.
+- An edit to an encrypted database now keeps its `user_version`, `application_id` and WAL mode, and the permissions of the file. Before, it reset them.
+- An encrypted database in WAL mode is no longer reloaded again and again while nobody changes it. If another program changes a large encrypted database every few seconds, the changes now appear while it goes on.
+- A query no longer fails with "Database appears to be encrypted" while the database is being reloaded.
 - Starting a cell edit no longer logs a `tables is not defined` error.
 - Opening a table that can't be loaded, such as an FTS5 full-text table, now says so in the Data tab and gives the reason. The previous table's rows used to stay on screen under the new tab, where Delete Selected still deleted from the previous table.
 - If another program deletes the open table or makes it unreadable, the Data tab now says so too. The old rows used to stay, with editing and Delete Selected still on.

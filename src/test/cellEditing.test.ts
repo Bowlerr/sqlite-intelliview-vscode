@@ -514,7 +514,7 @@ suite('Stable cell editing', () => {
     }
     type Editor = Awaited<ReturnType<typeof openEditor>>;
 
-    const NOT_SAVED = 'The text you typed in a cell could not be saved when you closed the editor.';
+    const notSaved = (reason: string) => `A change to test.sqlite was not saved. ${reason}`;
     for (const [end, close] of Object.entries({
         'its editor is closed': async (editor: Editor) => editor.close(),
         'its editor is closed without a connection': async (editor: Editor) => {
@@ -528,9 +528,9 @@ suite('Stable cell editing', () => {
             'text in an open cell is saved': { act: ({ type }) => { type('ty'); type('typed'); }, name: 'typed' },
             'text that was cancelled is not saved': { act: ({ type, cancel }) => { type('typed'); cancel(); } },
             'text that the page has sent to be saved is saved once': { act: ({ type, save }) => { type('typed'); return save('typed'); }, name: 'typed' },
-            'text that the database refuses is reported': { act: ({ type }) => type('much too long for this table'), says: [NOT_SAVED] },
-            'text with an invalid escape is reported': { act: ({ type }) => type('C:\\q', { error: 'Invalid escape' }), says: [NOT_SAVED] },
-            'text does not replace a newer value, and is reported': { act: ({ type }) => type('typed', { expectedValue: 'older' }), says: [NOT_SAVED] }
+            'text that the database refuses is reported': { act: ({ type }) => type('much too long for this table'), says: [notSaved('CHECK constraint failed: length(name)<20')] },
+            'text with an invalid escape is reported': { act: ({ type }) => type('C:\\q', { error: 'Invalid escape' }), says: [notSaved('Invalid escape')] },
+            'text does not replace a newer value, and is reported': { act: ({ type }) => type('typed', { expectedValue: 'older' }), says: [notSaved('The database now holds a different value in this cell. Cancel your change to see it, then edit it again.')] }
         })) {
             test(`${what} when ${end}`, async () => {
                 const editor = await openEditor();

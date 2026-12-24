@@ -1,0 +1,633 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { ChildProcessWithoutNullStreams, spawn, spawnSync } from 'child_process';
+import * as vscode from 'vscode';
+import initSqlJs = require('sql.js');
+import { DatabaseEditorProvider } from '../databaseEditorProvider';
+import { DatabaseService } from '../databaseService';
+import { deactivate } from '../extension';
+import { DatabaseSettings, decryptDatabase, encryptDatabase, finishSqlCipherWork, startSqlCipherWork } from '../sqlcipher';
+import { SqlCipherProgram, waitUntil } from './sqlcipherProgram';
+
+const KEY = `it's a "key"`;
+const QUOTED_KEY = `'it''s a "key"'`;
+const SETTINGS: DatabaseSettings = {
+    userVersion: 7,
+    applicationId: 4242,
+    walMode: true,
+    salt: '00112233445566778899aabbccddeeff'
+};
+// Machines without sqlcipher, such as the one that checks pull requests, use a stand-in for it.
+const sqlcipher = findProgram('sqlcipher');
+// SQLCipher 3, which some Linux systems still install, can't.
+const canKeepSalt = !sqlcipher || !/^3\./m.test(spawnSync(sqlcipher, { input: 'PRAGMA cipher_version;\n', encoding: 'utf8' }).stdout);
+
+suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, function () {
+    this.timeout(100000);
+
+    const originalTempDir = process.env.TMPDIR;
+    let folder: string;
+    let program: SqlCipherProgram;
+    let template: Buffer;
+    let tempDir: string;
+    let databasePath: string;
+    let service: DatabaseService;
+
+    suiteSetup(async function () {
+        if (process.platform === 'win32') {
+            this.skip();
+        }
+        folder = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-intelliview-encrypted-'));
+        fs.mkdirSync(path.join(folder, 'program'));
+        program = new SqlCipherProgram(path.join(folder, 'program'), sqlcipher
+            ? `'${sqlcipher}'`
+            : `env ELECTRON_RUN_AS_NODE=1 '${process.execPath}' '${path.join(__dirname, 'fakeSqlcipher.js')}'`);
+        databasePath = path.join(folder, 'people.db');
+        tempDir = path.join(folder, 'temp');
+        await encryptDatabase(await createPlainDatabase(), KEY, SETTINGS, { queries: [], results: [] },
+            encryptedPath => { template = fs.readFileSync(encryptedPath); });
+    });
+
+    suiteTeardown(() => {
+        program?.dispose();
+        if (folder) {
+            fs.rmSync(folder, { recursive: true, force: true });
+        }
+    });
+
+    setup(() => {
+        program.reset();
+        fs.mkdirSync(tempDir);
+        process.env.TMPDIR = tempDir;
+        fs.writeFileSync(databasePath, template);
+        fs.chmodSync(databasePath, 0o640);
+        fs.rmSync(`${databasePath}-wal`, { force: true });
+        service = new DatabaseService();
+    });
+
+    teardown(async () => {
+        service.closeDatabase();
+        await finishSqlCipherWork();
+        startSqlCipherWork();
+        if (originalTempDir === undefined) {
+            delete process.env.TMPDIR;
+        } else {
+            process.env.TMPDIR = originalTempDir;
+        }
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    async function rename(newName: string): Promise<void> {
+        const { rowIdentities } = await service.getTableDataPaginated('people', 1, 10);
+        await service.updateCellData('people', rowIdentities[0]!, 'name', newName);
+    }
+
+    /** The names in the file, which is read by a connection of its own. */
+    async function namesInFile(): Promise<unknown[]> {
+        const reader = new DatabaseService();
+        await reader.openDatabase(databasePath, KEY);
+        const { values } = await reader.executeQuery('SELECT name FROM people ORDER BY id');
+        reader.closeDatabase();
+        return values.map(([name]) => name);
+    }
+
+    function assertNothingLeft(): void {
+        assert.deepStrictEqual(fs.readdirSync(tempDir), []);
+    }
+
+    for (const [step, run] of [['encrypted', 2], ['checked', 3]] as const) {
+        test(`completes a save when the connection is closed while the new file is being ${step}`, async () => {
+            await service.openDatabase(databasePath, KEY);
+            const pause = program.pause('before', run);
+            const save = rename('Zoe');
+            await pause.reached();
+            service.closeDatabase();
+            pause.end();
+            await save;
+            assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
+            assertNothingLeft();
+        });
+    }
+
+    test('does not open a database that has been closed meanwhile', async () => {
+        const pause = program.pause('after', 1);
+        const refused = assert.rejects(service.openDatabase(databasePath, KEY), /closed before it had finished opening/);
+        await pause.reached();
+        service.closeDatabase();
+        pause.end();
+        await refused;
+        await assert.rejects(service.getTables(), /not opened/);
+    });
+
+    test('opens a file only after a save that is still going on', async () => {
+        await service.openDatabase(databasePath, KEY);
+        const pause = program.pause('before', 2);
+        const save = rename('Zoe');
+        await pause.reached();
+        service.closeDatabase();
+        const names = namesInFile();
+        pause.end();
+        assert.deepStrictEqual(await names, ['Zoe', 'Ben', 'Cleo']);
+        await save;
+    });
+
+    for (const [fault, message] of [['lose', /left as it was/], ['fail', /disk I\/O error/]] as const) {
+        test(`keeps the file and reports the reason when sqlcipher ${fault === 'lose' ? 'silently copies nothing' : 'fails'}`, async () => {
+            await service.openDatabase(databasePath, KEY);
+            program.setFault(fault);
+            await assert.rejects(rename('Zoe'), message);
+            assert.ok(fs.readFileSync(databasePath).equals(template));
+            assert.deepStrictEqual((await service.executeQuery('SELECT name FROM people WHERE id = 1')).values, [['Ann']]);
+
+            program.setFault(undefined);
+            await rename('Zoe');
+            assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
+            assertNothingLeft();
+        });
+    }
+
+    for (const [missing, change] of [['a row', 'DELETE FROM people WHERE id = 3'], ['a view', 'DROP VIEW first_names']]) {
+        test(`keeps the file when ${missing} is missing in the new one`, async () => {
+            await service.openDatabase(databasePath, KEY);
+            const pause = program.pause('before', 2);
+            const refused = assert.rejects(rename('Zoe'), /left as it was.*Tables or rows are missing/);
+            await pause.reached();
+            const [privateFolder] = fs.readdirSync(tempDir);
+            fs.writeFileSync(path.join(tempDir, privateFolder, 'decrypted.db'), await createPlainDatabase(change));
+            pause.end();
+            await refused;
+            assert.ok(fs.readFileSync(databasePath).equals(template));
+            assertNothingLeft();
+        });
+    }
+
+    test('keeps everything else in the file when a cell is edited', async () => {
+        await service.openDatabase(databasePath, KEY);
+        await rename('Zoe');
+        await rename('Zack');
+        assert.deepStrictEqual((await decryptDatabase(databasePath, KEY)).settings, { ...SETTINGS, salt: canKeepSalt ? SETTINGS.salt : undefined });
+        assert.strictEqual(fs.statSync(databasePath).mode & 0o777, 0o640);
+        await service.openDatabase(databasePath, KEY);
+        const { values } = await service.executeQuery(`SELECT (SELECT count(*) FROM "odd ""name""") || ' ' ||
+            (SELECT count(*) FROM first_names) || ' ' || (SELECT body FROM notes) || ' ' || (SELECT group_concat(name, ' ') FROM
+            (SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY name))`);
+        assert.deepStrictEqual(values, [['2 3 a note people_by_name people_deleted']]);
+    });
+
+    test('leaves no decrypted copy while a database is open, nor after another one has been opened', async () => {
+        await service.openDatabase(databasePath, KEY);
+        assertNothingLeft();
+        await service.openDatabase(databasePath, KEY);
+        // SQLCipher 3 has other words for it, and they are passed on as they are.
+        await assert.rejects(service.openDatabase(databasePath, 'wrong key'), /key does not match|file is encrypted or is not a database/);
+        assertNothingLeft();
+    });
+
+    test('lets nobody else read the data while it is decrypted', async () => {
+        const reading = program.pause('after', 1);
+        const opening = service.openDatabase(databasePath, KEY);
+        await reading.reached();
+        assertOnlyUserCanRead(tempDir);
+        reading.end();
+        await opening;
+
+        const writing = program.pause('before', 2);
+        const save = rename('Zoe');
+        await writing.reached();
+        assertOnlyUserCanRead(tempDir);
+        writing.end();
+        await save;
+    });
+
+    suite('that another program has open', () => {
+        let otherProgram: ChildProcessWithoutNullStreams;
+
+        setup(async function () {
+            if (!sqlcipher) {
+                this.skip();
+            }
+            otherProgram = spawn(sqlcipher, [databasePath]);
+            await ask(`PRAGMA key = ${QUOTED_KEY}; PRAGMA journal_mode = DELETE;`);
+        });
+
+        teardown(() => {
+            otherProgram?.kill();
+        });
+
+        /** Returns what the other program answers. */
+        async function ask(sql: string): Promise<string> {
+            let output = '';
+            const listener = (data: Buffer) => { output += data; };
+            otherProgram.stdout.on('data', listener);
+            otherProgram.stderr.on('data', listener);
+            otherProgram.stdin.write(`${sql}\nSELECT 'end of the answer';\n`);
+            await waitUntil(() => output.includes('end of the answer'), 'the other program had answered');
+            otherProgram.stdout.off('data', listener);
+            otherProgram.stderr.off('data', listener);
+            return output.replace('end of the answer', '').trim();
+        }
+
+        test('waits while it is writing', async () => {
+            await ask(`BEGIN EXCLUSIVE; UPDATE people SET name = 'Zoe' WHERE id = 1;`);
+            const opening = service.openDatabase(databasePath, KEY);
+            await waitUntil(() => program.runs === 1, 'the database was being opened');
+            setTimeout(() => void ask('COMMIT;'), 1000);
+            await opening;
+            assert.deepStrictEqual((await service.executeQuery('SELECT name FROM people WHERE id = 1')).values, [['Zoe']]);
+        });
+
+        test('lets it go on after a save, which moves tables to other pages', async function () {
+            if (!canKeepSalt) {
+                this.skip();
+            }
+            await ask(`CREATE TABLE numbers(n INTEGER PRIMARY KEY, text);
+                WITH RECURSIVE count(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM count WHERE n < 3000)
+                INSERT INTO numbers SELECT n, 'number ' || n FROM count;
+                CREATE TABLE visits(id INTEGER PRIMARY KEY);`);
+            const findVisits = `SELECT rootpage FROM sqlite_master WHERE name = 'visits';`;
+            const pages = new Set([await ask(findVisits)]);
+            for (const visit of [1, 2, 3]) {
+                await service.openDatabase(databasePath, KEY);
+                await rename(`Visitor ${visit}`);
+                assert.strictEqual(await ask(`INSERT INTO visits VALUES (${visit}); SELECT count(*) FROM visits; PRAGMA integrity_check;`), `${visit}\nok`);
+                pages.add(await ask(findVisits));
+            }
+            assert.ok(pages.size > 1, 'This test needs a table that moves');
+        });
+    });
+
+    test('gives the file another schema version with each save', async () => {
+        const readVersion = () => spawnSync('sqlcipher', [databasePath], {
+            input: `PRAGMA key = ${QUOTED_KEY};\nPRAGMA schema_version;\n`, encoding: 'utf8'
+        }).stdout.match(/^\d+$/m)?.[0];
+        await service.openDatabase(databasePath, KEY);
+        const versions = [readVersion()];
+        for (const name of ['Zoe', 'Zack']) {
+            await rename(name);
+            versions.push(readVersion());
+        }
+        assert.ok(!versions.includes(undefined));
+        assert.strictEqual(new Set(versions).size, 3, versions.join());
+    });
+
+    test('waits for a save when VS Code is closing', async () => {
+        await service.openDatabase(databasePath, KEY);
+        const save = rename('Zoe');
+        await waitUntil(() => program.runs >= 2, 'the save began');
+        await finishSqlCipherWork(50000);
+        assertNothingLeft();
+        await save;
+        startSqlCipherWork();
+        assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
+    });
+
+    test('stops what takes too long when VS Code is closing, and still cleans up', async () => {
+        await service.openDatabase(databasePath, KEY);
+        const pause = program.pause('before', 2);
+        const refused = assert.rejects(rename('Zoe'), /SIGTERM/);
+        await pause.reached();
+        await finishSqlCipherWork(50);
+        assertNothingLeft();
+        await refused;
+        assert.ok(fs.readFileSync(databasePath).equals(template));
+    });
+
+    test('leaves no decrypted copy when VS Code closes while a database is being opened, and starts nothing after that', async () => {
+        const pause = program.pause('after', 1);
+        const opening = service.openDatabase(databasePath, KEY).catch(() => undefined);
+        await pause.reached();
+        const closing = deactivate();
+        pause.end();
+        await closing;
+        await opening;
+        assertNothingLeft();
+        await assert.rejects(service.openDatabase(databasePath, KEY), /VS Code is closing/);
+        assert.strictEqual(program.runs, 1);
+        assertNothingLeft();
+    });
+
+    test('deletes what a VS Code that was killed has left when the next one starts', () => {
+        const endedProcess = spawnSync(process.execPath, ['--version'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+        const others = ['decrypted.db', `sqlite-intelliview-${process.pid}-abc`, 'sqlite-intelliview-files-abc', 'sqlite-intelliview-kept-abc'];
+        for (const name of [`sqlite-intelliview-${endedProcess.pid}-abc`, ...others]) {
+            fs.mkdirSync(path.join(tempDir, name));
+            fs.writeFileSync(path.join(tempDir, name, 'decrypted.db'), 'data');
+        }
+        startSqlCipherWork();
+        assert.deepStrictEqual(fs.readdirSync(tempDir).sort(), others.sort());
+    });
+
+    suite('in an editor', () => {
+        /** What VS Code shows outside of the page. */
+        let shownErrors: string[];
+        const { showErrorMessage } = vscode.window;
+
+        setup(() => {
+            shownErrors = [];
+            (vscode.window as any).showErrorMessage = (message: string) => { shownErrors.push(message); };
+        });
+
+        teardown(() => {
+            (vscode.window as any).showErrorMessage = showErrorMessage;
+        });
+
+        /** Opens an editor as VS Code does, with a page that collects the messages it gets. */
+        async function openEditor(provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any) {
+            const messages: any[] = [];
+            const listeners = { message: (_: unknown) => { }, close: () => { }, fileEvent: () => { } };
+            provider.getHtmlForWebview = () => '';
+            provider.databaseWatcher = {
+                addWatcher: (_: string, listener: () => void) => { listeners.fileEvent = listener; },
+                removeWatcher: () => { }
+            };
+            const webview = {
+                postMessage: async (message: unknown) => messages.push(message) > 0,
+                onDidReceiveMessage: (listener: (message: unknown) => void) => { listeners.message = listener; }
+            };
+            let isClosed = false;
+            const panel = {
+                get webview() {
+                    if (isClosed) {
+                        throw new Error('Webview is disposed');
+                    }
+                    return webview;
+                },
+                onDidDispose: (listener: () => void) => { listeners.close = listener; }
+            };
+            const document = await provider.openCustomDocument({ fsPath: databasePath });
+            await provider.resolveCustomEditor(document, panel);
+            const received = (type: string) => messages.filter(message => message.type === type);
+
+            return {
+                provider,
+                received,
+                send: (message: object) => listeners.message({ key: KEY, ...message }),
+                /** The page leaves out the key here. */
+                query: (query: string) => listeners.message({ type: 'executeQuery', query }),
+                showPeople: () => listeners.message({ type: 'getTableData', tableName: 'people', key: KEY, page: 1, pageSize: 10 }),
+                rename: (newName: string) => listeners.message({
+                    type: 'updateCellData', tableName: 'people', requestId: newName, key: KEY,
+                    rowIdentity: received('tableData')[0].rowIdentities[0], columnName: 'name', newValue: newName
+                }),
+                waitFor: (type: string, count = 1) => waitUntil(() => received(type).length >= count, `the page received ${count} x ${type}`),
+                /** The first name in the table each time it was shown. */
+                shownNames: () => received('tableData').map(message => message.data[0][1]),
+                fileEvent: () => listeners.fileEvent(),
+                close: () => {
+                    isClosed = true;
+                    listeners.close();
+                    document.dispose();
+                }
+            };
+        }
+
+        test('opens the database once for requests that come at the same time', async () => {
+            const editor = await openEditor();
+            editor.send({ type: 'requestDatabaseInfo' });
+            editor.showPeople();
+            editor.send({ type: 'getTableSchema', tableName: 'people' });
+            editor.query('SELECT 1');
+            await Promise.all(['databaseInfo', 'tableData', 'tableSchema', 'queryResult'].map(type => editor.waitFor(type)));
+            assert.strictEqual(program.runs, 1);
+            editor.close();
+            assertNothingLeft();
+        });
+
+        test('answers the page after a reload while the database is being opened', async () => {
+            const pause = program.pause('before', 1);
+            const editor = await openEditor();
+            editor.showPeople();
+            await pause.reached();
+            editor.send({ type: 'reloadDatabase' });
+            pause.end();
+            await Promise.all(['databaseReloaded', 'tableData'].map(type => editor.waitFor(type)));
+            assert.deepStrictEqual(editor.received('error'), []);
+            assert.strictEqual(editor.received('databaseInfo').length, 1);
+            editor.close();
+            await finishSqlCipherWork();
+            assertNothingLeft();
+        });
+
+        test('leaves nothing behind when it is closed while the database is being opened', async () => {
+            const pause = program.pause('after', 1);
+            const editor = await openEditor();
+            editor.showPeople();
+            await pause.reached();
+            const [{ dbService }] = editor.provider.openings.values();
+            editor.close();
+            pause.end();
+            await finishSqlCipherWork(50000);
+            assertNothingLeft();
+            assert.strictEqual(dbService.db, null);
+        });
+
+        test('reads the database anew when it is opened again right after it was closed', async () => {
+            const pause = program.pause('after', 1);
+            const closedEditor = await openEditor();
+            closedEditor.send({ type: 'requestDatabaseInfo' });
+            await pause.reached();
+            closedEditor.close();
+            await service.openDatabase(databasePath, KEY);
+            await rename('Zoe');
+            const editor = await openEditor(closedEditor.provider);
+            editor.showPeople();
+            pause.end();
+            await editor.waitFor('tableData');
+            assert.deepStrictEqual(editor.shownNames(), ['Zoe']);
+            // What the closed editor had asked for must not end this connection.
+            editor.query('SELECT 1');
+            await editor.waitFor('queryResult');
+            assert.strictEqual(program.runs, 5);
+            editor.close();
+        });
+
+        test('answers a query without a key when the database has to be read again for it', async () => {
+            const editor = await openEditor();
+            editor.send({ type: 'requestDatabaseInfo' });
+            await editor.waitFor('databaseInfo');
+            await service.openDatabase(databasePath, KEY);
+            await rename('Zoe');
+            editor.fileEvent();
+            editor.query('SELECT name FROM people WHERE id = 1');
+            await editor.waitFor('queryResult');
+            assert.deepStrictEqual(editor.received('queryResult')[0].data, [['Zoe']]);
+            assert.deepStrictEqual(editor.received('error'), []);
+            editor.close();
+        });
+
+        test('tries a database that could not be opened again only after it has changed', async () => {
+            program.setFault('fail');
+            const editor = await openEditor();
+            editor.showPeople();
+            await editor.waitFor('error');
+            editor.fileEvent();
+            assert.strictEqual(editor.received('externalDatabaseChanged').length, 0);
+            fs.appendFileSync(databasePath, 'more');
+            editor.fileEvent();
+            assert.strictEqual(editor.received('externalDatabaseChanged').length, 1);
+            editor.close();
+        });
+
+        test('saves an edit that is waiting for the database when VS Code is closing', async () => {
+            const editor = await openEditor();
+            editor.showPeople();
+            await editor.waitFor('tableData');
+            // Another program has written to the database. Reading it again begins with this file.
+            fs.writeFileSync(`${databasePath}-wal`, 'changes');
+            const pause = program.pause('before', 2);
+            editor.fileEvent();
+            await pause.reached();
+            editor.rename('Zoe');
+            const closing = finishSqlCipherWork(50000);
+            pause.end();
+            await closing;
+            assert.strictEqual(editor.received('cellUpdateSuccess').length, 1);
+            assertNothingLeft();
+            editor.close();
+        });
+
+        test('completes a save after it was closed', async () => {
+            const editor = await openEditor();
+            editor.showPeople();
+            await editor.waitFor('tableData');
+            const pause = program.pause('before', 2);
+            editor.rename('Zoe');
+            await pause.reached();
+            editor.close();
+            pause.end();
+            assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
+            assert.deepStrictEqual(shownErrors, []);
+            assertNothingLeft();
+        });
+
+        for (const [change, message] of [
+            ['a cell', { type: 'updateCellData', requestId: '1', columnName: 'name', newValue: 'Zoe' }],
+            ['selected rows', { type: 'deleteRows', requestId: '1' }],
+            ['a row', { type: 'deleteRow', rowId: { id: 1 } }]
+        ] as const) {
+            test(`reports that a change to ${change} was not saved even after it was closed`, async () => {
+                const editor = await openEditor();
+                editor.showPeople();
+                await editor.waitFor('tableData');
+                const { rowIdentities } = editor.received('tableData')[0];
+                const pause = program.pause('before', 2);
+                editor.send({ tableName: 'people', rowIdentity: rowIdentities[0], rowIdentities, ...message });
+                await pause.reached();
+                editor.close();
+                program.setFault('fail');
+                pause.end();
+                await waitUntil(() => shownErrors.length > 0, 'the failure was reported');
+                assert.match(shownErrors[0], /^A change to .+ was not saved\. .*disk I\/O error/);
+                assert.doesNotMatch(shownErrors[0], /Failed to restore/);
+                assert.ok(fs.readFileSync(databasePath).equals(template));
+                assertNothingLeft();
+            });
+        }
+
+        test('saves an edit that was still waiting for another one when it was closed', async () => {
+            const editor = await openEditor();
+            editor.showPeople();
+            await editor.waitFor('tableData');
+            const pause = program.pause('before', 2);
+            editor.rename('Zoe');
+            editor.rename('Zack');
+            await pause.reached();
+            editor.close();
+            pause.end();
+            await finishSqlCipherWork(50000);
+            startSqlCipherWork();
+            assert.deepStrictEqual(await namesInFile(), ['Zack', 'Ben', 'Cleo']);
+            assert.deepStrictEqual(shownErrors, []);
+        });
+
+        test('does not take its own reading and saving for a change from outside', async () => {
+            const pause = program.pause('before', 1);
+            const editor = await openEditor();
+            editor.showPeople();
+            await pause.reached();
+            // This is what sqlcipher does when it reads a database in WAL mode.
+            fs.writeFileSync(`${databasePath}-wal`, '');
+            editor.fileEvent();
+            pause.end();
+            await editor.waitFor('tableData');
+            editor.fileEvent();
+            fs.rmSync(`${databasePath}-wal`, { force: true });
+            editor.fileEvent();
+            editor.rename('Zoe');
+            await editor.waitFor('cellUpdateSuccess');
+            editor.fileEvent();
+            await new Promise(resolve => setTimeout(resolve, 50));
+            assert.deepStrictEqual(editor.received('externalDatabaseChanged'), []);
+            assert.strictEqual(program.runs, 3);
+            editor.close();
+        });
+
+        test('shows what another program has changed', async () => {
+            const editor = await openEditor();
+            editor.showPeople();
+            await editor.waitFor('tableData');
+            await service.openDatabase(databasePath, KEY);
+            await rename('Zoe');
+            editor.fileEvent();
+            await editor.waitFor('tableData', 2);
+            assert.deepStrictEqual(editor.shownNames(), ['Ann', 'Zoe']);
+            assert.strictEqual(editor.received('externalDatabaseChanged').length, 1);
+            editor.close();
+        });
+
+        test('shows a database that is changed while it is being opened, and then the change', async () => {
+            const pause = program.pause('after', 1);
+            const editor = await openEditor();
+            editor.showPeople();
+            await pause.reached();
+            await service.openDatabase(databasePath, KEY);
+            await rename('Zoe');
+            editor.fileEvent();
+            pause.end();
+            await editor.waitFor('tableData', 2);
+            assert.deepStrictEqual(editor.shownNames(), ['Ann', 'Zoe']);
+            editor.close();
+        });
+    });
+});
+
+function findProgram(name: string): string | undefined {
+    const files = (process.env.PATH ?? '').split(path.delimiter).map(folder => path.join(folder, name));
+    return files.find(file => fs.existsSync(file));
+}
+
+/** A database with the kinds of tables that need care when it is copied. */
+async function createPlainDatabase(change = ''): Promise<Uint8Array> {
+    const SQL = await initSqlJs({
+        locateFile: file => path.join(__dirname, '..', '..', 'node_modules', 'sql.js', 'dist', file)
+    });
+    const database = new SQL.Database();
+    try {
+        database.exec(`
+            CREATE TABLE people(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);
+            INSERT INTO people(name) VALUES ('Ann'), ('Ben'), ('Cleo');
+            CREATE TABLE "odd ""name"""(a, b, PRIMARY KEY(a, b)) WITHOUT ROWID;
+            INSERT INTO "odd ""name""" VALUES (1, 'x'), (1, 'y');
+            CREATE INDEX people_by_name ON people(name) WHERE id > 1;
+            CREATE VIEW first_names AS SELECT name FROM people;
+            CREATE TRIGGER people_deleted AFTER DELETE ON people BEGIN SELECT 1; END;
+            CREATE VIRTUAL TABLE notes USING fts3(body);
+            INSERT INTO notes VALUES ('a note');
+            ${change}
+        `);
+        return database.export();
+    } finally {
+        database.close();
+    }
+}
+
+function assertOnlyUserCanRead(directory: string): void {
+    const names = fs.readdirSync(directory);
+    assert.ok(names.length > 0, 'There should be a decrypted copy at this moment');
+    for (const name of names) {
+        const { mode } = fs.statSync(path.join(directory, name));
+        assert.strictEqual(mode & 0o077, 0, `Others can open ${name}, its mode is ${(mode & 0o777).toString(8)}`);
+    }
+}

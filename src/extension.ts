@@ -5,6 +5,7 @@ import { DatabaseEditorProvider } from './databaseEditorProvider';
 import { DatabaseExplorerProvider } from './databaseExplorerProvider';
 import { plainText } from './plainText';
 import { getSQLiteFileExtensions, isSQLiteFilePath } from './fileExtensions';
+import { finishSqlCipherWork, startSqlCipherWork } from './sqlcipher';
 
 let databaseExplorerProvider: DatabaseExplorerProvider;
 
@@ -52,6 +53,7 @@ function getActiveDatabaseUri(): vscode.Uri | undefined {
 // This method is called when your extension is activated
 // Your extension is activated the very first time the command is executed
 export function activate(context: vscode.ExtensionContext) {
+	startSqlCipherWork();
 
 	// Use the debug system to output diagnostic information in development
 	// This line of code will only be executed once when your extension is activated
@@ -243,6 +245,8 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 // This method is called when your extension is deactivated
-export function deactivate(): Promise<void> | undefined {
-	return DatabaseEditorProvider.getActiveProvider()?.saveOpenCells();
+export async function deactivate(): Promise<void> {
+	await DatabaseEditorProvider.getActiveProvider()?.saveOpenCells();
+	// Let an edit be saved that was just confirmed, and don't leave decrypted files behind.
+	return finishSqlCipherWork();
 }

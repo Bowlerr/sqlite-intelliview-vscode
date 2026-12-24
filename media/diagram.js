@@ -41,7 +41,7 @@ class D3ERDiagram {
     }
 
     // Use a small delay to ensure container is fully rendered
-    setTimeout(() => {
+    this.startTimer = setTimeout(() => {
       // Create SVG that fills the container
       this.svg = this.container
         .append("svg")
@@ -850,11 +850,14 @@ class D3ERDiagram {
 
   // Cleanup
   destroy() {
+    clearTimeout(this.startTimer);
     clearTimeout(this.autoFitTimer);
     this.sizeObserver?.disconnect();
     if (this.simulation) {
       this.simulation.stop();
     }
+    // The pointer may be on a table
+    d3.selectAll(".diagram-tooltip").remove();
     this.container.html("");
   }
 
