@@ -776,6 +776,18 @@ for (const key of ['Escape', 'Enter']) {
   });
 }
 
+test('Enter also replaces a BLOB from another program by an empty text', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('');
+  page.tables.first[1] = page.blob(65, 66);
+  await page.press('Enter');
+  assert.deepEqual(page.editors(), [[1, '']]);
+  await page.press('Enter');
+  assert.deepEqual([page.tables.first[1], page.editors()], ['', []]);
+});
+
 for (const [what, answer] of Object.entries({
   'a key that is still held down': async page => { await page.press('Enter'); await page.press('Enter', { repeat: true }); },
   'a key that is still held down on the save button': async page => { page.goToButton('save'); await page.press('Enter'); await page.press('Enter', { repeat: true }); },

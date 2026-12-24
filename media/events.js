@@ -3238,8 +3238,8 @@ function saveCellEdit(cell) {
       cellContent.textContent.trim() === "NULL");
   const editIsDirty = cell.getAttribute("data-edit-dirty") === "true";
 
-  // Check if value actually changed
-  if (newValue === originalValue && (!originalIsNull || !editIsDirty)) {
+  // Check if value actually changed. A BLOB has no original text.
+  if (newValue === originalValue && (!originalIsNull || !editIsDirty) && !cellContent?.hasAttribute("data-blob")) {
     cancelCellEdit(cell);
     return;
   }
