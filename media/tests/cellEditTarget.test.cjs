@@ -1306,14 +1306,19 @@ test('the extension knows that text in an open cell waits for an answer, so it i
   assert.deepEqual(errors(), []);
 });
 
-test('the extension can also tell whether the row of an open cell is still the same one, without the content of its BLOBs', async t => {
+test('the extension can also tell whether the row of an open cell is still the same one, but does not get long values with every letter', async t => {
   const page = await openDatabase(t);
-  page.extension.replaceRow('first', 1, page.blob(65, 66));
+  const titles = [null, 'short', 'x'.repeat(1001), page.blob(65, 66), page.blob(...Array(1001).fill(65))];
+  titles.forEach((title, index) => page.extension.replaceRow('first', index + 1, title, 'name'));
   page.openFromSidebar('first');
-  await page.doubleClick(1);
-  page.type('typed');
-  const [{ rowIdentity, expectedRow }] = page.extension.openCells;
-  assert.deepEqual([rowIdentity.revision, Array.from(expectedRow, entry => [...entry])], [page.extension.revision, [['id', 1], ['name', 'first 1']]]);
+  for (const [index, title] of titles.entries()) {
+    await page.doubleClick(index + 1);
+    page.type('typed');
+    const [{ rowIdentity, expectedRow }] = page.extension.openCells;
+    assert.equal(rowIdentity.revision, page.extension.revision);
+    assert.deepEqual(Array.from(expectedRow, entry => [...entry]), [['id', index + 1], ['name', 'name'], ...(title?.length > 1000 ? [] : [['title', title]])]);
+    await page.press('Escape');
+  }
 });
 
 for (const [way, { leave, takesFocus }] of Object.entries({

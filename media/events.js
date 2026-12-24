@@ -3340,8 +3340,8 @@ function getOpenCellEdit(cell) {
     columnName: cell.dataset.columnName,
     newValue: cell.querySelector(".cell-input").value,
     expectedValue: snapshot.pageData[localIndex][cell.dataset.column],
-    // This is sent with every letter that is typed, so it must not be large.
-    expectedRow: expectedRow.filter(([, value]) => !ArrayBuffer.isView(value)),
+    // This is sent with every letter that is typed. So long texts and BLOBs are left out, and not compared.
+    expectedRow: expectedRow.filter(([, value]) => !(value?.length > 1000)),
     key: getCurrentState().encryptionKey,
   };
   try {
