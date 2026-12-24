@@ -1602,14 +1602,15 @@ export class DatabaseService {
 
         const lockForOverwriting = await this.lockFile(databasePath, encryptionKey, true);
         try {
-            // In WAL mode there is a -shm file as long as a program has the database open.
-            const isInUse = !lockForOverwriting &&
-                (hasOpenTransaction(databasePath) || fs.existsSync(getWalFilePaths(databasePath).shmPath));
-            if (isInUse || !isUnchanged()) {
-                throw new FileChangedError();
-            }
             const newContent = content();
-            replaceFile(newContent, databasePath);
+            replaceFile(newContent, databasePath, () => {
+                // In WAL mode there is a -shm file as long as a program has the database open.
+                const isInUse = !lockForOverwriting &&
+                    (hasOpenTransaction(databasePath) || fs.existsSync(getWalFilePaths(databasePath).shmPath));
+                if (isInUse || !isUnchanged()) {
+                    throw new FileChangedError();
+                }
+            });
             return readSavedFileState(databasePath, newContent);
         } finally {
             await lockForOverwriting?.release();

@@ -95,6 +95,23 @@ suite('Database files', () => {
         assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
     });
 
+    for (const [what, write, result] of [
+        ['has changed it', () => fs.writeFileSync(databasePath, 'NEW old content'), 'NEW old content'],
+        ['has made it longer', () => fs.appendFileSync(databasePath, ' and more'), 'new old content and more'],
+        ['is in a transaction', () => fs.writeFileSync(`${databasePath}-journal`, 'what was there before'), 'new old content']
+    ] as const) {
+        test(`the end of a file is not cut off if another program ${what} while it was flushed`, () => {
+            fs.writeFileSync(databasePath, 'the old content');
+            const restore = replaceFunction('fsyncSync', () => write);
+            try {
+                replaceFile(Buffer.from('new'), databasePath);
+            } finally {
+                restore();
+            }
+            assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), result);
+        });
+    }
+
     test('a file can be saved on a drive that has no way to flush it', () => {
         fs.writeFileSync(databasePath, 'the old content');
         const restore = replaceFunction('fsyncSync', () => () => {

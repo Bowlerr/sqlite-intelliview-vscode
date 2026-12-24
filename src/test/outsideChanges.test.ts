@@ -20,7 +20,7 @@ const { getSqlite3CliInfo } = walUtils;
 const { decryptDatabase } = sqlcipher;
 const { replacePages, copyPages } = databaseLock;
 const originalFs = require('fs') as typeof fs;
-const { fstatSync } = originalFs;
+const { fstatSync, fsyncSync, readFileSync } = originalFs;
 
 // With the pages in between, the last table gets another place in the file when SQLCipher writes it anew.
 const PEOPLE = `CREATE TABLE people(id INTEGER PRIMARY KEY, name); INSERT INTO people VALUES (1,'one'),(2,'two'),(3,'three');
@@ -99,7 +99,7 @@ suite('Changes by another program', function () {
         Object.assign(walUtils, { getSqlite3CliInfo });
         Object.assign(databaseLock, { replacePages, copyPages });
         Object.assign(sqlcipher, { decryptDatabase });
-        Object.assign(originalFs, { fstatSync });
+        Object.assign(originalFs, { fstatSync, fsyncSync, readFileSync });
         service.closeDatabase();
         await Promise.all(programs.map(program => program.close()));
         fs.rmSync(folder, { recursive: true, force: true });
@@ -702,6 +702,39 @@ suite('Changes by another program', function () {
             await program.run('COMMIT');
             assert.strictEqual(await program.run('SELECT * FROM people; SELECT count(*) FROM visits'), '1|edited 2|two 3|three 3');
         });
+
+        test('what they add while the previous content of the file is read is kept too', async () => {
+            await start().run(PEOPLE);
+            await service.openDatabase(databasePath);
+            Object.assign(originalFs, {
+                readFileSync: (file: number | string, ...options: []) => {
+                    const content = readFileSync(file, ...options);
+                    if (typeof file === 'number') {
+                        Object.assign(originalFs, { readFileSync });
+                        spawnSync(sqlite3, [databasePath, 'INSERT INTO visits VALUES (1)']);
+                    }
+                    return content;
+                }
+            });
+            await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+            assert.strictEqual(await start().run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 1 ok');
+        });
+
+        for (const autoVacuum of [0, 1]) {
+            test(`what they add while the file is flushed to the disk is not cut off${autoVacuum ? ', even if the file gets shorter' : ''}`, async () => {
+                await start().run(`PRAGMA auto_vacuum=${autoVacuum}; ${PEOPLE}; INSERT INTO people VALUES (4, hex(zeroblob(9000)))`);
+                await service.openDatabase(databasePath);
+                Object.assign(originalFs, {
+                    fsyncSync: (file: number) => {
+                        Object.assign(originalFs, { fsyncSync });
+                        fsyncSync(file);
+                        spawnSync(sqlite3, [databasePath, 'INSERT INTO pages SELECT * FROM pages']);
+                    }
+                });
+                await service.deleteRows('people', [person(4)]);
+                assert.strictEqual(await start().run('SELECT count(*) FROM people; SELECT count(*) FROM pages; PRAGMA integrity_check'), '3 80 ok');
+            });
+        }
 
         test('a database in WAL mode is not edited while another program has it open', async () => {
             const program = start();
