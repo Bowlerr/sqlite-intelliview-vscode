@@ -3,7 +3,6 @@
 import * as vscode from 'vscode';
 import { DatabaseEditorProvider } from './databaseEditorProvider';
 import { DatabaseExplorerProvider } from './databaseExplorerProvider';
-import { isUnencryptedDatabase } from './isUnencryptedDatabase';
 import { plainText } from './plainText';
 import { getSQLiteFileExtensions, isSQLiteFilePath } from './fileExtensions';
 import { finishSqlCipherWork, startSqlCipherWork } from './sqlcipher';
@@ -148,6 +147,7 @@ export function activate(context: vscode.ExtensionContext) {
 				const provider = DatabaseEditorProvider.getActiveProvider();
 				let connectedOrOpened = false;
 				if (provider) {
+					await provider.checkForChanges(dbUri.fsPath);
 					for (let attempt = 0; attempt < 10; attempt++) {
 						try {
 							const connected = await provider.connectOpenEditor(dbUri.fsPath, encryptionKey);
@@ -162,10 +162,11 @@ export function activate(context: vscode.ExtensionContext) {
 					}
 				}
 
-				if (connectedOrOpened) {
-					vscode.window.showInformationMessage(isUnencryptedDatabase(dbUri.fsPath)
-						? 'This database is not encrypted, so it was opened without the key.'
-						: 'Connected to encrypted database successfully!');
+				const isEncrypted = connectedOrOpened ? provider?.isEncrypted(dbUri.fsPath) : undefined;
+				if (isEncrypted !== undefined) {
+					vscode.window.showInformationMessage(isEncrypted
+						? 'Connected to encrypted database successfully!'
+						: 'This database is not encrypted, so it was opened without the key.');
 				} else {
 					vscode.window.showErrorMessage(
 						'Failed to connect the encrypted database editor webview. Try reopening the database editor and running “Connect with SQLCipher Key” again.'

@@ -2,14 +2,24 @@ import * as fs from 'fs';
 
 const START = 'SQLite format 3\0';
 
-/** Whether a file is an ordinary SQLite database, which needs no key. An encrypted one starts with random bytes. */
+/**
+ * Whether a file is an ordinary SQLite database, which needs no key.
+ *
+ * An encrypted one consists of random bytes, but SQLCipher can leave the first of them readable
+ * (cipher_plaintext_header_size). At least one of these parts then still tells it apart:
+ * - Bytes 72 to 91 are always zero in an ordinary database.
+ * - Byte 20 is the space that is left free on every page. SQLCipher needs 16 bytes or more of it.
+ *   Ordinary databases have none, or 12 if the SQLite of macOS has created them.
+ */
 export function isUnencryptedDatabase(filePath: string): boolean {
     let file: number | undefined;
     try {
         file = fs.openSync(filePath, 'r');
-        const start = Buffer.alloc(START.length);
-        fs.readSync(file, start, 0, start.length, 0);
-        return start.toString('latin1') === START;
+        const header = Buffer.alloc(100);
+        fs.readSync(file, header, 0, header.length, 0);
+        return header.toString('latin1', 0, START.length) === START
+            && header.subarray(72, 92).every(byte => byte === 0)
+            && header[20] < 16;
     } catch {
         return false;
     } finally {

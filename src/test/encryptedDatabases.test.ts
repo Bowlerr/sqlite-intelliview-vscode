@@ -7,7 +7,8 @@ import * as vscode from 'vscode';
 import initSqlJs = require('sql.js');
 import { DatabaseEditorProvider } from '../databaseEditorProvider';
 import { DatabaseService } from '../databaseService';
-import { deactivate } from '../extension';
+import { activate, deactivate } from '../extension';
+import { isUnencryptedDatabase } from '../isUnencryptedDatabase';
 import { DatabaseSettings, decryptDatabase, encryptDatabase, finishSqlCipherWork, startSqlCipherWork } from '../sqlcipher';
 import { SqlCipherProgram, waitUntil } from './sqlcipherProgram';
 
@@ -187,6 +188,25 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
     });
 
+    test('uses the key for an encrypted database whose first bytes are readable', async () => {
+        const plain = Buffer.from(await createPlainDatabase());
+        const isUnencrypted = (content: Buffer) => {
+            fs.writeFileSync(databasePath, content);
+            return isUnencryptedDatabase(databasePath);
+        };
+        assert.strictEqual(isUnencrypted(plain), true);
+        // Byte 20 is the space that is left free on every page. The SQLite of macOS leaves 12 bytes, SQLCipher more.
+        plain[20] = 12;
+        assert.strictEqual(isUnencrypted(plain), true);
+        plain[20] = 80;
+        for (const readable of [16, 32, 112]) {
+            const encrypted = Buffer.concat([plain.subarray(0, readable), Buffer.alloc(4096 - readable, 7)]);
+            assert.strictEqual(isUnencrypted(encrypted), false, `with ${readable} readable bytes`);
+        }
+        await assert.rejects(service.openDatabase(databasePath, KEY), /Invalid encryption key/);
+        assert.strictEqual(program.runs, 1);
+    });
+
     test('leaves no decrypted copy while a database is open, nor after another one has been opened', async () => {
         await service.openDatabase(databasePath, KEY);
         assertNothingLeft();
@@ -334,19 +354,48 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         /** What VS Code shows outside of the page. */
         let shownErrors: string[];
         let shownWarnings: string[];
-        const { showErrorMessage, showWarningMessage } = vscode.window;
+        let undoReplacements: (() => void)[];
 
         setup(() => {
             shownErrors = [];
             shownWarnings = [];
-            (vscode.window as any).showErrorMessage = (message: string) => { shownErrors.push(message); };
-            (vscode.window as any).showWarningMessage = (message: string) => { shownWarnings.push(message); };
+            undoReplacements = [];
+            replace(vscode.window, {
+                showErrorMessage: (message: string) => { shownErrors.push(message); },
+                showWarningMessage: (message: string) => { shownWarnings.push(message); }
+            });
         });
 
         teardown(() => {
-            (vscode.window as any).showErrorMessage = showErrorMessage;
-            (vscode.window as any).showWarningMessage = showWarningMessage;
+            undoReplacements.forEach(undo => undo());
         });
+
+        /** Replaces functions of VS Code until the end of the test. */
+        function replace(partOfVSCode: any, functions: object): void {
+            const originals = Object.fromEntries(Object.keys(functions).map(name => [name, partOfVSCode[name]]));
+            undoReplacements.push(() => Object.assign(partOfVSCode, originals));
+            Object.assign(partOfVSCode, functions);
+        }
+
+        /** Activates the extension without registering it in VS Code. The user picks the database and enters its key. */
+        function activateExtension() {
+            const shownMessages: string[] = [];
+            const commands: Record<string, () => Promise<void>> = {};
+            let provider: any;
+            replace(vscode.commands, {
+                registerCommand: (name: string, command: () => Promise<void>) => { commands[name] = command; },
+                executeCommand: async () => undefined
+            });
+            replace(vscode.window, {
+                registerCustomEditorProvider: (_: string, registered: unknown) => { provider = registered; },
+                createTreeView: () => undefined,
+                showInputBox: async () => KEY,
+                showOpenDialog: async () => [{ scheme: 'file', fsPath: databasePath }],
+                showInformationMessage: (message: string) => { shownMessages.push(message); }
+            });
+            activate({ subscriptions: [] as unknown[] } as vscode.ExtensionContext);
+            return { provider, shownMessages, connect: commands['sqlite-intelliview-vscode.connectWithKey'] };
+        }
 
         /** Opens an editor as VS Code does, with a page that collects the messages it gets. */
         async function openEditor(provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any) {
@@ -487,6 +536,63 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             assert.strictEqual(editor.received('erDiagram')[0].error, undefined);
             assert.deepStrictEqual(editor.shownNames(), ['Ann', 'Zoe', 'Eve']);
             assert.deepStrictEqual(shownWarnings, ['people.db is no longer encrypted. Edits are saved unencrypted.']);
+            editor.close();
+        });
+
+        test('says that a database was decrypted when it is opened again without a key', async () => {
+            const closedEditor = await openEditor();
+            closedEditor.send({ type: 'requestDatabaseInfo' });
+            await closedEditor.waitFor('databaseInfo');
+            closedEditor.close();
+            fs.writeFileSync(databasePath, await createPlainDatabase());
+            const editor = await openEditor(closedEditor.provider);
+            editor.send({ type: 'requestDatabaseInfo', key: '' });
+            await editor.waitFor('databaseInfo');
+            assert.deepStrictEqual(shownWarnings, ['people.db is no longer encrypted. Edits are saved unencrypted.']);
+            editor.close();
+        });
+
+        test('does not say so of an encrypted database that is closed while a request waits for it', async () => {
+            const editor = await openEditor();
+            editor.send({ type: 'requestDatabaseInfo' });
+            await editor.waitFor('databaseInfo');
+            editor.send({ type: 'getTableSchema', tableName: 'people' });
+            editor.send({ type: 'reloadDatabase' });
+            await editor.waitFor('databaseReloaded');
+            assert.deepStrictEqual(shownWarnings, []);
+            editor.close();
+        });
+
+        test('reads a changed file again before the command connects it, and says how it is open', async () => {
+            const { provider, connect, shownMessages } = activateExtension();
+            const editor = await openEditor(provider);
+            await connect();
+            assert.strictEqual(shownMessages.pop(), 'Connected to encrypted database successfully!');
+            // No file event tells the editor about this.
+            fs.writeFileSync(databasePath, await createPlainDatabase(`UPDATE people SET name = 'Eve' WHERE id = 2;`));
+            await connect();
+            assert.strictEqual(shownMessages.pop(), 'This database is not encrypted, so it was opened without the key.');
+            editor.showPeople();
+            await editor.waitFor('tableData');
+            editor.rename('Zoe');
+            await editor.waitFor('cellUpdateSuccess');
+            assert.strictEqual(fs.readFileSync(databasePath).toString('latin1', 0, 15), 'SQLite format 3');
+            assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Eve', 'Cleo']);
+            editor.close();
+        });
+
+        test('says so if the editor cannot open the database that the command connects', async () => {
+            const { provider, connect, shownMessages } = activateExtension();
+            const editor = await openEditor(provider);
+            // The Database Explorer opens it first.
+            const pause = program.pause('before', 2);
+            const connecting = connect();
+            await pause.reached();
+            program.setFault('fail');
+            pause.end();
+            await connecting;
+            assert.match(shownErrors.join(), /^Failed to connect the encrypted database editor webview/);
+            assert.ok(!shownMessages.includes('Connected to encrypted database successfully!'));
             editor.close();
         });
 

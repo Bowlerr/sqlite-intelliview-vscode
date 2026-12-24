@@ -25,6 +25,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     private activeConnections: Map<string, DatabaseService> = new Map();
     /** The keys of open files. The page leaves the key out of some requests, which can come while there is no connection. */
     private encryptionKeys: Map<string, string> = new Map();
+    /** Databases that were encrypted when an editor last used them, also after it was closed */
+    private encryptedDatabases: Set<string> = new Set();
     /** Connections that are still being opened, with the same keys as activeConnections */
     private openings: Map<string, { dbService: DatabaseService; connection: Promise<DatabaseService> }> = new Map();
     /** Databases whose files were touched while they were being opened */
@@ -1154,8 +1156,27 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         void vscode.window.showErrorMessage(plainText(`A change to ${path.basename(databasePath)} was not saved. ${reason}`));
     }
 
+    /** Whether the open editor of a database reads and saves it encrypted, or undefined if it has no connection */
+    public isEncrypted(databasePath: string): boolean | undefined {
+        const entry = Array.from(this.activeConnections).find(([connectionKey]) => connectionKey.startsWith(`${databasePath}:`));
+        return entry?.[1].isEncrypted;
+    }
+
     // Connection management methods
     private async getOrCreateConnection(databasePath: string, key?: string): Promise<DatabaseService> {
+        const connection = await this.findOrOpenConnection(databasePath, key);
+        if (connection.isEncrypted) {
+            this.encryptedDatabases.add(databasePath);
+        } else if (connection.isEncrypted === false && this.encryptedDatabases.delete(databasePath)) {
+            // The editor goes on without the key, so nothing else would tell.
+            void vscode.window.showWarningMessage(plainText(
+                `${path.basename(databasePath)} is no longer encrypted. Edits are saved unencrypted.`
+            ));
+        }
+        return connection;
+    }
+
+    private async findOrOpenConnection(databasePath: string, key?: string): Promise<DatabaseService> {
         // Normalize the key to handle undefined, null, and empty string consistently
         const normalizedKey = key || this.encryptionKeys.get(databasePath) || '';
         const connectionKey = `${databasePath}:${normalizedKey}`;
@@ -1320,6 +1341,13 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             }
         }
         return readDatabaseFileState(databasePath) !== knownState;
+    }
+
+    /** Read a file again if it has changed. No file event tells about that while monitoring is off. */
+    public async checkForChanges(databasePath: string): Promise<void> {
+        if (!this.findOpening(databasePath) && this.hasChangedOnDisk(databasePath)) {
+            await this.handleExternalDatabaseChange(databasePath);
+        }
     }
 
     public async handleExternalDatabaseChange(databasePath: string) {
