@@ -2644,9 +2644,9 @@ function handleRowsDeletionResult(message, success) {
     const stash = getTableSnapshot(wrapper);
     if (stash) stash.identitiesInvalid = true;
     if (typeof showSuccess === "function") showSuccess(`Deleted ${message.changes} row${message.changes === 1 ? "" : "s"}.`);
-    // Rows that were on their way before the deletion can have replaced the table meanwhile.
+    // Rows that were on their way before the deletion can have replaced the table meanwhile. In the new one, a cell can be open.
     requestTableSnapshot(wrapper.isConnected ? wrapper : Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
-      .find(candidate => candidate.dataset.table === message.tableName), message.totalRows);
+      .find(candidate => candidate.dataset.table === message.tableName), message.totalRows, !wrapper.isConnected);
   } else {
     updateSelectedUI(wrapper);
     if (typeof showError === "function") showError(message.message || "Could not delete rows.");

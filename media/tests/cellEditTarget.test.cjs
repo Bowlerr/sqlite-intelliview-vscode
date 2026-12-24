@@ -65,9 +65,10 @@ async function openDatabase(t, moreTables = {}) {
     /** Another program deletes a row, and its number goes to a new one. */
     replaceRow(tableName, id, title, name = tables[tableName][id]) {
       tables[tableName][id] = name;
-      titles[`${tableName} ${id}`] = title;
+      extension.titles[`${tableName} ${id}`] = title;
       extension.revision++;
     },
+    titles: {},
     /** A big database takes a while to save. Until then, everything the page sends has to wait. */
     waiting: null,
     finish() {
@@ -77,8 +78,8 @@ async function openDatabase(t, moreTables = {}) {
     },
   };
   const send = message => win.handleExtensionMessage({ data: message });
-  const columns = ['id', 'name', 'title'], titles = {};
-  const rowOf = (tableName, id) => [id, tables[tableName][id], titles[`${tableName} ${id}`] ?? null];
+  const columns = ['id', 'name', 'title'];
+  const rowOf = (tableName, id) => [id, tables[tableName][id], extension.titles[`${tableName} ${id}`] ?? null];
 
   // Answers like DatabaseEditorProvider: a save reloads the last table asked for.
   let lastLoaded;
@@ -103,30 +104,30 @@ async function openDatabase(t, moreTables = {}) {
       load(lastLoaded.tableName, true, lastLoaded.page);
     };
     // Like findObjection in src/databaseService.ts, which also wants to know whether other rows have the same text.
-    const { kind, parts, revision, texts } = rowIdentity;
+    const { kind, parts, revision, saved = [], texts } = rowIdentity;
     const now = texts ? row.map(value => typeof value === 'string' ? value : null) : row;
     const before = texts ? columns.map(column => new Map(texts).get(column)) : expectedRow;
-    const others = revision === extension.revision ? [] : [2, 1, 0].filter(column => column !== edited);
-    const changed = others.find(column => now[column] !== before[column]);
+    const others = revision === extension.revision ? [] : [2, 1, 0].filter(column => column !== edited && !saved.includes(columns[column]));
+    const changed = others.find(column => before[column] !== undefined && now[column] !== before[column]);
     if (changed !== undefined && !others.some(column => now[column] === before[column] && now[column]?.length >= 10)) {
       return refuse(anotherRow(columns[changed], row[changed], expectedValue === currentValue ? '' : currentValue),
         { kind, parts, texts: others.map(column => [columns[column], typeof row[column] === 'string' ? row[column] : null]) });
     }
     if (expectedValue !== currentValue) return refuse(newerValue(currentValue));
-    if (isKey) {
-      delete rows[id];
-      titles[`${tableName} ${value}`] = row[2];
-    }
-    rows[isKey ? value : id] = isKey ? row[1] : value;
+    row[edited] = value;
+    delete rows[id];
+    [, rows[row[0]], extension.titles[`${tableName} ${row[0]}`]] = row;
     extension.trigger(rows);
-    send({ type: 'cellUpdateSuccess', success: true, tableName, requestId, newValue: value,
-      rowIdentity: { kind, parts: [{ column: 'id', value: isKey ? value : id }], revision: extension.revision } });
+    send({ type: 'cellUpdateSuccess', success: true, tableName, requestId, columnName, newValue: value, row: rowOf(tableName, row[0]),
+      rowIdentity: { kind, parts: [{ column: 'id', value: row[0] }], revision: extension.revision } });
     load(lastLoaded.tableName, true, lastLoaded.page);
   };
   win.debug = { debug() {}, info() {}, warn() {}, error() {} };
   win.acquireVsCodeApi = () => ({
     getState() {}, setState() {},
-    postMessage(message) {
+    postMessage(sent) {
+      // What the page changes in the row from now on does not reach the extension.
+      const message = { ...sent, expectedRow: sent.expectedRow?.slice() };
       const answer = () => {
         if (message.type === 'getTableData') {
           lastLoaded = message;
@@ -152,11 +153,16 @@ async function openDatabase(t, moreTables = {}) {
   const cellIn = (row, column) => panel.querySelector(`tr[data-row-index="${row - 1}"] td[data-column-name="${column}"]`);
   const page = {
     tables, saves, extension, panel,
-    /** Click in another part of VS Code. */
+    /** The focus goes to another part of VS Code. For the page, its last element is still the active one. */
     goToTextEditor() {
-      win.document.activeElement.blur();
       hasFocus = false;
+      for (const type of ['blur', 'focusout']) win.document.activeElement.dispatchEvent(new win.FocusEvent(type, { bubbles: type === 'focusout' }));
     },
+    comeBack() {
+      hasFocus = true;
+      for (const type of ['focus', 'focusin']) win.document.activeElement.dispatchEvent(new win.FocusEvent(type, { bubbles: type === 'focusin' }));
+    },
+    clickNothing: () => win.document.activeElement.blur(),
     hasFocusedCell: () => win.document.activeElement.matches('.cell-input'),
     blob: (...bytes) => win.Uint8Array.from(bytes),
     openFromSidebar: table => find('.table-item', 'table', table).click(),
@@ -759,13 +765,13 @@ for (const [when, isHeld] of [['is saved at the same time', true], ['is edited w
     assert.deepEqual([page.tables.first, page.editors()], [{ 1: 'first 1', 2: 'first 2' }, [[1, '7'], [1, 'typed here']]]);
     assert.deepEqual(page.messages().map(message => message.startsWith(anotherRow('title', 'Pay rent'))), [true, true]);
 
-    // Once one of them is saved, the other one still asks, and then goes to the same row under its new key.
+    // Each of them has its own answer. The second one goes to the same row under its new key, even if that is not saved yet.
+    if (isHeld) page.extension.waiting = [];
     await page.answer();
-    assert.deepEqual([page.tables.first, page.editors()], [{ 2: 'first 2', 7: 'first 1' }, [[1, 'typed here']]]);
-    page.goToText();
+    if (!isHeld) assert.deepEqual([page.tables.first, page.editors()], [{ 2: 'first 2', 7: 'first 1' }, [[1, 'typed here']]]);
+    page.click(1);
     await page.answer();
-    assert.deepEqual([page.tables.first[7], page.messages().at(-1)], ['first 1', rowQuestion('title', 'Pay rent')]);
-    await page.answer();
+    if (isHeld) page.extension.finish();
     await sleep(PRESS_OVER);
     assert.deepEqual([page.tables.first, page.editors()], [{ 2: 'first 2', 7: 'typed here' }, []]);
   });
@@ -804,6 +810,58 @@ for (const [what, { title, asked, isAnswered }] of Object.entries({
     assert.deepEqual(Object.keys(page.tables.first), ['2', '7']);
   });
 }
+
+for (const order of [['name', 'id', 'title'], ['title', 'id', 'name'], ['id', 'title', 'name']]) {
+  test(`each cell of a row that may be another one needs one answer, in the order ${order.join(', ')}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.extension.replaceRow('first', 1, 'Pay rent');
+    for (const [column, typed] of Object.entries({ name: 'typed as name', id: '7', title: 'typed as title' })) {
+      await page.doubleClick(1, 0, column);
+      page.type(typed);
+      await page.press('Enter');
+    }
+    assert.equal(page.questions().length, 3);
+    for (const column of order) {
+      page.click(1, column);
+      await page.answer();
+    }
+    assert.deepEqual([page.tables.first, page.extension.titles['first 7'], page.editors()], [{ 2: 'first 2', 7: 'typed as name' }, 'typed as title', []]);
+    assert.deepEqual(page.questions(), []);
+  });
+}
+
+test('what a trigger changes in a row is no reason to ask about its next cell', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.trigger = () => { page.extension.titles['first 1'] = 'by a trigger'; };
+  await page.doubleClick(1);
+  page.type('typed here');
+  await page.doubleClick(1, 0, 'id');
+  page.type('7');
+  await sleep(LEFT_CELL_SAVED);
+  page.extension.revision++; // Another program has changed something else in the file.
+  await page.press('Enter');
+  assert.deepEqual([page.tables.first, page.editors()], [{ 2: 'first 2', 7: 'typed here' }, []]);
+  assert.deepEqual(page.messages(), ['Cell updated successfully', 'Cell updated successfully']);
+});
+
+test('nor is text in another cell of the row that is saved at the same time', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.revision++; // Another program has changed something else in the file.
+  page.extension.waiting = [];
+  for (const column of ['name', 'title']) {
+    await page.doubleClick(1, 0, column);
+    page.type(`typed as ${column}`);
+    await page.press('Enter');
+  }
+  page.extension.finish();
+  await sleep(PRESS_OVER);
+  assert.deepEqual([page.tables.first[1], page.extension.titles['first 1'], page.editors()], ['typed as name', 'typed as title', []]);
+  assert.deepEqual(page.messages(), ['Cell updated successfully', 'Cell updated successfully']);
+});
 
 test('after a newer value, the question about the row is not asked again', async t => {
   const page = await openDatabase(t);
@@ -948,18 +1006,21 @@ for (const [how, close] of Object.entries({
   });
 }
 
-test('a question does not take the focus from another part of VS Code', async t => {
-  const page = await openDatabase(t);
-  page.openFromSidebar('first');
-  await page.doubleClick(1);
-  page.type('typed here');
-  page.tables.first[1] = 'changed elsewhere';
-  page.extension.waiting = [];
-  await page.press('Enter');
-  page.goToTextEditor();
-  page.extension.finish();
-  assert.deepEqual([page.hasFocusedCell(), page.questions().length], [false, 1]);
-});
+for (const isInTextEditor of [true, false]) {
+  test(`a question ${isInTextEditor ? 'does not take the focus from another part of VS Code' : 'gives the focus back to its cell if nothing else has it'}`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('typed here');
+    page.tables.first[1] = 'changed elsewhere';
+    page.extension.waiting = [];
+    await page.press('Enter');
+    page.clickNothing();
+    if (isInTextEditor) page.goToTextEditor();
+    page.extension.finish();
+    assert.deepEqual([page.hasFocusedCell(), page.questions().length], [!isInTextEditor, 1]);
+  });
+}
 
 test('keys that belong to a character that is still being composed neither save nor close a cell', async t => {
   const page = await openDatabase(t);
@@ -1007,10 +1068,27 @@ test('after a click on another cell, the question about a newer value says where
   page.tables.first[1] = 'changed elsewhere';
   page.click(2);
   await sleep(LEFT_CELL_SAVED);
-  assert.deepEqual(page.messages(), [`${newerValue('changed elsewhere')} Go back to the cell and press Enter to replace it, or Escape to keep it.`]);
+  const fromElsewhere = `${newerValue('changed elsewhere')} Go back to the cell and press Enter to replace it, or Escape to keep it.`;
+  assert.deepEqual(page.messages(), [fromElsewhere]);
   await page.press('Enter');
   assert.deepEqual([page.tables.first[1], page.editors()], ['changed elsewhere', [[1, 'typed here'], [2, 'first 2']]]);
 
+  // The question stays on screen, so it always has to say what is right now.
+  page.click(1);
+  assert.deepEqual(page.questions(), [question('changed elsewhere')]);
+  page.goToTextEditor();
+  assert.deepEqual(page.questions(), [fromElsewhere]);
+  page.comeBack();
+  assert.deepEqual(page.questions(), [question('changed elsewhere')]);
+  page.clickNothing();
+  assert.deepEqual(page.questions(), [fromElsewhere]);
+  // A screen reader would read the message again if the same text was set once more.
+  const { defaultView: { MutationObserver }, body } = page.panel.ownerDocument;
+  const changes = new MutationObserver(() => {});
+  changes.observe(body.querySelector('.notification.error'), { childList: true });
+  changes.observe(body.querySelector('.notification.error').firstChild, { characterData: true });
+  page.searchBox().focus();
+  assert.equal(changes.takeRecords().length, 0);
   page.click(1);
   await page.answer();
   await sleep(PRESS_OVER);
