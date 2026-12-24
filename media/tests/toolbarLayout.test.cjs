@@ -189,11 +189,12 @@ for (const [what, { pinned, column, left }] of Object.entries({
   'after a pinned column': { pinned: 0, column: 1, left: [LEFT] },
   // Such a cell does not move sideways with the table. The browser would scroll on and on, with every letter typed.
   'of a pinned column itself': { pinned: 1, column: 1, left: [] },
+  'of a pinned column beside another one': { pinned: [0, 1], column: 1, left: [] },
   'before a pinned column, which can never cover it': { pinned: 1, column: 0, left: [] },
 })) {
   test(`the table makes room for the header, and at the left only for what covers a cell ${what}`, t => {
     const { win, find } = fixture(t);
-    win.toggleColumnPin(find('table'), pinned);
+    [pinned].flat().forEach(number => win.toggleColumnPin(find('table'), number));
     const cell = find(`tr[data-row-index="4"] td[data-column="${column}"]`);
     const roomFor = (element, property) => ['top', 'left'].map(side => Array.from(win.document.styleSheets[0].cssRules)
       .filter(rule => rule.style?.getPropertyValue(`${property}-${side}`) && element.matches(rule.selectorText))

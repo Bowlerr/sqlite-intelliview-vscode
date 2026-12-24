@@ -170,6 +170,9 @@ function switchTab(tabName) {
   const tabs = getDOMElement("tabs");
   const tabPanels = getDOMElement("tabPanels");
 
+  // The table does not know its scroll position while it is hidden.
+  if (typeof captureCurrentDataViewState === "function") captureCurrentDataViewState();
+
   // Update active tab
   // Only use forEach if tabs is a NodeList (not a single Element)
   if (tabs && NodeList.prototype.isPrototypeOf(tabs)) {
@@ -191,6 +194,7 @@ function switchTab(tabName) {
 
   // Load data for the data tab if a table is selected
   if (tabName === "data") {
+    if (typeof restoreScrollPosition === "function") restoreScrollPosition();
     const currentState =
       typeof getCurrentState === "function" ? getCurrentState() : {};
     let isResultTab = false;

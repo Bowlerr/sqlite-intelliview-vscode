@@ -54,7 +54,7 @@ function restorePageSizeFocus(wrapper) {
 /** Keep the custom action separate from the active size so it can be reopened. */
 function showCustomPageSizeInput(wrapper, select) {
   if (!wrapper || !select || wrapper.querySelector(".page-size-custom-input")) return;
-  if (tableNavigationBlockedByEdit(wrapper)) return;
+  if (tableNavigationBlockedByEdit(wrapper, shown => showCustomPageSizeInput(shown, shown.querySelector(".page-size-select")))) return;
   const currentSize = positivePageInteger(wrapper.dataset.pageSize) || 100;
   const maximum = normalizeTablePageLimit(Number(wrapper.dataset.maxTablePageSize));
   select.value = String(currentSize);
@@ -2358,7 +2358,8 @@ function tableNavigationBlockedByEdit(wrapper, tryAgain) {
   const select = wrapper.querySelector(".page-size-select");
   if (select) select.value = wrapper.getAttribute("data-page-size") || "100";
   const pageInput = wrapper.querySelector(".page-input");
-  if (pageInput) pageInput.value = wrapper.getAttribute("data-current-page") || "1";
+  const resetPageInput = () => { if (pageInput) pageInput.value = wrapper.getAttribute("data-current-page") || "1"; };
+  if (pageInput !== document.activeElement) resetPageInput();
   if (tryAgain && !openCellInputs(wrapper).length) {
     // The click has also left the cell, so it is saved by itself. If that is refused, the next try says so.
     clearTimeout(waitingNavigation);
@@ -2371,6 +2372,7 @@ function tableNavigationBlockedByEdit(wrapper, tryAgain) {
   } else if (hasPendingSave) {
     if (typeof showError === "function") showError("Wait for the cell update to finish before changing pages.");
   } else {
+    resetPageInput();
     pageInput?.blur(); // the page was asked for with Enter
     askToFinishEditing(wrapper, "Save or cancel the cell edit before changing pages.");
   }
