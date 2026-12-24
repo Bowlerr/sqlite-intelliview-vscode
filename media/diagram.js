@@ -99,6 +99,8 @@ class D3ERDiagram {
         .zoom()
         .scaleExtent([0.1, 5])
         .on("zoom", (event) => {
+          // The automatic fit would undo a view the user has just chosen.
+          clearTimeout(this.autoFitTimer);
           this.svg.select(".main-group").attr("transform", event.transform);
         });
 
@@ -246,7 +248,7 @@ class D3ERDiagram {
     });
 
     // Auto-fit to viewport after simulation settles with better timing
-    setTimeout(() => {
+    this.autoFitTimer = setTimeout(() => {
       this.fitToViewport();
     }, 3000); // Increased wait time for better settling with complex layouts
   }
@@ -756,24 +758,41 @@ class D3ERDiagram {
   fitToViewport() {
     const bounds = this.mainGroup.node().getBBox();
     const parent = this.svg.node().parentElement;
-    const fullWidth = parent.clientWidth;
-    const fullHeight = parent.clientHeight;
+
+    // The drawing is at least 800 x 600 units, shown centered in a panel of any size.
+    // Measure the panel in those units.
+    const { width: drawingWidth, height: drawingHeight } = this.options;
+    const unitsPerPixel = Math.max(
+      drawingWidth / parent.clientWidth,
+      drawingHeight / parent.clientHeight
+    );
+    const fullWidth = parent.clientWidth * unitsPerPixel;
+    const fullHeight = parent.clientHeight * unitsPerPixel;
 
     const width = bounds.width;
     const height = bounds.height;
     const midX = bounds.x + width / 2;
     const midY = bounds.y + height / 2;
 
-    if (width === 0 || height === 0) {
+    // A hidden diagram has no size, and a squeezed panel has no room.
+    if (
+      width === 0 ||
+      height === 0 ||
+      parent.clientWidth === 0 ||
+      parent.clientHeight === 0
+    ) {
       return;
     }
 
     // Use more generous padding for better visibility
     const scale = Math.min(fullWidth / width, fullHeight / height) * 0.75; // Reduced from 0.9 to 0.75
     const translate = [
-      fullWidth / 2 - scale * midX,
-      fullHeight / 2 - scale * midY,
+      drawingWidth / 2 - scale * midX,
+      drawingHeight / 2 - scale * midY,
     ];
+
+    // A very large or very small diagram fits outside the usual limits. Leave room to zoom on.
+    this.zoom.scaleExtent([Math.min(0.1, scale / 2), Math.max(5, scale * 2)]);
 
     this.svg
       .transition()
@@ -789,38 +808,64 @@ class D3ERDiagram {
     return d3.zoomTransform(this.svg.node()).k;
   }
 
-  // Export as PNG
+  // Export the whole diagram as PNG
   exportAsPNG() {
     const svgNode = this.svg.node();
-    const serializer = new XMLSerializer();
-    const svgString = serializer.serializeToString(svgNode);
+    const copy = svgNode.cloneNode(true);
 
+    // Show every table at its full size, however the view is zoomed or moved.
+    const margin = 40;
+    const bounds = this.mainGroup.node().getBBox();
+    const width = bounds.width + margin * 2;
+    const height = bounds.height + margin * 2;
+    copy.querySelector(".main-group").removeAttribute("transform");
+    copy.removeAttribute("style");
+    copy.setAttribute("width", width);
+    copy.setAttribute("height", height);
+    copy.setAttribute(
+      "viewBox",
+      `${bounds.x - margin} ${bounds.y - margin} ${width} ${height}`
+    );
+
+    // The picture is drawn outside the page, so it has to bring the theme's values along.
+    const pageStyle = getComputedStyle(svgNode);
+    const background = pageStyle.backgroundColor;
+    for (const name of new Set(copy.outerHTML.match(/--vscode-[\w-]+/g))) {
+      copy.style.setProperty(name, pageStyle.getPropertyValue(name));
+    }
+
+    // Twice the size keeps text sharp. A canvas can't hold a very large diagram at that size.
+    const scale = Math.min(2, 8192 / Math.max(width, height));
     const canvas = document.createElement("canvas");
-    const ctx = canvas.getContext("2d");
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+
     const img = new Image();
-
-    // Set canvas size
-    canvas.width = this.options.width * 2;
-    canvas.height = this.options.height * 2;
-
-    const svgBlob = new Blob([svgString], {
-      type: "image/svg+xml;charset=utf-8",
-    });
-    const url = URL.createObjectURL(svgBlob);
+    const url = URL.createObjectURL(
+      new Blob([new XMLSerializer().serializeToString(copy)], {
+        type: "image/svg+xml;charset=utf-8",
+      })
+    );
+    const fail = () => showError("The diagram could not be exported as PNG.");
 
     img.onload = () => {
-      ctx.scale(2, 2);
-      ctx.drawImage(img, 0, 0);
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = background;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
 
       canvas.toBlob((blob) => {
-        const link = document.createElement("a");
-        link.download = "er-diagram.png";
-        link.href = URL.createObjectURL(blob);
-        link.click();
-
-        URL.revokeObjectURL(url);
-        URL.revokeObjectURL(link.href);
+        if (blob) {
+          downloadFile(blob, "er-diagram.png", "image/png");
+        } else {
+          fail();
+        }
       }, "image/png");
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      fail();
     };
 
     img.src = url;
@@ -828,6 +873,7 @@ class D3ERDiagram {
 
   // Cleanup
   destroy() {
+    clearTimeout(this.autoFitTimer);
     if (this.simulation) {
       this.simulation.stop();
     }

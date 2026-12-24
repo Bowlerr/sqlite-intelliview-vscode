@@ -19,6 +19,9 @@
   right: 15px;
   display: none !important;
   flex-direction: column;
+  /* In a low editor the buttons continue in a second column. */
+  flex-wrap: wrap;
+  max-height: calc(100% - 30px);
   gap: 8px;
   z-index: 1000;
   background: color-mix(in srgb, var(--vscode-editor-background) 90%, transparent);
@@ -42,7 +45,7 @@
 .diagram-control-btn {
   background: var(--vscode-button-background);
   color: var(--vscode-button-foreground);
-  border: none;
+  border: 1px solid var(--vscode-button-border, transparent);
   padding: 8px 10px;
   border-radius: 4px;
   cursor: pointer;
@@ -149,7 +152,6 @@
 .tab-panel:not(.active) .diagram-controls-overlay {
   display: none !important;
 }
-body:not(.diagram-tab-active) .diagram-controls-overlay,
 #diagram-panel:not(.active) .diagram-controls-overlay {
   display: none !important;
   visibility: hidden !important;

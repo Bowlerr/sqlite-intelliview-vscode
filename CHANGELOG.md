@@ -10,6 +10,8 @@
 
 - Double-clicking a cell now opens that cell for editing at every editor width. The first click could change the height of the toolbar above the table, which moved the rows, so the second click landed on a different row. The toolbar now keeps its height when a row is selected, the search box loses focus, or the custom page-size box closes.
 - Starting a cell edit no longer logs a `tables is not defined` error.
+- The ER diagram now shows its Zoom In, Zoom Out, Reset, Fit, and Export PNG buttons. They were always hidden and could not have worked. Fit centers the diagram in an editor of any width, and Export PNG saves the whole diagram in the colors of your theme.
+- The button under an ER diagram error now always tries again. Depending on the error, it did nothing or only repeated the message.
 
 ## [0.5.3] - 2026-12-23
 

@@ -195,7 +195,6 @@ class DiagramManager {
 
   addD3Controls() {
     const container = document.getElementById("diagram-container");
-    const diagramPanel = document.getElementById("diagram-panel");
 
     if (!container || !this.currentDiagram) {
       return;
@@ -212,18 +211,26 @@ class DiagramManager {
     const controls = document.createElement("div");
     controls.className = "diagram-controls-overlay";
 
-    // Only show controls if diagram panel is active
-    if (!diagramPanel || !diagramPanel.classList.contains("active")) {
-      controls.style.display = "none";
+    const actions = {
+      "Zoom In": "zoomIn",
+      "Zoom Out": "zoomOut",
+      Reset: "resetZoom",
+      Fit: "fitToViewport",
+      "Export PNG": "exportAsPNG",
+    };
+    for (const [label, action] of Object.entries(actions)) {
+      const button = document.createElement("button");
+      button.className = "diagram-control-btn";
+      button.textContent = label;
+      // The page's Content Security Policy blocks onclick attributes.
+      button.addEventListener("click", () => {
+        // The drawing is ready a moment after the buttons.
+        if (this.currentDiagram.svg) {
+          this.currentDiagram[action]();
+        }
+      });
+      controls.appendChild(button);
     }
-
-    controls.innerHTML = `
-            <button onclick="window.diagramManager.currentDiagram.zoomIn()">Zoom In</button>
-            <button onclick="window.diagramManager.currentDiagram.zoomOut()">Zoom Out</button>
-            <button onclick="window.diagramManager.currentDiagram.resetZoom()">Reset</button>
-            <button onclick="window.diagramManager.currentDiagram.fitToViewport()">Fit</button>
-            <button onclick="window.diagramManager.currentDiagram.exportAsPNG()">Export PNG</button>
-        `;
 
     container.appendChild(controls);
   }
@@ -240,10 +247,13 @@ class DiagramManager {
                 <div class="error-title">Diagram Error</div>
                 <div class="error-message">${message}</div>
                 <div class="error-actions">
-                    <button onclick="window.requestERDiagram && window.requestERDiagram()" class="retry-button">Retry</button>
+                    <button class="retry-button">Retry</button>
                 </div>
             </div>
         `;
+    container
+      .querySelector(".retry-button")
+      .addEventListener("click", requestERDiagram);
   }
 
   // Export current diagram
@@ -276,42 +286,10 @@ function initializeDiagram() {
   diagramManager = new DiagramManager();
   window.diagramManager = diagramManager;
 
-  // Set up event listeners for diagram controls
-  setupDiagramEventListeners();
-
   isInitialized = true;
   if (window.debug) {
     window.debug.debug("D3.js diagram initialization complete");
   }
-}
-
-// Add diagram button event listeners
-function setupDiagramEventListeners() {
-  if (window.debug) {
-    window.debug.debug("Setting up diagram event listeners...");
-  }
-
-  // Add a small delay to ensure DOM is fully ready
-  setTimeout(() => {
-    const generateBtn = document.getElementById("generate-diagram");
-    if (window.debug) {
-      window.debug.debug("Generate button found:", generateBtn);
-    }
-    if (generateBtn) {
-      // Remove any existing listeners first
-      generateBtn.removeEventListener("click", requestERDiagram);
-      generateBtn.addEventListener("click", requestERDiagram);
-      if (window.debug) {
-        window.debug.debug("Generate button event listener added");
-      }
-    } else {
-      if (window.debug) {
-        window.debug.error("Generate button not found!");
-      }
-    }
-
-    // Note: Auto-generation removed - users must manually click "Generate ER Diagram" button
-  }, 100);
 }
 
 // Enhanced diagram request function
