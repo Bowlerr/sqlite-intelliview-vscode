@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import * as path from 'path';
 import { getWalFilePaths } from './walUtils';
 
@@ -130,27 +131,45 @@ export class DatabaseWatcher {
     }
 }
 
-// Internal update suppression
-const internalUpdateTimestamps = new Map<string, number>(); // Map<dbPath, number>
-const INTERNAL_UPDATE_WINDOW_MS = 1500; // 1.5 seconds debounce
+// Internal update suppression: each database file as the extension last wrote it
+const internalUpdates = new Map<string, string>(); // Map<dbPath, size, time and header>
+
+function readFileVersion(dbPath: string): string | undefined {
+  let file: number | undefined;
+  try {
+    file = fs.openSync(dbPath, 'r');
+    const { size, mtimeMs } = fs.fstatSync(file);
+    // Some disks keep times in steps of up to two seconds. SQLite counts every change
+    // in the header, and in an encrypted file each change scrambles these bytes anew.
+    const header = Buffer.alloc(100);
+    fs.readSync(file, header, 0, header.length, 0);
+    return `${size}:${mtimeMs}:${header.toString('base64')}`;
+  } catch {
+    return undefined;
+  } finally {
+    if (file !== undefined) {
+      fs.closeSync(file);
+    }
+  }
+}
 
 // When the extension writes to the database (e.g., after a cell edit, insert, or delete), call:
 export function markInternalUpdate(dbPath: string): void {
-  internalUpdateTimestamps.set(dbPath, Date.now());
+  const version = readFileVersion(dbPath);
+  if (version) {
+    internalUpdates.set(dbPath, version);
+  }
 }
 
 // In the file watcher or change handler:
 export function isInternalUpdate(dbPath: string): boolean {
-  const last = internalUpdateTimestamps.get(dbPath);
-  if (!last) {
-    return false;
-  }
-  const now = Date.now();
-  if (now - last < INTERNAL_UPDATE_WINDOW_MS) {
-    // Clear the flag so only one event is suppressed
-    internalUpdateTimestamps.delete(dbPath);
+  // One write can cause several events. They all find the file as it was written,
+  // until another program changes it.
+  const version = readFileVersion(dbPath);
+  if (version && version === internalUpdates.get(dbPath)) {
     return true;
   }
+  internalUpdates.delete(dbPath);
   return false;
 }
 

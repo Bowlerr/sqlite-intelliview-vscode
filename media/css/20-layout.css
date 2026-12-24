@@ -47,6 +47,8 @@
 }
 .main-panel {
   flex: 1;
+  /* A wide list of tables gives way in a narrow editor, so the tabs keep some room. */
+  min-width: 130px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
