@@ -868,6 +868,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     newValue: updateResult.value,
                     newValueIsLargeInteger: updateResult.isLargeInteger,
                     rowIdentity: updateResult.identity,
+                    row: updateResult.row,
                     changes: updateResult.changes
                 });
             }

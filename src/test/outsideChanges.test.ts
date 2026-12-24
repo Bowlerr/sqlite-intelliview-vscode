@@ -386,6 +386,22 @@ suite('Changes by another program', function () {
             error.message === 'No row was updated, because this row was changed or deleted meanwhile.');
     });
 
+    for (const [what, { rows, column }] of Object.entries({
+        'only the edited cell is different': { rows: "tasks(list, title); INSERT INTO tasks VALUES ('home','one'),('home','two'),('home','three')", column: 'title' },
+        'both rows have the same long text': { rows: "tasks(title, status, note); INSERT INTO tasks VALUES ('one','open',0),('two','in progress',0),('three','in progress',0)", column: 'note' }
+    })) {
+        test(`a rowid that belongs to another row by now is noticed even if ${what}`, async () => {
+            const program = start();
+            await program.run(`CREATE TABLE ${rows}`);
+            await service.openDatabase(databasePath);
+            const { columns, rowIdentities: { 1: shown }, values: { 1: shownRow } } = await service.getTableData('tasks');
+            const current = await program.run("DELETE FROM tasks WHERE title = 'two'; VACUUM; SELECT * FROM tasks");
+            await assert.rejects(service.updateCellData('tasks', shown!, column, 'edited', shownRow[columns.indexOf(column)], shownRow), (error: Error) =>
+                error.message === 'This may be a different row by now: its "title" is "three". Nothing was saved.');
+            assert.strictEqual(await program.run('SELECT * FROM tasks'), current);
+        });
+    }
+
     // A new row gets the number of the deleted last one, and a table that is filled again starts at 1.
     const TASKS = `CREATE TABLE tasks(id INTEGER PRIMARY KEY, place, title TEXT, owner TEXT, status TEXT, done_at);
         INSERT INTO tasks VALUES (1,1,'Buy milk','me','done',5),(2,2,'Call Ben','me','todo',NULL),(3,3,'Write report','me','todo',NULL)`;
@@ -477,6 +493,7 @@ suite('Changes by another program', function () {
 
     for (const [what, type, value, questions] of [
         ['a number', 'INTEGER', (attempt: number) => String(attempt), 1],
+        ['a number that the page gets as a text', 'INTEGER', (attempt: number) => `170000000000000000${attempt}`, 1],
         ['a text', 'TEXT', (attempt: number) => `'12:00:0${attempt}'`, 2]
     ] as const) {
         test(`a program that changes ${what} in the row all the time can not prevent an edit`, async () => {
@@ -513,26 +530,45 @@ suite('Changes by another program', function () {
         assert.strictEqual(await program.run('SELECT * FROM users WHERE id = 10'), '10|Jim|1|Oslo');
     });
 
-    for (const [what, { columns = 'title TEXT, status TEXT, note TEXT', id = '1', note, status = 'todo' }] of Object.entries<{ columns?: string; id?: string; note?: string; status?: string }>({
+    for (const [what, { code = 'NULL', id = '1', note = 'NULL', status = 'todo', titles: [title, newTitle] = ['Report', 'Report'] }] of Object.entries<{ code?: string; id?: string; note?: string; status?: string; titles?: string[] }>({
         'the text of the edited cell itself': { status: 'waiting for an answer' },
-        'the date of today': { note: '2026-12-24' },
-        'a short text that no other row has at the moment': { note: 'Ben' },
-        'a text that is made from the number of the row': { columns: "title TEXT, status TEXT, note TEXT, code TEXT AS ('Task number ' || id)" },
-        'the number itself, even if it is so large that the page gets it as a text': { id: '9007199254740993' }
+        'the date of today': { note: "'2026-12-24'" },
+        'a short text that no other row has at the moment': { note: "'Ben'" },
+        'a text that is made from the number of the row': { code: "'Task number ' || id" },
+        'a text with a number that ends like that of the row': { code: "'ORDER-' || (id + 1000)" },
+        'the number itself, even if it is so large that the page gets it as a text': { id: '9007199254740993' },
+        'a long text that no other row has, but not its title': { note: "'in progress'", titles: ['Write report', 'Pay rent'] }
     })) {
         test(`it is no sign of the same row if it has kept ${what}`, async () => {
             const program = start();
-            const last = (title: string) => `INSERT INTO tasks(title, status, note) VALUES ('${title}','${status}',${note ? `'${note}'` : 'NULL'})`;
-            await program.run(`CREATE TABLE tasks(id INTEGER PRIMARY KEY, ${columns}); INSERT INTO tasks(id, title, status) VALUES (${id},'Buy milk','done');
-                INSERT INTO tasks(title, status) VALUES ('Call Ben','done'); ${last('Write report')}`);
+            const last = (hours: number, name: string) => `INSERT INTO tasks(hours, title, status, note) VALUES (${hours},'${name}','${status}',${note})`;
+            await program.run(`CREATE TABLE tasks(id INTEGER PRIMARY KEY, hours, title TEXT, status TEXT, note TEXT, code TEXT AS (${code}));
+                INSERT INTO tasks(id, hours, title, status) VALUES (${id},1,'Report','done'); INSERT INTO tasks(hours, title, status) VALUES (2,'Report','done'); ${last(3, title)}`);
             await service.openDatabase(databasePath);
             const { rowIdentities: { 2: shown }, values: { 2: shownRow } } = await service.getTableData('tasks');
-            await program.run(`DELETE FROM tasks WHERE title = 'Write report'; ${last('Pay rent')}`);
+            await program.run(`DELETE FROM tasks WHERE hours = 3; ${last(7, newTitle)}`);
             await assert.rejects(service.updateCellData('tasks', shown!, 'status', 'by me', status, shownRow), (error: Error) =>
-                error.message === 'This may be a different row by now: its "title" is "Pay rent". Nothing was saved.');
-            assert.strictEqual(await program.run("SELECT status FROM tasks WHERE title = 'Pay rent'"), status);
+                error.message === `This may be a different row by now: its ${title === newTitle ? '"hours" is 7' : `"title" is "${newTitle}"`}. Nothing was saved.`);
+            assert.strictEqual(await program.run('SELECT status FROM tasks WHERE hours = 7'), status);
         });
     }
+
+    test('text that the user has saved in a row that may be another one says nothing about it', async () => {
+        const program = start();
+        await program.run(TASKS);
+        await service.openDatabase(databasePath);
+        const { rowIdentities: { 2: shown }, values: { 2: shownRow } } = await service.getTableData('tasks');
+        const edit = () => service.updateCellData('tasks', { ...shown!, saved: ['title'] }, 'done_at', 'today', null, shownRow);
+        await program.run(replaceLastTask('typed by the user', 'you'));
+        await assert.rejects(edit(), (error: OutdatedCellError) => {
+            assert.strictEqual(error.message, 'This may be a different row by now: its "owner" is "you". Nothing was saved.');
+            assert.deepStrictEqual(error.identity?.texts, [['id', null], ['place', null], ['owner', 'you'], ['status', 'todo']]);
+            return true;
+        });
+        await program.run(replaceLastTask('typed by the user', 'me'));
+        await edit();
+        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|3|typed by the user|me|todo|today');
+    });
 
     test('the user is asked again if a row has a title that had none when the question came', async () => {
         const program = start();
@@ -569,8 +605,12 @@ suite('Changes by another program', function () {
         await service.openDatabase(databasePath);
         const { rowIdentities: [shown], values: [shownRow] } = await service.getTableData('counters');
         await program.run('INSERT INTO visits VALUES (1)');
-        const { identity } = await service.updateCellData('counters', shown!, 'low', '2', 1, shownRow);
-        await service.updateCellData('counters', identity, 'high', '6', 5, [1, 2, 5, 0]);
+        const { identity, row } = await service.updateCellData('counters', shown!, 'low', '2', 1, shownRow);
+        assert.deepStrictEqual(row, [1, 2, 5, 1]);
+        // The page sends an edit again if the row got another identity while it had to wait.
+        assert.notStrictEqual(identity.revision, shown!.revision);
+        await program.run('INSERT INTO visits VALUES (2)');
+        await service.updateCellData('counters', identity, 'high', '6', 5, row);
         assert.strictEqual(await program.run('SELECT * FROM counters'), '1|2|6|2');
     });
 
@@ -599,7 +639,7 @@ suite('Changes by another program', function () {
 
     test('a row with a key is recognized by it, even if the table also allows rows without one', async () => {
         const program = start();
-        await program.run("CREATE TABLE people(email TEXT PRIMARY KEY, name, age); INSERT INTO people VALUES ('a@example.com','one',1),(NULL,'two',2)");
+        await program.run("CREATE TABLE people(code TEXT PRIMARY KEY, name, age); INSERT INTO people VALUES ('AB','one',1),(NULL,'two',2)");
         await service.openDatabase(databasePath);
         const { rowIdentities: [withKey, withoutKey], values: [first, second] } = await service.getTableData('people');
         assert.strictEqual(withKey!.kind, 'rowid');
@@ -609,7 +649,7 @@ suite('Changes by another program', function () {
         await program.run("UPDATE people SET name = 'theirs'");
         await assert.rejects(service.updateCellData('people', withKey!, 'name', 'edited again', 'edited', first), (error: unknown) =>
             error instanceof OutdatedCellError && error.value === 'theirs');
-        assert.strictEqual(await program.run('SELECT * FROM people'), 'a@example.com|theirs|11 |theirs|12');
+        assert.strictEqual(await program.run('SELECT * FROM people'), 'AB|theirs|11 |theirs|12');
     });
 
     for (const [when, onceAtThatMoment] of Object.entries<(newPath: string) => void>({
@@ -618,6 +658,7 @@ suite('Changes by another program', function () {
             (service as any).takeInOutsideChanges = async (locked: string) => {
                 // The old file is locked at this moment.
                 (service as any).takeInOutsideChanges = takeInOutsideChanges;
+                fs.renameSync(databasePath, path.join(folder, 'old.sqlite'));
                 fs.renameSync(newPath, databasePath);
                 await takeInOutsideChanges(locked);
             };
@@ -657,6 +698,11 @@ suite('Changes by another program', function () {
                 assert.ok(!fs.existsSync(newPath), 'the file was replaced');
                 await service.updateCellData('people', person(2), 'name', 'edited too', 'two');
                 assert.strictEqual(await start(key).run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|edited too 3|three 1 ok');
+                if (when === 'right before a save') {
+                    const oldFile = new Program(key ? 'sqlcipher' : sqlite3, path.join(folder, 'old.sqlite'), key);
+                    assert.strictEqual(await oldFile.run('SELECT * FROM people'), '1|one 2|two 3|three', 'the old file stays as it was');
+                    await oldFile.close();
+                }
             });
         }
     }
@@ -874,6 +920,34 @@ suite('Changes by another program', function () {
             await program.run('COMMIT');
             assert.strictEqual(await program.run('SELECT * FROM people; SELECT count(*) FROM visits'), '1|edited 2|two 3|three 3');
         });
+
+        test('an edit that was not saved is not taken for saved because a new row holds the same value', async () => {
+            const program = start();
+            await program.run(TASKS);
+            await service.openDatabase(databasePath);
+            const { rowIdentities: { 2: shown }, values: { 2: shownRow } } = await service.getTableData('tasks');
+            beforeSaving(async () => { await program.run(replaceLastTask('Pay rent', 'by me')); });
+            await assert.rejects(service.updateCellData('tasks', shown!, 'owner', 'by me', 'me', shownRow), (error: Error) =>
+                error.message === 'This may be a different row by now: its "title" is "Pay rent", and this cell holds "by me". Nothing was saved.');
+        });
+
+        for (const [type, key, newKey] of [['TEXT', 'a', 'b'], ['INTEGER', 1, 2]] as const) {
+            for (const [what, { changes, refusal }] of Object.entries({
+                'has added a row with it': { changes: `INSERT INTO settings VALUES ('${newKey}','same')`, refusal: /UNIQUE constraint failed/ },
+                'has replaced the row by one with it': { changes: `DELETE FROM settings; INSERT INTO settings VALUES ('${newKey}','other')`, refusal: /this row was changed or deleted meanwhile/ }
+            })) {
+                test(`a new key is not taken for saved because another program ${what} (${type})`, async () => {
+                    const program = start();
+                    await program.run(`CREATE TABLE settings(key ${type} PRIMARY KEY NOT NULL, value); INSERT INTO settings VALUES ('${key}','same')`);
+                    await service.openDatabase(databasePath);
+                    const { rowIdentities: [shown], values: [shownRow] } = await service.getTableData('settings');
+                    let current = '';
+                    beforeSaving(async () => { current = await program.run(`${changes}; SELECT * FROM settings`); });
+                    await assert.rejects(service.updateCellData('settings', shown!, 'key', String(newKey), key, shownRow), refusal);
+                    assert.strictEqual(await program.run('SELECT * FROM settings'), current);
+                });
+            }
+        }
 
         test('what they add while the previous content of the file is read is kept too', async () => {
             await start().run(PEOPLE);

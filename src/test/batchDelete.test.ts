@@ -406,8 +406,9 @@ suite('Atomic selection deletion', function () {
     test('validates the complete deletion message at the webview boundary', () => {
         const message = { type: 'deleteRows', tableName: 'records', requestId: 'delete-1', rowIdentities: [{ kind: 'rowid', parts: [{ column: 'rowid', value: 1 }] }] };
         assert.strictEqual(isWebviewToExtensionMessage(message), true);
+        assert.strictEqual(isWebviewToExtensionMessage({ ...message, rowIdentities: [{ ...message.rowIdentities[0], saved: ['value'], texts: [['name', null]] }] }), true);
         for (const rowIdentities of [[], [null], [message.rowIdentities[0], {}], [{ kind: 'rowid', parts: [] }],
-            [{ ...message.rowIdentities[0], texts: [['name', 1]] }]]) {
+            [{ ...message.rowIdentities[0], texts: [['name', 1]] }], [{ ...message.rowIdentities[0], saved: [1] }]]) {
             assert.strictEqual(isWebviewToExtensionMessage({ ...message, rowIdentities }), false);
         }
         assert.strictEqual(isWebviewToExtensionMessage({ ...message, requestId: '' }), false);

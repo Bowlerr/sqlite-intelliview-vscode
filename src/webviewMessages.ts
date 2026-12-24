@@ -222,6 +222,9 @@ function isRowIdentity(value: unknown): value is RowIdentity {
     if (value.parts.length === 0) {
         return false;
     }
+    if (value.saved !== undefined && !(Array.isArray(value.saved) && value.saved.every(isString))) {
+        return false;
+    }
     if (value.texts !== undefined && !(Array.isArray(value.texts) && value.texts.every(text => Array.isArray(text) && text.length === 2 && isString(text[0]) && (text[1] === null || isString(text[1]))))) {
         return false;
     }

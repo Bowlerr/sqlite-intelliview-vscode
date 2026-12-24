@@ -406,6 +406,7 @@ suite('Configurable row limits', function () {
             provider.handleCellUpdateRequest(panel, databasePath, 'records', requestId, rowIdentity, column, value);
         await Promise.all([save('key', identity, 'id', '10'), save('text', identity, 'body', 'edited')]);
         assert.deepStrictEqual(messages.map(({ type, requestId }) => [type, requestId]), [['cellUpdateSuccess', 'key'], ['cellUpdateError', 'text']]);
+        assert.deepStrictEqual(messages[0].row, [10, 'row-1', null]);
 
         await save('text', messages[0].rowIdentity, 'body', 'edited');
         assert.deepStrictEqual((await service.executeQuery('SELECT id, body FROM records')).values, [[10, 'edited']]);
