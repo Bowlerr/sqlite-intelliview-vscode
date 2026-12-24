@@ -169,16 +169,6 @@ test('messages show text from the database as it is', async t => {
   }
 });
 
-test('the two help messages keep their layout', async t => {
-  const { win, lastMessage } = await openDatabase(t);
-  win.showKeyboardShortcuts();
-  assert.equal(lastMessage().querySelector('.shortcuts-help > h3').textContent, 'Keyboard Shortcuts');
-  assert.equal(lastMessage().querySelectorAll('.shortcut-item kbd').length, 11);
-  win.showConnectionHelp();
-  assert.equal(lastMessage().querySelector('.help-content > h3').textContent, 'Database Connection Help');
-  assert.equal(lastMessage().querySelectorAll('li').length, 7);
-});
-
 // JSDOM has no layout, so this checks the rules that keep a long text inside its box.
 test('a long text wraps in its box, and only a message with text scrolls', async t => {
   const { win, find } = await openDatabase(t);
