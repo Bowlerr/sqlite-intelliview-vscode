@@ -235,6 +235,7 @@
           : vs.pageSize || 100;
 
         if (hasExplicitPaging) {
+          clearTimeout(waitingNavigation); // this page was asked for later than the one that waits
           tabObj.viewState = {
             ...(tabObj.viewState || {}),
             page: desiredPage,
@@ -250,7 +251,7 @@
             selectedTable: tabObj.key,
           });
         }
-        selectTableInternal(tabObj.key, desiredPage, desiredPageSize);
+        selectTableInternal(tabObj.key, desiredPage, desiredPageSize, !hasExplicitPaging);
       }
     }
 
@@ -349,7 +350,7 @@
     /**
      * Internal: select table and load data (does not update tab state)
      */
-    function selectTableInternal(tableKey, page = 1, pageSize = 100) {
+    function selectTableInternal(tableKey, page = 1, pageSize = 100, isRefresh = false) {
       window.debug.debug(
         "main",
         "[selectTableInternal] called with:",
@@ -460,7 +461,7 @@
       if (schemaIsActive) {
         requestTableSchema(tableKey);
       }
-      requestTableData(tableKey, page, pageSize);
+      requestTableData(tableKey, page, pageSize, isRefresh);
       if (typeof window.announceTableLoading === "function") {
         window.announceTableLoading(tableKey);
       }
@@ -535,8 +536,9 @@
     /**
      * Request table data from extension
      * @param {string} tableName - Table name
+     * @param {boolean} isRefresh - These rows can wait until the table is not in use. What a click asks for waits only for an open cell.
      */
-    function requestTableData(tableName, page = 1, pageSize = 100) {
+    function requestTableData(tableName, page = 1, pageSize = 100, isRefresh = false) {
       const state =
         typeof getCurrentState === "function" ? getCurrentState() : {};
       window.debug.debug(
@@ -550,6 +552,7 @@
         key: state.encryptionKey,
         page: page,
         pageSize: pageSize,
+        preserveEditing: isRefresh,
       });
     }
 

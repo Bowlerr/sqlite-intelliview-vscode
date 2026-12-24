@@ -132,6 +132,8 @@ export class DatabaseService {
     /** Counts how often the database was closed, so that an opening notices when it has been overtaken. */
     private closings = 0;
     private editQueue: Promise<void> = Promise.resolve();
+    /** Where rows are whose key was changed here, by their earlier keys. An edit that was asked for before that still names such a key. */
+    private changedKeys: Map<string, string> = new Map();
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
     constructor(private readonly readRowLimit: RowLimitReader = (setting, defaultValue) =>
@@ -326,6 +328,11 @@ export class DatabaseService {
         const queued = this.editQueue.then(operation, operation);
         this.editQueue = queued.then(() => undefined, () => undefined);
         return queued;
+    }
+
+    /** Close the database once the edits that were already asked for are saved. */
+    closeAfterEdits(): Promise<void> {
+        return this.enqueueEdit(async () => this.closeDatabase());
     }
 
     private getSettings() {
@@ -862,6 +869,23 @@ export class DatabaseService {
         return this.enqueueEdit(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue));
     }
 
+    /** Call this when a row was changed, with the key that it has now, or when it was deleted. */
+    private noteChangedKey(tableName: string, identity: RowIdentity, newIdentity?: RowIdentity): void {
+        const key = JSON.stringify([tableName, identity]);
+        const newKey = newIdentity && JSON.stringify([tableName, newIdentity]);
+        for (const [earlierKey, currentKey] of this.changedKeys) {
+            if (currentKey === key && newKey) {
+                this.changedKeys.set(earlierKey, newKey);
+            } else if (currentKey === key || currentKey === newKey) {
+                this.changedKeys.delete(earlierKey); // this row is gone, or another one has taken its key
+            }
+        }
+        if (newKey) {
+            this.changedKeys.set(key, newKey);
+            this.changedKeys.delete(newKey);
+        }
+    }
+
     private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown): Promise<CellUpdateResult> {
         if (!this.db) {
             throw new Error('Database not opened');
@@ -895,16 +919,22 @@ export class DatabaseService {
         const identityValues = this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value)));
         const parameters = [processedValue, ...identityValues];
         if (expectedValue !== undefined) {
+            let rowExists = false;
             const lookup = this.db.prepare(`SELECT ${this.quoteIdentifier(columnName)} FROM ${this.quoteIdentifier(tableName)} WHERE ${whereClause}`);
             try {
                 lookup.bind(identityValues);
+                rowExists = lookup.step();
                 // The page got its value as JSON, which knows no infinity and no negative zero.
-                if (lookup.step() &&
+                if (rowExists &&
                     JSON.stringify(this.serializeResultRow(this.readStatementRow(lookup, true), 0, {})[0]) !== JSON.stringify(expectedValue)) {
                     throw new OutdatedCellError('The database now holds a different value in this cell. Cancel your change to see it, then edit it again.');
                 }
             } finally {
                 lookup.free();
+            }
+            const newKey = rowExists ? undefined : this.changedKeys.get(JSON.stringify([tableName, identity]));
+            if (newKey) {
+                return this.updateCellDataSerialized(tableName, JSON.parse(newKey)[1], columnName, newValue, expectedValue);
             }
         }
         let stmt: any = null;
@@ -966,6 +996,7 @@ export class DatabaseService {
             if (this.currentDatabasePath) {
                 markInternalUpdate(this.currentDatabasePath);
             }
+            this.noteChangedKey(tableName, identity, nextIdentity);
 
             return {
                 changes,
@@ -1204,6 +1235,7 @@ export class DatabaseService {
             if (this.currentDatabasePath) {
                 markInternalUpdate(this.currentDatabasePath);
             }
+            identities.forEach(identity => this.noteChangedKey(tableName, identity));
             return parameters.length;
         });
     }
@@ -1524,5 +1556,6 @@ export class DatabaseService {
         // Clear stored paths and keys
         this.currentDatabasePath = null;
         this.currentEncryptionKey = null;
+        this.changedKeys.clear();
     }
 }

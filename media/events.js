@@ -319,17 +319,16 @@ function refreshDatabaseView(options = {}) {
     typeof tableName === "string" &&
     tableName &&
     !tableName.startsWith("Results (") &&
-    typeof window.selectTable === "function"
+    typeof window.openTableTab === "function"
   ) {
-    const page =
-      typeof state.currentPage === "number" && state.currentPage > 0
-        ? state.currentPage
-        : 1;
-    const pageSize =
-      typeof state.pageSize === "number" && state.pageSize > 0
-        ? state.pageSize
-        : 100;
-    window.selectTable(tableName, page, pageSize);
+    // Without a page: the table keeps its page and its place. With one, it would start at the top.
+    window.openTableTab(tableName);
+
+    // The rows wait until an open cell is saved or cancelled. That cell can be out of view.
+    const wrapper = document.querySelector("#data-panel.active .enhanced-table-wrapper");
+    if (wrapper && openCellInputs(wrapper).length) {
+      askToFinishEditing(wrapper, "Save or cancel the cell edit to see the current rows.");
+    }
   }
 }
 
@@ -817,6 +816,8 @@ function handleExtensionMessage(event) {
         window.debug.debug(`[Events] Unknown message type: ${message.type}`);
       }
   }
+  // A save can be refused, or it can change the key of a row or the value in it.
+  reportOpenCells();
 }
 
 /**
@@ -1135,6 +1136,7 @@ function handleDatabaseInfo(message) {
             key: state.encryptionKey || "",
             page,
             pageSize,
+            preserveEditing: true,
           });
         }
       }
@@ -1306,14 +1308,24 @@ function handleTableData(message) {
     // With every tab closed, nothing is shown. The extension reloads a table after
     // saving a cell in it, which can be just after the table's tab was closed.
     if (message.tableName && message.tableName !== active) return;
+    const left = tablesLeftWithOpenCell.get(message.tableName);
+    tablesLeftWithOpenCell.delete(message.tableName);
+    if (left && !left.isConnected) {
+      rememberOpenCells(getRenderedDataTableWrapper());
+      getAllDOMElements().dataContent.replaceChildren(left);
+      restoreScrollPosition(left);
+      const [input] = openCellInputs(left);
+      if (input) showOpenCell(input);
+    }
     const currentWrapper = Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.table === message.tableName);
-    // Rows that were asked for also wait if the user has started to type in a cell since.
-    if (currentWrapper && (message.preserveEditing || currentWrapper.dataset.refreshAfterEdit || isTypingInCell()) &&
-        tableIsInUse(currentWrapper)) {
+    // Rows that the user asked for wait only for an open cell.
+    const hasToWait = message.preserveEditing ? tableIsInUse : tableHasUnsettledEdits;
+    if (currentWrapper && hasToWait(currentWrapper)) {
       // The payload may already be stale by the time an edit finishes. Remember
       // only that a fresh read is needed, never a deferred copy of the rows.
       currentWrapper.dataset.refreshAfterEdit = "true";
+      waitForPageSizeList(currentWrapper);
       return;
     }
 
@@ -1558,6 +1570,14 @@ function getRenderedDataTableWrapper() {
   return elements.dataContent.querySelector(".enhanced-table-wrapper");
 }
 
+/** Tables that were left for another one, or for a query result, while a cell was open. If its text can't be saved, it is still there on the way back. */
+const tablesLeftWithOpenCell = new Map();
+
+/** Call this when a table is left, and again when it is replaced: until then, a cell can still be opened in it. */
+function rememberOpenCells(wrapper) {
+  if (wrapper && tableHasUnsettledEdits(wrapper)) tablesLeftWithOpenCell.set(wrapper.dataset.table, wrapper);
+}
+
 function captureCurrentDataViewState() {
   const wrapper = getRenderedDataTableWrapper();
   if (!wrapper) {
@@ -1569,28 +1589,32 @@ function captureCurrentDataViewState() {
   if (!tableKey || typeof window.setTabViewState !== "function") {
     return;
   }
+  rememberOpenCells(wrapper);
 
   const currentPage = parseInt(wrapper.dataset.currentPage || "1", 10);
   const pageSize = parseInt(wrapper.dataset.pageSize || "100", 10);
   const searchInput = wrapper.querySelector(".search-input");
   const searchTerm =
     searchInput && "value" in searchInput ? searchInput.value : "";
-  const scrollContainer = wrapper.querySelector(".table-scroll-container");
-  const scrollTop =
-    scrollContainer && "scrollTop" in scrollContainer
-      ? scrollContainer.scrollTop
-      : 0;
-  const scrollLeft =
-    scrollContainer && "scrollLeft" in scrollContainer
-      ? scrollContainer.scrollLeft
-      : 0;
 
   window.setTabViewState(
     tableKey,
-    { page: currentPage, pageSize, searchTerm, scrollTop, scrollLeft },
+    { page: currentPage, pageSize, searchTerm, ...getScrollPosition(wrapper) },
     // Tab switches also update `activeTable/selectedTable`, so avoid extra persistence work here.
     { renderTabs: false, renderSidebar: false, persistState: "none" },
   );
+}
+
+/** Nothing if the table is hidden or was replaced: it would report 0. The position is remembered before that happens. */
+function getScrollPosition(wrapper) {
+  if (!wrapper.isConnected || wrapper.closest(".tab-panel:not(.active)")) return {};
+  const { scrollTop = 0, scrollLeft = 0 } = wrapper.querySelector(".table-scroll-container") ?? {};
+  return { scrollTop, scrollLeft };
+}
+
+function restoreScrollPosition(wrapper = getRenderedDataTableWrapper()) {
+  const { scrollTop, scrollLeft } = window.getTabViewState(wrapper?.dataset.table);
+  wrapper?.querySelector(".table-scroll-container")?.scrollTo({ top: scrollTop, left: scrollLeft, behavior: "instant" });
 }
 
 function applyTabViewStateToWrapper(tableWrapper, tabKey) {
@@ -2418,6 +2442,8 @@ function displayTableData(data, columns, tableName, options = {}) {
       ? [search.selectionStart, search.selectionEnd]
       : null;
 
+  const replacedWrapper = elements.dataContent.querySelector(".enhanced-table-wrapper");
+  rememberOpenCells(replacedWrapper);
   elements.dataContent.innerHTML = table;
 
   // Initialize table features for the new table
@@ -2434,6 +2460,14 @@ function displayTableData(data, columns, tableName, options = {}) {
 
   if (tableWrapper && typeof window.applyTabViewStateToWrapper === "function") {
     window.applyTabViewStateToWrapper(tableWrapper, tableName);
+  }
+  // Only now: to apply the search again clears the selection.
+  if (tableWrapper && replacedWrapper?.dataset.table === tableName) {
+    keepRowSelection(tableWrapper, replacedWrapper);
+    const shown = getTableSnapshot(tableWrapper);
+    if (clickedRow?.wrapper === replacedWrapper && shown?.pageData[clickedRow.index - shown.startIndex]) {
+      clickedRow.wrapper = tableWrapper;
+    }
   }
   if (tableWrapper) restorePageSizeFocus(tableWrapper);
   if (tableWrapper && searchCaret) {
@@ -2549,6 +2583,7 @@ function announceTableLoading(tableName) {
 /** Show a message about a table where its rows or columns would be. */
 function displayTableMessage(container, tableName, icon, title, description = "") {
   if (!container) return;
+  rememberOpenCells(container.querySelector(".enhanced-table-wrapper"));
   container.innerHTML = `
     <div class="empty-state" data-table="${escapeHtmlFast(tableName)}">
       <div class="empty-state-icon">${icon}</div>
@@ -2557,6 +2592,18 @@ function displayTableMessage(container, tableName, icon, title, description = ""
     </div>
   `;
 }
+
+/** The row that the first click of a possible double-click was on. The rows can be drawn again before the second, or another table can open. */
+let clickedRow = null;
+
+// Only a single click selects a row. The second click of a double-click puts back what the first one changed, wherever it lands.
+document.addEventListener("click", event => {
+  if (event.detail === 2 && clickedRow) setRowSelection(clickedRow.wrapper, clickedRow.index, clickedRow.wasSelected);
+  clickedRow = null;
+}, true);
+
+/** Whether the last press, or the first one of a double-click, was in an open cell. It can end elsewhere, and the rows can be drawn again before the second. */
+let pressedInEditor = false;
 
 /**
  * Initialize table-specific events
@@ -2699,16 +2746,12 @@ function initializeTableEvents(tableWrapper) {
           delete tableWrapper.dataset.scrolling;
           refreshTableAfterEdit(tableWrapper);
           const tableKey = tableWrapper.getAttribute("data-table");
-          // Rows that were replaced meanwhile report 0. Leaving the table has saved the position.
-          if (!scrollContainer.isConnected || !tableKey || typeof window.setTabViewState !== "function") {
+          if (!tableKey || typeof window.setTabViewState !== "function") {
             return;
           }
           window.setTabViewState(
             tableKey,
-            {
-              scrollTop: scrollContainer.scrollTop,
-              scrollLeft: scrollContainer.scrollLeft,
-            },
+            getScrollPosition(tableWrapper),
             {
               renderTabs: false,
               renderSidebar: false,
@@ -2845,7 +2888,11 @@ function initializeTableEvents(tableWrapper) {
           val !== Number(wrapper.getAttribute("data-current-page")) &&
           typeof window.updateTablePage === "function"
         ) {
-          window.updateTablePage(wrapper, val);
+          // The click that has left the box gives the focus to its target first. If that is a cell,
+          // it can be the first of a double-click, and its row must stay under the mouse.
+          const toCell = e.relatedTarget?.closest(".data-cell");
+          clearTimeout(waitingNavigation);
+          waitingNavigation = setTimeout(() => window.updateTablePage(wrapper, val), toCell ? DOUBLE_CLICK_MS : 0);
         } else {
           // No other page is asked for. Loading this one again would undo the click that
           // has left the box, so do it only if rows have waited for the box.
@@ -2920,9 +2967,12 @@ function initializeTableEvents(tableWrapper) {
         return;
       }
       if (!target || target.closest("input, button, select, textarea, a, th, .resize-handle, .row-resize-handle, .column-resize-handle, .cell-editing-controls, .editing")) return;
-      if (window.getSelection()?.toString()) return;
+      if (event.detail > 1 || pressedInEditor || window.getSelection()?.toString()) return;
       const row = target.closest("tr.resizable-row");
-      if (row) toggleRowSelection(tableWrapper, Number(row.dataset.rowIndex));
+      if (!row) return;
+      const index = Number(row.dataset.rowIndex);
+      clickedRow = { wrapper: tableWrapper, index, wasSelected: getSelectionStore(tableWrapper).has(index) };
+      toggleRowSelection(tableWrapper, index);
     });
     tableWrapper.addEventListener("change", event => {
       const target = event.target instanceof HTMLInputElement ? event.target : null;
@@ -2950,13 +3000,14 @@ function initializeTableEvents(tableWrapper) {
     // save have to wait: a browser drops the double-click if they replace the pressed cell.
     let pressTimer;
     tableWrapper.addEventListener("mousedown", (e) => {
-      if (!e.target.closest(".data-cell[data-editable='true']:not(.editing)")) {
+      if (e.detail < 2) pressedInEditor = !!e.target.closest(".cell-editing-controls");
+      if (!e.target.closest("tr.resizable-row")) {
         return;
       }
-      tableWrapper.dataset.cellPressed = "true";
+      tableWrapper.dataset.rowPressed = "true";
       clearTimeout(pressTimer);
       pressTimer = setTimeout(() => {
-        delete tableWrapper.dataset.cellPressed;
+        delete tableWrapper.dataset.rowPressed;
         refreshTableAfterEdit(tableWrapper);
       }, DOUBLE_CLICK_MS);
     });
@@ -2967,7 +3018,8 @@ function initializeTableEvents(tableWrapper) {
         return;
       }
       const cell = target.closest(".data-cell[data-editable='true']");
-      if (!cell) {
+      // The first click of a double-click on the save or cancel button has closed the cell.
+      if (!cell || pressedInEditor) {
         return;
       }
       e.stopPropagation();
@@ -3009,7 +3061,8 @@ function initializeTableEvents(tableWrapper) {
       const cancelBtn = target.closest(".cell-cancel-btn");
       if (cancelBtn) {
         e.stopPropagation();
-        const cell = cancelBtn.closest(".data-cell");
+        // A save that is already running can't be taken back. Its answer closes the cell.
+        const cell = cancelBtn.closest(".data-cell:not(.saving)");
         cancelCellEdit(cell);
       }
     });
@@ -3024,14 +3077,17 @@ function initializeTableEvents(tableWrapper) {
       if (!target.closest(".cell-editing-controls")) {
         return;
       }
+      // While Japanese or Chinese text is composed, these keys belong to the input method.
+      // Safari sends the last one just after composing has ended, with only this key code.
+      if (keyEvent.isComposing || keyEvent.keyCode === 229) return;
 
       if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
         keyEvent.preventDefault();
         const cell = target.closest(".data-cell");
         saveCellEdit(cell);
-      } else if (keyEvent.key === "Escape") {
+      } else if (keyEvent.key === "Escape" && !keyEvent.defaultPrevented) {
         keyEvent.preventDefault();
-        const cell = target.closest(".data-cell");
+        const cell = target.closest(".data-cell:not(.saving)");
         cancelCellEdit(cell);
       }
     });
@@ -3041,8 +3097,32 @@ function initializeTableEvents(tableWrapper) {
       if (!target?.classList.contains("cell-input")) {
         return;
       }
-      target.closest(".data-cell")?.setAttribute("data-edit-dirty", "true");
+      markCellEdited(target.closest(".data-cell"));
     });
+
+    // A composition that is discarded, for example with Escape, is as if it had never started. A browser
+    // does not bring back the text that it replaced: all of it in a cell that was just opened, which would
+    // then be saved as an empty text.
+    let beforeComposing;
+    tableWrapper.addEventListener("compositionstart", ({ target }) => {
+      const edited = target.closest(".data-cell.editing")?.getAttribute("data-edit-dirty");
+      beforeComposing = edited && { value: target.value, selection: [target.selectionStart, target.selectionEnd], edited };
+    });
+    tableWrapper.addEventListener("compositionend", ({ target, data }) => {
+      if (data || !beforeComposing) return;
+      // Unlike setting the value, these two keep undo working.
+      if (target.value !== beforeComposing.value) document.execCommand("undo");
+      if (target.value !== beforeComposing.value) {
+        target.select();
+        document.execCommand("insertText", false, beforeComposing.value);
+      }
+      target.setSelectionRange(...beforeComposing.selection);
+      if (beforeComposing.edited === "true") return;
+      target.closest(".data-cell").setAttribute("data-edit-dirty", "false");
+      reportOpenCells();
+    });
+
+    tableWrapper.addEventListener("beforeinput", (e) => showOpenCell(e.target));
 
     // Plain text is the decoded value for other applications. The private format
     // retains exact editor fragments, including selections inside escape sequences.
@@ -3060,8 +3140,9 @@ function initializeTableEvents(tableWrapper) {
       event.clipboardData.setData(editorClipboardType, JSON.stringify({ version: 1, escaped, plain }));
       event.preventDefault();
       if (event.type === "cut" && !target.readOnly && !target.disabled) {
+        showOpenCell(target);
         target.setRangeText("", start, end, "end");
-        target.closest(".data-cell")?.setAttribute("data-edit-dirty", "true");
+        markCellEdited(target.closest(".data-cell"));
       }
     };
     tableWrapper.addEventListener("copy", copyEditorSelection);
@@ -3081,8 +3162,9 @@ function initializeTableEvents(tableWrapper) {
       } catch (_) {
         // Other applications supply ordinary raw clipboard text.
       }
+      showOpenCell(target);
       target.setRangeText(encoded, target.selectionStart ?? 0, target.selectionEnd ?? 0, "end");
-      target.closest(".data-cell")?.setAttribute("data-edit-dirty", "true");
+      markCellEdited(target.closest(".data-cell"));
     });
 
     tableWrapper.addEventListener("focusout", (e) => {
@@ -3113,6 +3195,23 @@ function initializeTableEvents(tableWrapper) {
 
   // After initializing row/cell events for new rows, ensure resizing is re-initialized
   if (typeof initializeResizing === "function" && tableWrapper) {
+  }
+}
+
+/**
+ * Bring an open cell back into view before its text changes. For typed text, a browser shows only
+ * the caret, maybe under a pinned column. For a paste or cut by the page, it does nothing.
+ */
+function showOpenCell(input) {
+  const cell = input.closest(".data-cell.editing");
+  const vs = cell?.closest(".enhanced-table-wrapper").__virtualTableState;
+  // A long table draws other rows then. If they are higher or lower than it expected, they move the
+  // cell out of view again. Each time it comes closer, so a few times are enough.
+  for (let tries = 0; cell && tries < 10; tries++) {
+    const before = vs?.scrollContainer.scrollTop;
+    cell.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    if (!vs || vs.scrollContainer.scrollTop === before) return;
+    virtualRender(vs, { force: false });
   }
 }
 
@@ -3179,6 +3278,51 @@ function startCellEditing(cell) {
       window.debug.error("Cell input not found!", cell);
     }
   }
+}
+
+function markCellEdited(cell) {
+  cell.setAttribute("data-edit-dirty", "true");
+  reportOpenCells();
+}
+
+let openCellsAreKnown = false;
+
+/**
+ * The page saves a cell when it is left, but not once its editor is closed. So the extension
+ * always knows what is typed in the open cells, and saves it then. This leaves out those that are being saved.
+ */
+function reportOpenCells() {
+  tablesLeftWithOpenCell.forEach((table, name) => {
+    if (!tableHasUnsettledEdits(table)) tablesLeftWithOpenCell.delete(name);
+  });
+  const places = [document, ...Array.from(tablesLeftWithOpenCell.values()).filter(table => !table.isConnected)];
+  const edits = places
+    .flatMap(place => Array.from(place.querySelectorAll('.data-cell.editing[data-edit-dirty="true"]:not(.saving)'), getOpenCellEdit))
+    .filter(Boolean);
+  if (edits.length || openCellsAreKnown) window.vscode?.postMessage({ type: "openCellsChanged", edits });
+  openCellsAreKnown = edits.length > 0;
+}
+
+function getOpenCellEdit(cell) {
+  const wrapper = cell.closest(".enhanced-table-wrapper");
+  const snapshot = getTableSnapshot(wrapper);
+  const localIndex = Number(cell.closest("tr").dataset.localIndex);
+  const content = cell.querySelector(".cell-content");
+  const edit = {
+    tableName: wrapper.dataset.table,
+    rowIdentity: snapshot?.rowIdentities?.[localIndex],
+    columnName: cell.dataset.columnName,
+    newValue: cell.querySelector(".cell-input").value,
+    expectedValue: snapshot?.pageData?.[localIndex]?.[cell.dataset.column],
+    key: getCurrentState().encryptionKey,
+  };
+  try {
+    edit.newValue = decodeCellText(edit.newValue);
+  } catch (error) {
+    edit.error = error.message;
+  }
+  const isOldText = !edit.error && content.dataset.originalIsNull !== "true" && edit.newValue === getCellOriginalText(content);
+  return isOldText ? null : edit;
 }
 
 /**
@@ -3297,6 +3441,7 @@ function saveCellEdit(cell) {
       expectedValue: stashedTable.pageData?.[localIndex]?.[columnIndex],
       key: currentState.encryptionKey,
     });
+    reportOpenCells();
   } else {
     if (window.debug) {
       window.debug.error("vscode API not available");
@@ -3330,7 +3475,8 @@ function takePendingCellEdit(requestId) {
 
 function tableHasUnsettledEdits(wrapper) {
   const pending = window.__pendingCellEdits;
-  return !!wrapper.querySelector(".data-cell.editing, .data-cell.saving") ||
+  // A cell that was left without a change closes by itself.
+  return !!wrapper.querySelector('.data-cell.editing:not([data-save-due][data-edit-dirty="false"]), .data-cell.saving') ||
     (pending instanceof Map && Array.from(pending.values())
       .some(edit => edit.tableId === wrapper.dataset.tableId));
 }
@@ -3342,12 +3488,22 @@ function isTypingInCell() {
   return !!document.querySelector("#data-content .data-cell.editing .cell-input:focus");
 }
 
-/** Whether new rows would get in the way of an open editor, a double-click, scrolling, or typing a page number or size. */
+/** New rows would close the list of page sizes. Tests run in a browser that does not know this selector. */
+function isPageSizeListOpen(wrapper) {
+  return !!window.CSS?.supports("selector(:open)") && !!wrapper.querySelector(".page-size-select:open");
+}
+
+/** Nothing is reported when the list closes without a choice. */
+function waitForPageSizeList(wrapper) {
+  if (isPageSizeListOpen(wrapper)) setTimeout(refreshTableAfterEdit, 200, wrapper);
+}
+
+/** Whether new rows would get in the way of an open editor, a double-click, scrolling, or choosing or typing a page number or size. */
 function tableIsInUse(wrapper) {
   if (tableHasUnsettledEdits(wrapper)) return true;
   // Another page of rows never waits: until it arrives, no cell can be opened.
   if (wrapper.dataset.paginationPending === "true") return false;
-  return !!wrapper.dataset.cellPressed || !!wrapper.dataset.scrolling ||
+  return !!wrapper.dataset.rowPressed || !!wrapper.dataset.scrolling || isPageSizeListOpen(wrapper) ||
     !!wrapper.querySelector(".page-input:focus, .page-size-custom-input:focus");
 }
 
@@ -3356,7 +3512,8 @@ function refreshTableAfterEdit(wrapper) {
   if (!wrapper?.dataset.refreshAfterEdit) return;
   setTimeout(() => {
     if (!wrapper.isConnected || !wrapper.dataset.refreshAfterEdit ||
-        wrapper.dataset.paginationPending === "true" || tableIsInUse(wrapper)) return;
+        wrapper.dataset.paginationPending === "true") return;
+    if (tableIsInUse(wrapper)) return waitForPageSizeList(wrapper);
     const state = typeof getCurrentState === "function" ? getCurrentState() : {};
     const active = state.activeTable || state.selectedTable;
     if (active && active !== wrapper.dataset.table) return;
@@ -3391,6 +3548,7 @@ function cancelCellEdit(cell) {
   if (input) {
     /** @type {HTMLInputElement} */ (input).value = "";
   }
+  reportOpenCells();
   refreshTableAfterEdit(cell.closest(".enhanced-table-wrapper"));
 }
 
@@ -3465,10 +3623,19 @@ function handleCellUpdateSuccess(message) {
     virtualState.pageData[localIndex][columnIndex] = newValue;
   }
 
-  if (cell && cell.isConnected) {
+  if (cell) {
     // Update the cell content
     const cellContent = cell.querySelector(".cell-content");
     if (cellContent) {
+      // A text with more or fewer lines must not move the rows below between the two clicks of
+      // a double-click. The rows that are read after each save get their own height again.
+      const row = cell.closest("tr");
+      const height = row.offsetHeight;
+      // A row that is hidden, by another tab or a search, has no height.
+      if (height) {
+        row.style.height = `${height}px`;
+        updateRowMultilineForRow(row, height);
+      }
       setCellContentValue(cellContent, newValue);
     }
 
@@ -3630,6 +3797,7 @@ function tryInitialConnection() {
     window.vscode.postMessage({
       type: "requestDatabaseInfo",
       key: "", // Try without key first
+      pageLoaded: true,
     });
   } else {
     if (window.debug) {
@@ -4287,4 +4455,10 @@ if (typeof window !== "undefined") {
   /** @type {any} */ (window).tryInitialConnection = tryInitialConnection;
   /** @type {any} */ (window).handleExecuteQuery = handleExecuteQuery;
   /** @type {any} */ (window).handleExtensionMessage = handleExtensionMessage;
+
+  // After another window or part of VS Code had the focus, VS Code gives it back to the page, but not
+  // to the cell that had it. What the user typed on would be lost.
+  window.addEventListener("focus", () => {
+    document.querySelector(".data-cell.editing[data-save-due] .cell-input")?.focus();
+  });
 }

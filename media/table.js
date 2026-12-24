@@ -54,7 +54,7 @@ function restorePageSizeFocus(wrapper) {
 /** Keep the custom action separate from the active size so it can be reopened. */
 function showCustomPageSizeInput(wrapper, select) {
   if (!wrapper || !select || wrapper.querySelector(".page-size-custom-input")) return;
-  if (tableNavigationBlockedByEdit(wrapper)) return;
+  if (tableNavigationBlockedByEdit(wrapper, shown => showCustomPageSizeInput(shown, shown.querySelector(".page-size-select")))) return;
   const currentSize = positivePageInteger(wrapper.dataset.pageSize) || 100;
   const maximum = normalizeTablePageLimit(Number(wrapper.dataset.maxTablePageSize));
   select.value = String(currentSize);
@@ -180,14 +180,13 @@ function stashTableData(tableId, payload) {
   try {
     const stash = getTableDataStash();
     stash.set(tableId, payload);
-    // Prevent unbounded growth since table IDs are time-based.
+    // Prevent unbounded growth since table IDs are time-based. An open cell can't be saved without the data of its table.
     const maxEntries = 25;
-    while (stash.size > maxEntries) {
-      const firstKey = stash.keys().next().value;
-      if (firstKey === undefined) {
-        break;
-      }
-      stash.delete(firstKey);
+    const needed = [...document.querySelectorAll(".enhanced-table-wrapper"), ...tablesLeftWithOpenCell.values()]
+      .map(table => table.dataset.tableId);
+    for (const id of stash.keys()) {
+      if (stash.size <= maxEntries) break;
+      if (id !== tableId && !needed.includes(id)) stash.delete(id);
     }
   } catch (_) {
     // best-effort only
@@ -1193,10 +1192,12 @@ function initializeVirtualTable(tableWrapperOrContainer) {
   });
 
   // Measure row height once we have real rows and re-render if needed.
+  // A row that the user made higher or lower says nothing about the others.
   requestAnimationFrame(() => {
-    const firstRow = tbody.querySelector("tr.resizable-row");
-    const measured =
-      firstRow && firstRow instanceof HTMLElement ? firstRow.offsetHeight : 0;
+    const row = Array.from(tbody.querySelectorAll("tr.resizable-row")).find(
+      (candidate) => !candidate.style.height
+    );
+    const measured = row ? row.offsetHeight : 0;
     if (measured && Math.abs(measured - vs.baseRowHeight) > 2) {
       vs.baseRowHeight = measured;
       recomputeVirtualMetrics(vs);
@@ -1398,10 +1399,16 @@ function replaceVirtualRows(tbody, html) {
   Array.from(tbody.children).forEach((row) => {
     if (!openRows.has(row.dataset.rowIndex)) row.remove();
   });
-  // Moving an open row would take the focus from its cell, so the others go around it.
+  // Moving an open row would take the focus from its cell, so the others go around it. If open
+  // rows have changed places, those that stand before the one with the focus move behind it.
   let place = tbody.firstElementChild;
   newRows.forEach((newRow) => {
     const openRow = openRows.get(newRow.dataset.rowIndex);
+    while (openRow && openRow !== place && openRow.contains(document.activeElement)) {
+      const later = place;
+      place = later.nextElementSibling;
+      tbody.append(later);
+    }
     if (openRow && openRow === place) place = place.nextElementSibling;
     else tbody.insertBefore(openRow || newRow, place);
   });
@@ -2153,6 +2160,7 @@ function updatePinnedColumnPositions(table) {
 
   // Update CSS custom properties for advanced positioning
   const tableWrapper = table.closest(".enhanced-table-wrapper");
+  tableWrapper?.style.setProperty("--pinned-columns-width", `${cumulativeWidth}px`);
   if (tableWrapper && pinnedHeaders.length > 0) {
     tableWrapper.style.setProperty(
       "--first-column-width",
@@ -2225,7 +2233,7 @@ function handlePagination(tableWrapper, action, value) {
  */
 function handlePageSizeChange(tableWrapper, requestedSize, options = {}) {
   if (!tableWrapper || positivePageInteger(requestedSize) === null) return false;
-  if (tableNavigationBlockedByEdit(tableWrapper)) return false;
+  if (tableNavigationBlockedByEdit(tableWrapper, shown => handlePageSizeChange(shown, requestedSize, options))) return false;
   const wrapper = /** @type {HTMLElement} */ (tableWrapper);
   const maximum = normalizeTablePageLimit(Number(wrapper.dataset.maxTablePageSize));
   const newPageSize = effectiveTablePageSize(requestedSize, maximum);
@@ -2261,7 +2269,7 @@ function updateTablePage(tableWrapper, pageNumber) {
   if (!tableWrapper || !belongsToOpenTable(tableWrapper)) {
     return;
   }
-  if (tableNavigationBlockedByEdit(tableWrapper)) return;
+  if (tableNavigationBlockedByEdit(tableWrapper, shown => updateTablePage(shown, pageNumber))) return;
   clearSelection(tableWrapper);
   const snapshot = getTableSnapshot(tableWrapper);
   if (snapshot) snapshot.identitiesInvalid = true;
@@ -2336,8 +2344,12 @@ function belongsToOpenTable(wrapper) {
   return !openTable || openTable === wrapper.dataset.table;
 }
 
+/** The page, or page size, that waits until a cell is saved, or for the second click of a double-click. */
+let waitingNavigation;
+
 /** Navigation must not invalidate the identity needed by a delayed blur save. */
-function tableNavigationBlockedByEdit(wrapper) {
+function tableNavigationBlockedByEdit(wrapper, tryAgain) {
+  clearTimeout(waitingNavigation); // the last page that was asked for opens, also if it does not have to wait
   const tableId = wrapper.getAttribute("data-table-id");
   const pendingEdits = window.__pendingCellEdits;
   const hasPendingSave = pendingEdits instanceof Map && Array.from(pendingEdits.values())
@@ -2347,11 +2359,47 @@ function tableNavigationBlockedByEdit(wrapper) {
   const select = wrapper.querySelector(".page-size-select");
   if (select) select.value = wrapper.getAttribute("data-page-size") || "100";
   const pageInput = wrapper.querySelector(".page-input");
-  if (pageInput) pageInput.value = wrapper.getAttribute("data-current-page") || "1";
-  if (typeof showError === "function") {
-    showError(hasPendingSave ? "Wait for the cell update to finish before changing pages." : "Save or cancel the cell edit before changing pages.");
+  const resetPageInput = () => { if (pageInput) pageInput.value = wrapper.getAttribute("data-current-page") || "1"; };
+  if (pageInput !== document.activeElement) resetPageInput();
+  if (tryAgain && !openCellInputs(wrapper).length) {
+    // The click has also left the cell, so it is saved by itself. If that is refused, the next try says so.
+    waitingNavigation = setTimeout(() => {
+      // The rows have been read again after the save.
+      const shown = Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
+        .find(candidate => candidate.dataset.table === wrapper.dataset.table);
+      if (shown) tryAgain(shown);
+    }, 100);
+  } else if (hasPendingSave) {
+    if (typeof showError === "function") showError("Wait for the cell update to finish before changing pages.");
+  } else {
+    resetPageInput();
+    pageInput?.blur(); // the page was asked for with Enter
+    askToFinishEditing(wrapper, "Save or cancel the cell edit before changing pages.");
   }
   return true;
+}
+
+/** The cells that stay open until they are saved or cancelled. One that has only just lost the focus is saved by itself. */
+function openCellInputs(wrapper) {
+  return Array.from(wrapper.querySelectorAll(".data-cell.editing:not(.saving):not([data-save-due]) .cell-input"));
+}
+
+/** Say that an open cell has to be saved or cancelled first, and go there. */
+function askToFinishEditing(wrapper, message) {
+  const open = openCellInputs(wrapper);
+  const focused = document.activeElement;
+  // A row that a search hides must stay hidden, or it could be selected and deleted with the rows found.
+  const input = open.find((candidate) => candidate === focused) ||
+    open.find((candidate) => candidate.closest("tr").style.display !== "none");
+  if (typeof showError === "function") showError(open.length && !input ? `${message} The search hides the open cell.` : message);
+  if (!input) return;
+  // If Escape is the first key pressed after this, it closes the message and not also the cell.
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && document.querySelector(".notification")) event.preventDefault();
+  }, { capture: true, once: true });
+  // Reloading a large database can end while the user is typing in another cell, in the search box or elsewhere in VS Code.
+  if (document.hasFocus() && !focused.matches('input:not([type="checkbox"])')) input.focus({ preventScroll: true });
+  showOpenCell(input);
 }
 
 /**
@@ -2484,6 +2532,36 @@ function clearSelection(wrapper) {
   updateSelectedUI(wrapper);
 }
 
+/** The table only shows the size of a blob, so the user can't see that its bytes have changed. */
+function isSameValue(a, b) {
+  if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) return JSON.stringify(a) === JSON.stringify(b);
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index++) { // much faster than every()
+    if (a[index] !== b[index]) return false;
+  }
+  return true;
+}
+
+/** Select the rows that were selected in the table that this one replaces, unless they have changed. */
+function keepRowSelection(wrapper, replacedWrapper) {
+  const selection = getSelectionStore(replacedWrapper);
+  const before = getTableSnapshot(replacedWrapper);
+  const now = getTableSnapshot(wrapper);
+  if (!selection.size || !before?.rowIdentities || !now?.rowIdentities) return;
+  // The rows of a view have no identity. They can only be exported, so one that shows the same in the same place will do.
+  const keyOf = (snapshot, index) => JSON.stringify(snapshot.rowIdentities[index] ?? snapshot.startIndex + index);
+  const selectedRows = new Map(Array.from(selection, index => index - before.startIndex)
+    .map(index => [keyOf(before, index), before.pageData[index]]));
+  now.rowIdentities.forEach((_, index) => {
+    const row = selectedRows.get(keyOf(now, index));
+    const other = now.pageData[index];
+    if (row && row.length === other?.length && row.every((value, column) => isSameValue(value, other[column]))) {
+      getSelectionStore(wrapper).add(now.startIndex + index);
+    }
+  });
+  updateSelectedUI(wrapper);
+}
+
 /** Logical filtered page, including rows outside the virtual viewport. */
 function getVisibleRowGlobalIndices(wrapper) {
   const vs = wrapper.__virtualTableState;
@@ -2587,7 +2665,7 @@ function requestTableSnapshot(wrapper, totalRows, preserveEditing = false) {
 function confirmRowDeletion(wrapper, indices) {
   if (!tableAllowsRowDeletion(wrapper) || wrapper.dataset.deletePending || !indices.length) return;
   if (wrapper.querySelector(".data-cell.editing, .data-cell.saving")) {
-    if (typeof showError === "function") showError("Finish editing before deleting rows.");
+    askToFinishEditing(wrapper, "Finish editing before deleting rows.");
     return;
   }
   const identities = getSelectedRowIdentities(wrapper, indices);

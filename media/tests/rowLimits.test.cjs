@@ -13,10 +13,12 @@ function fixture(t, options = {}) {
   t.after(() => dom.window.close());
   const win = dom.window;
   win.tables = [];
+  win.Element.prototype.scrollIntoView = () => {}; // JSDOM has no layout
   win.getCurrentTableName = () => 'items';
   const messages = [], persisted = [];
   win.debug = { debug() {}, warn() {}, error() {} };
-  win.vscode = { postMessage: message => messages.push(plain(message)), setState: state => persisted.push(plain(state)) };
+  // What is typed in an open cell is reported all the time. cellEditTarget.test.cjs covers that.
+  win.vscode = { postMessage: message => message.type === 'openCellsChanged' || messages.push(plain(message)), setState: state => persisted.push(plain(state)) };
   win.showSuccess = win.showError = () => {};
   win.getAllDOMElements = () => ({ dataContent: win.document.getElementById('data-content') });
   win.eval(source + '\nwindow.testApi = { PAGINATION_CONFIG, positivePageInteger, effectiveTablePageSize, normalizeTablePageLimit, handleUpdate, handleTableData, handleTableRowCount, handleQueryResult, displayQueryResults };');
