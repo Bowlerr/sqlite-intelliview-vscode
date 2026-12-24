@@ -293,8 +293,8 @@ suite('Stable cell editing', function () {
         createDatabase(`CREATE TABLE wide(id INTEGER PRIMARY KEY, ${Array.from({ length: 1999 }, (_, index) => `c${index}`).join(', ')});
             INSERT INTO wide(id, c0) VALUES (1, 'before'), (2, 'last')`);
         await service.openDatabase(databasePath);
-        const { rowIdentities: [first, second], values: [firstRow, secondRow] } = await service.getTableData('wide');
-        await service.updateCellData('wide', first!, 'c0', 'after', 'before', firstRow);
+        const { columns, rowIdentities: [first, second], values: [firstRow, secondRow] } = await service.getTableData('wide');
+        await service.updateCellData('wide', first!, 'c0', 'after', 'before', columns.map((column, index) => [column, firstRow[index]]));
         await service.deleteRows('wide', [second!], [secondRow]);
         assert.deepStrictEqual(readRows('SELECT c0 FROM wide'), [{ c0: 'after' }]);
     });
@@ -583,7 +583,11 @@ suite('Stable cell editing', function () {
                 says: [notSaved('datatype mismatch'), notSaved('CHECK constraint failed: length(name)<20')]
             },
             'text with an invalid escape is reported': { act: ({ type }) => type('C:\\q', { error: 'Invalid escape' }), says: [notSaved('Invalid escape')] },
-            'text does not replace a newer value, and is reported': { act: ({ type }) => type('typed', { expectedValue: 'older' }), says: [notSaved('This cell was changed to "short" meanwhile. Nothing was saved.')] }
+            'text does not replace a newer value, and is reported': { act: ({ type }) => type('typed', { expectedValue: 'older' }), says: [notSaved('This cell was changed to "short" meanwhile. Nothing was saved.')] },
+            'text is not saved in another row that has taken the place of the old one, and is reported': {
+                act: ({ type }) => type('typed', { expectedRow: [['id', 5], ['name', 'short']] }),
+                says: [notSaved('This row was changed meanwhile, or another row has taken its place: its "id" is now 1. Nothing was saved.')]
+            }
         })) {
             test(`${what} when ${end}`, async () => {
                 const editor = await openEditor();
@@ -737,7 +741,9 @@ suite('Stable cell editing', function () {
         const edit = { tableName: 'records', rowIdentity: { kind: 'rowid', parts: [{ column: 'rowid', value: 1 }] }, columnName: 'name', newValue: 'typed' };
         assert.ok(isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [] }));
         assert.ok(isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [edit, { ...edit, error: 'Invalid escape' }] }));
-        for (const invalid of [null, 'typed', { ...edit, rowIdentity: undefined }, { ...edit, tableName: 1 }, { ...edit, error: 1 }]) {
+        assert.ok(isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [{ ...edit, expectedRow: [['name', null], ['photo', new Uint8Array(2)]] }] }));
+        const invalidRows = [{}, ['name'], [['name']], [[1, 'one']], [['name', {}]]].map(expectedRow => ({ ...edit, expectedRow }));
+        for (const invalid of [null, 'typed', { ...edit, rowIdentity: undefined }, { ...edit, tableName: 1 }, { ...edit, error: 1 }, ...invalidRows]) {
             assert.ok(!isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [edit, invalid] }), JSON.stringify(invalid));
         }
         assert.ok(!isWebviewToExtensionMessage({ type: 'openCellsChanged' }));

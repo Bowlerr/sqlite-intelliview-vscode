@@ -6,15 +6,16 @@ import { followLink } from './walUtils';
 
 /** Another program has changed the file or is about to, so what is in memory must not be written to it. */
 export class FileChangedError extends Error {
-    constructor() {
+    /** @param mayBeSaved Whether the file can have what was to be written all the same */
+    constructor(readonly mayBeSaved = false) {
         super('Another program is using this file at the moment. Try again, or close that program first.');
     }
 }
 
 /** Another program can put a new file in the place of a database at any time, even of a locked one. What is written to the old file then is lost. */
-export function throwIfReplaced(databasePath: string, ino: number): void {
+export function throwIfReplaced(databasePath: string, ino: number, mayBeSaved = false): void {
     if (fs.statSync(databasePath, { throwIfNoEntry: false })?.ino !== ino) {
-        throw new FileChangedError();
+        throw new FileChangedError(mayBeSaved);
     }
 }
 
@@ -107,7 +108,7 @@ export async function lockDatabase(program: string, databasePath: string, key: s
                 newVersion => newVersion && newVersion === version ? readDatabaseFileState(databasePath) : undefined,
                 () => undefined
             );
-            throwIfReplaced(databasePath, ino);
+            throwIfReplaced(databasePath, ino, true);
             return state;
         },
         release() {

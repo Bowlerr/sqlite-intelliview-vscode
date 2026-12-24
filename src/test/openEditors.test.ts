@@ -283,19 +283,22 @@ suite('Several editors of one database', function () {
         assert.deepStrictEqual(readNames(), ['mine again', 'two', 'three']);
     });
 
-    test('a row that may be another one by now is edited with the identity that the page gets with the question', async () => {
+    test('a row that may be another one by now is edited with what the page gets with the question', async () => {
         change("CREATE TABLE tasks(id INTEGER PRIMARY KEY, title, status); INSERT INTO tasks VALUES (1,'Call Ben','todo'),(2,'Write report','todo')");
         const editor = await open(file(), 'tasks');
         const rows = await editor.showTable('tasks');
         change("DELETE FROM tasks WHERE id = 2; INSERT INTO tasks(title, status) VALUES ('Pay rent', 'todo')");
-        const edit = { type: 'updateCellData', tableName: 'tasks', columnName: 'status', newValue: 'done', expectedRow: rows.data[1] };
-        editor.send({ ...edit, requestId: 'first', rowIdentity: rows.rowIdentities[1], expectedValue: 'todo' });
+        const edit = { type: 'updateCellData', tableName: 'tasks', columnName: 'status', newValue: 'done' };
+        const expectedRow = rows.columns.map((column: string, index: number) => [column, rows.data[1][index]]);
+        editor.send({ ...edit, requestId: 'first', rowIdentity: rows.rowIdentities[1], expectedValue: 'todo', expectedRow });
         const refusal = await editor.answer('cellUpdateError');
-        assert.deepStrictEqual([refusal.outdated, refusal.message], [true, 'This may be a different row by now: its "title" is "Pay rent". Nothing was saved.']);
+        assert.deepStrictEqual([refusal.outdated, refusal.mayBeOtherRow, refusal.message],
+            [true, true, 'This row was changed meanwhile, or another row has taken its place: its "title" is now "Pay rent". Nothing was saved.']);
         const inBetween = await editor.answer('tableData');
         assert.deepStrictEqual(inBetween.data[1], [2, 'Pay rent', 'todo']);
 
-        editor.send({ ...edit, requestId: 'second', rowIdentity: refusal.rowIdentity, expectedValue: refusal.currentValue });
+        change("INSERT INTO visits VALUES (7)");
+        editor.send({ ...edit, requestId: 'second', rowIdentity: refusal.rowIdentity, expectedValue: refusal.currentValue, expectedRow: refusal.row });
         await editor.answer('cellUpdateSuccess');
         const current = await editor.answer('tableData', message => message !== inBetween);
         assert.deepStrictEqual(current.data[1], [2, 'Pay rent', 'done']);

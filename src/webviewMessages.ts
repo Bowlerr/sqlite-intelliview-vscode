@@ -1,4 +1,4 @@
-import type { RowIdentity } from './databaseService';
+import type { RowIdentity, RowValues } from './databaseService';
 import { isSerializedIntegerIdentityValue } from './integerIdentity';
 
 export type WalCheckpointModeSetting = 'full' | 'passive' | 'off';
@@ -56,8 +56,8 @@ export interface UpdateCellDataMessage {
     newValue: unknown;
     /** What the page shows in the cell. Nothing is saved if the database holds something else by now. */
     expectedValue?: unknown;
-    /** For a row that is found by a number from SQLite: what the page shows in it. */
-    expectedRow?: unknown[];
+    /** What the user knows about the whole row. It is compared if the row is only found by a number from SQLite. */
+    expectedRow?: RowValues;
     key?: string;
 }
 
@@ -230,17 +230,16 @@ function isRow(value: unknown): value is unknown[] {
     return Array.isArray(value) && value.every(isSQLiteValue);
 }
 
+function isRowValues(value: unknown): value is RowValues {
+    return Array.isArray(value) && value.every(entry =>
+        Array.isArray(entry) && entry.length === 2 && isString(entry[0]) && isSQLiteValue(entry[1]));
+}
+
 function isRowIdentity(value: unknown): value is RowIdentity {
     if (!isRecord(value) || (value.kind !== 'primaryKey' && value.kind !== 'rowid') || !Array.isArray(value.parts)) {
         return false;
     }
     if (value.parts.length === 0) {
-        return false;
-    }
-    if (value.saved !== undefined && !(Array.isArray(value.saved) && value.saved.every(isString))) {
-        return false;
-    }
-    if (value.texts !== undefined && !(Array.isArray(value.texts) && value.texts.every(text => Array.isArray(text) && text.length === 2 && isString(text[0]) && (text[1] === null || isString(text[1]))))) {
         return false;
     }
     return value.parts.every(part => (
@@ -371,7 +370,7 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 isString(value.columnName) &&
                 hasDefinedProperty(value, 'newValue') &&
                 (value.expectedValue === undefined || isSQLiteValue(value.expectedValue)) &&
-                (value.expectedRow === undefined || isRow(value.expectedRow)) &&
+                (value.expectedRow === undefined || isRowValues(value.expectedRow)) &&
                 isOptionalString(value.key)
             );
         case 'openCellsChanged':

@@ -5,7 +5,7 @@ import { randomUUID } from 'crypto';
 import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readSavedFileState } from './databaseFileState';
 import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages, throwIfReplaced } from './databaseLock';
 import { replaceFile } from './replaceFile';
-import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing } from './sqlcipher';
+import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing, ProgramEndedError, quoteText } from './sqlcipher';
 import { hasWalFiles, checkpointWalWithRetry, getWalFilePaths, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
 import { normalizePageSize, normalizeTablePage, readRowLimitSettings, RowLimitReader } from './rowLimits';
 import { isSerializedIntegerIdentityValue, SerializedIntegerIdentityValue } from './integerIdentity';
@@ -69,13 +69,12 @@ export interface RowIdentityPart {
 export interface RowIdentity {
     kind: 'primaryKey' | 'rowid';
     parts: RowIdentityPart[];
-    /** Only for a number from SQLite, which can belong to another row once another program has changed the file: DatabaseService.revision. */
+    /** Only for a number that SQLite can give to another row, once another program has changed the file: DatabaseService.revision. */
     revision?: number;
-    /** With an old revision: columns that the user has changed since then, although the row may be another one. They don't tell which one it is. */
-    saved?: string[];
-    /** Instead of the revision, once the user was asked whether this is still the right row: its texts at that moment, by column. NULL stands for a value of another type. */
-    texts?: [string, string | null][];
 }
+
+/** The values of a row as the page gets them, by column. */
+export type RowValues = [column: string, value: unknown][];
 
 export interface EditableTableData extends QueryResult {
     rowIdentities: Array<RowIdentity | null>;
@@ -101,8 +100,12 @@ function describeValue(value: SQLiteValue, isLargeInteger = false): string {
 
 /** The cell no longer holds the value that the page shows, or its row may be another one. */
 export class OutdatedCellError extends Error {
-    /** @param identity Only if the row may be another one: with this identity, the row that the message names is edited all the same. */
-    constructor(reason: string, readonly value: SQLiteValue, readonly isLargeInteger: boolean, readonly identity?: RowIdentity) {
+    /**
+     * @param identity With this, the user can save all the same, but only in the row that the message is about.
+     * @param row What that row holds, if it is only found by a number from SQLite
+     */
+    constructor(reason: string, readonly value: SQLiteValue, readonly isLargeInteger: boolean, readonly identity: RowIdentity,
+        readonly row?: RowValues, readonly mayBeOtherRow = false) {
         super(`${reason} Nothing was saved.`);
     }
 }
@@ -116,19 +119,29 @@ export interface CellUpdateResult {
     identity: RowIdentity;
     value: SQLiteValue;
     isLargeInteger: boolean;
-    /** The whole row, as the page gets it. A trigger can have changed other cells as well. */
-    row?: SQLiteValue[];
+    /** The whole row, if it is only found by a number from SQLite. A trigger can have changed other cells as well. */
+    row?: RowValues;
 }
 
-/** A text without two letters in a row says as little about a row as a number does. It can be a date, a time or a version. */
-const WORD = /\p{L}{2}/u;
-/** So many letters, or so many different texts in a column, that the next row hardly has the same one by chance. */
-const MANY = 10;
+interface ShownRow {
+    values: Map<string, SQLiteValue>;
+    /** Columns whose INTEGERs the page gets as texts */
+    largeIntegers: Set<string>;
+}
+
+/** What an edit has left in the row that it has changed */
+interface EditedRow {
+    result: CellUpdateResult;
+    values: Map<string, SQLiteValue>;
+}
+
+/** A text with two letters in a row tells the user more about a row than a number, a date or a version does. */
+const isWord = (value: unknown): boolean => typeof value === 'string' && /\p{L}{2}/u.test(value);
 
 interface TableIdentityDefinition {
     kind: 'primaryKey' | 'rowid';
     columns: string[];
-    /** SQLite numbers the rows. A new row can get the number of a deleted one. */
+    /** The rows are found by numbers from SQLite, which can give the number of a deleted row to a new one. */
     isNumbered: boolean;
     /** The primary key of a table that needs the rowid, because the key can be NULL in several rows. */
     nullableKey?: string[];
@@ -185,6 +198,8 @@ export class DatabaseService {
     private editQueue: Promise<void> = Promise.resolve();
     /** Where rows are whose key was changed here, by their earlier keys. An edit that was asked for before that still names such a key. */
     private changedKeys: Map<string, string> = new Map();
+    /** Rows of an earlier reading that an edit has found to be the same in this one. What the edit has changed is no reason to refuse the next. */
+    private confirmedRows: Set<string> = new Set();
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
     /** @param readOnlyReason Why nothing can be edited or deleted, if that is so for the whole database. */
@@ -496,6 +511,7 @@ export class DatabaseService {
         this.lastFileState = current.lastFileState;
         this.revision = current.revision;
         this.changedKeys.clear();
+        this.confirmedRows.clear();
     }
 
     /** Close the database once the edits that were already asked for are saved. */
@@ -912,7 +928,7 @@ export class DatabaseService {
                 definition: {
                     kind: 'primaryKey',
                     columns: primaryKeyColumns.map(column => column.name),
-                    isNumbered: primaryKeyIsRowidAlias
+                    isNumbered: primaryKeyIsRowidAlias && !this.usesNumbersOnce(tableName)
                 },
                 deleteError
             };
@@ -943,6 +959,12 @@ export class DatabaseService {
             },
             deleteError
         };
+    }
+
+    /** With AUTOINCREMENT, SQLite remembers the last number of a table and never gives it to another row. */
+    private usesNumbersOnce(tableName: string): boolean {
+        return this.readNumber(`SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_sequence'`) > 0 &&
+            this.readNumber(`SELECT count(*) FROM sqlite_sequence WHERE name = ${quoteText(tableName)}`) > 0;
     }
 
     private async getTableDataWithIdentities(tableName: string, limit: number, offset: number): Promise<EditableTableData> {
@@ -1048,117 +1070,73 @@ export class DatabaseService {
 
     /**
      * @param expectedValue What the user sees in the cell. Nothing is saved if the database holds something else by now.
-     * @param expectedRow What the user sees in the whole row, for a table whose rows are numbered by SQLite.
+     * @param expectedRow What the user knows about the whole row. It is compared if the row is only found by a number from SQLite.
      */
-    async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown, expectedRow?: unknown[]): Promise<CellUpdateResult> {
-        const attempts: CellUpdateResult[] = [];
-        return this.editCurrentFile(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue, expectedRow, attempts));
+    async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown, expectedRow?: RowValues): Promise<CellUpdateResult> {
+        const unconfirmed: EditedRow[] = [];
+        return this.editCurrentFile(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue, expectedRow, unconfirmed));
     }
 
     /** A whole row as the page gets it, if there is such a row. */
-    private readShownRow(tableName: string, identity: RowIdentity): { columns: string[]; row: SQLiteValue[]; largeIntegers: number[] } | undefined {
-        const { where, values } = this.identityCondition(identity);
-        const statement = this.db.prepare(`SELECT * FROM ${this.quoteIdentifier(tableName)} WHERE ${where}`);
+    private readShownRow(tableName: string, identity: RowIdentity): ShownRow | undefined {
+        const statement = this.db.prepare(`SELECT * FROM ${this.quoteIdentifier(tableName)} WHERE ${this.identityWhereClause(identity.parts.map(part => part.column))}`);
         try {
-            statement.bind(values);
+            statement.bind(this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value))));
             if (!statement.step()) {
                 return undefined;
             }
+            const columns: string[] = statement.getColumnNames();
             const largeIntegers: Record<number, number[]> = {};
             const row = this.serializeResultRow(this.readStatementRow(statement, true), 0, largeIntegers);
-            return { columns: statement.getColumnNames(), row, largeIntegers: largeIntegers[0] ?? [] };
+            return {
+                values: new Map(columns.map((column, index) => [column, row[index]])),
+                largeIntegers: new Set(largeIntegers[0]?.map(index => columns[index]))
+            };
         } finally {
             statement.free();
         }
-    }
-
-    private identityCondition(identity: RowIdentity): { where: string; values: SQLiteValue[] } {
-        return {
-            where: this.identityWhereClause(identity.parts.map(part => part.column)),
-            values: this.identityParameters(identity.parts.map(part => this.deserializeIdentityValue(part.value)))
-        };
-    }
-
-    private hasResult(query: string, values: SQLiteValue[] = []): boolean {
-        const statement = this.db.prepare(query);
-        try {
-            statement.bind(values);
-            return statement.step();
-        } finally {
-            statement.free();
-        }
-    }
-
-    /** Whether a text is unlike any other in its column, so that it says which row it belongs to. */
-    private isTextOfOneRow(tableName: string, identity: RowIdentity, columnName: string, text: unknown): text is string {
-        const { where, values } = this.identityCondition(identity);
-        // Only the other program may know the collation of the column.
-        return typeof text === 'string' && WORD.test(text) && !this.hasResult(`SELECT 1 FROM ${this.quoteIdentifier(tableName)}
-            WHERE ${this.quoteIdentifier(columnName)} = ? COLLATE BINARY AND NOT (${where}) LIMIT 1`, [text, ...values]);
-    }
-
-    /** Whether the next row with this number could have the same text, like a "todo" or "Ben" by chance, or an "INV-1003" because of the number 3. */
-    private canBeInNextRow(tableName: string, identity: RowIdentity, columnName: string, text: string): boolean {
-        const number = this.deserializeIdentityValue(identity.parts[0].value);
-        const column = this.quoteIdentifier(columnName);
-        return new RegExp(`${number}(\\D|$)`).test(text) || text.length < MANY && !this.hasResult(`SELECT DISTINCT ${column} COLLATE BINARY
-            FROM ${this.quoteIdentifier(tableName)} WHERE typeof(${column}) = 'text' LIMIT 1 OFFSET ${MANY - 1}`);
     }
 
     /**
      * What speaks against an edit, if the database holds something else than the user sees.
-     * @param shownRow What the user sees in the whole row, for a table whose rows are numbered by SQLite.
+     * @param shownRow What the user knows about the whole row. Columns can be missing.
      */
-    private findObjection(tableName: string, definition: TableIdentityDefinition, identity: RowIdentity, columnName: string, shownValue: unknown, shownRow?: unknown[]): Error | undefined {
+    private findObjection(tableName: string, definition: TableIdentityDefinition, identity: RowIdentity, columnName: string, shownValue: unknown, shownRow: RowValues = []): Error | undefined {
         const current = this.readShownRow(tableName, identity);
         if (!current) {
             return new OutdatedRowError(NO_SUCH_ROW);
         }
-        const { columns, row, largeIntegers } = current;
-        const edited = columns.indexOf(columnName);
-        const isCellShown = this.isShownAs(row[edited], shownValue);
-        const describe = (index: number) => describeValue(row[index], largeIntegers.includes(index));
+        const { values, largeIntegers } = current;
+        const shown = new Map(shownRow).set(columnName, shownValue);
+        const isShown = (column: string) => this.isShownAs(values.get(column)!, shown.get(column));
+        const describe = (column: string) => describeValue(values.get(column)!, largeIntegers.has(column));
+        const refuse = (reason: string, mayBeOtherRow = false) => new OutdatedCellError(reason, values.get(columnName)!, largeIntegers.has(columnName),
+            { ...identity, ...(definition.isNumbered ? { revision: this.revision } : {}) }, definition.isNumbered ? [...values] : undefined, mayBeOtherRow);
 
-        // Once the file was read again, the number can belong to another row. If something else in the row has changed too, only the user may know.
+        // Once the file was read again, the number can belong to another row, for example a new one with the same title. Only the user
+        // may know if anything else in the row is different. A rowid means even less: VACUUM can give all of them to other
+        // rows, and so does every reading of an encrypted file. But a table with rowids can also have a real key.
         if (definition.isNumbered && identity.revision !== this.revision) {
-            const texts = row.map((value, index) => typeof value === 'string' && !largeIntegers.includes(index) ? value : null);
-            const textsOfQuestion = identity.texts && new Map(identity.texts);
-            const before = textsOfQuestion ? columns.map(name => textsOfQuestion.get(name)) : shownRow ?? [];
-            const now = textsOfQuestion ? texts : row;
-            const others = [...columns.keys()].filter(index => index !== edited && !identity.saved?.includes(columns[index]));
-            const changed = others.filter(index => before[index] !== undefined && !this.isShownAs(now[index], before[index]));
-            const key = (definition.nullableKey ?? []).map(name => columns.indexOf(name));
-            const hasSameKey = !textsOfQuestion && key.length > 0 && key.every(index => row[index] !== null && this.isShownAs(row[index], before[index]));
-            const isTextOfOneRow = (index: number) => this.isTextOfOneRow(tableName, identity, columns[index], before[index]);
-            const isRecognized = () => !changed.some(isTextOfOneRow) && others.some(index => !changed.includes(index) && texts[index] !== null &&
-                isTextOfOneRow(index) && !this.canBeInNextRow(tableName, identity, columns[index], texts[index]));
-            // A rowid without a key means nothing any more: VACUUM can give all of them to other rows, and so does every reading of an encrypted file.
-            const isSameRow = hasSameKey || (definition.kind === 'rowid' ? changed.length === 0 && isCellShown : changed.length === 0 || isRecognized());
-            if (!isSameRow) {
-                const telling = changed.find(index => WORD.test(texts[index] ?? '')) ?? changed.find(index => texts[index] !== null) ?? changed[0] ?? edited;
-                // The answer counts for a row with the same texts. Numbers don't matter, nor does a text that has changed again
-                // since the last question: a program that changes them all the time would prevent the edit.
-                const textsOfThisQuestion = others.filter(index => !textsOfQuestion || before[index] === texts[index])
-                    .map((index): [string, string | null] => [columns[index], texts[index]]);
-                return new OutdatedCellError(
-                    `This may be a different row by now: its "${columns[telling]}" is ${describe(telling)}${isCellShown || telling === edited ? '' : `, and this cell holds ${describe(edited)}`}.`,
-                    row[edited], largeIntegers.includes(edited), { kind: identity.kind, parts: identity.parts, texts: textsOfThisQuestion }
-                );
+            const changed = [...values.keys()].filter(column => shown.has(column) && !isShown(column));
+            const others = changed.filter(column => column !== columnName);
+            const hasSameKey = !!definition.nullableKey?.length && definition.nullableKey.every(column => values.get(column) !== null && isShown(column));
+            if (!hasSameKey && (definition.kind === 'rowid' ? changed : others).length > 0) {
+                const telling = others.find(column => isWord(values.get(column))) ?? others[0] ?? columnName;
+                const cell = isShown(columnName) || telling === columnName ? '' : `, and this cell holds ${describe(columnName)}`;
+                return refuse(`This row was changed meanwhile, or another row has taken its place: its "${telling}" is now ${describe(telling)}${cell}.`, true);
             }
         }
-        return isCellShown ? undefined
-            : new OutdatedCellError(`This cell was changed to ${describe(edited)} meanwhile.`, row[edited], largeIntegers.includes(edited));
+        return isShown(columnName) ? undefined : refuse(`This cell was changed to ${describe(columnName)} meanwhile.`);
     }
 
-    /** Whether an earlier attempt of an edit is in the file, although it failed. */
-    private isSaved(attempt: CellUpdateResult, tableName: string, definition: TableIdentityDefinition, identity: RowIdentity, columnName: string): boolean {
-        if (![...definition.columns, ...definition.nullableKey ?? []].includes(columnName)) {
-            return !this.findObjection(tableName, definition, attempt.identity, columnName, attempt.value, attempt.row);
-        }
-        // Another program can have added a row with the new key as well. Then the old one is still there, or the rest of the row is different.
-        const isOldRowGone = JSON.stringify(attempt.identity.parts) === JSON.stringify(identity.parts) || !this.readShownRow(tableName, identity);
-        const row = this.readShownRow(tableName, attempt.identity)?.row;
-        return isOldRowGone && !!row?.every((value, index) => this.isShownAs(value, attempt.row?.[index]));
+    /** Whether the file has an edit that nobody has confirmed: the row is exactly as the edit has left it, also under a new key. */
+    private isSaved({ result, values }: EditedRow, tableName: string, identity: RowIdentity): boolean {
+        const isAsLeft = (row: ShownRow) => [...values].every(([column, value]) => this.isShownAs(row.values.get(column)!, value));
+        const row = this.readShownRow(tableName, result.identity);
+        // If the key is new, another program can have added a row with it as well. Then the old one is still there. But SQLite
+        // also finds the new one by the old key, if the two are the same for it, like "abc" and "ABC" with COLLATE NOCASE.
+        const oldRow = this.readShownRow(tableName, identity);
+        return !!row && isAsLeft(row) && (!oldRow || isAsLeft(oldRow));
     }
 
     /** Call this when a row was changed, with the key that it has now, or when it was deleted. */
@@ -1178,7 +1156,7 @@ export class DatabaseService {
         }
     }
 
-    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue: unknown, expectedRow: unknown[] | undefined, attempts: CellUpdateResult[]): Promise<CellUpdateResult> {
+    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue: unknown, expectedRow: RowValues | undefined, unconfirmed: EditedRow[]): Promise<CellUpdateResult> {
         if (!this.db) {
             throw new Error('Database not opened');
         }
@@ -1205,14 +1183,22 @@ export class DatabaseService {
             throw new Error('The selected row identity is incomplete or no longer matches the table schema. Refresh the table and try again.');
         }
 
+        const rowOnPage = JSON.stringify([tableName, identity.parts, identity.revision]);
+        if (this.confirmedRows.has(rowOnPage)) {
+            identity = { ...identity, revision: this.revision };
+        }
         const newKey = this.changedKeys.get(JSON.stringify([tableName, identity.parts]));
         if (newKey && !this.readShownRow(tableName, identity)) {
             identity = { ...identity, parts: JSON.parse(newKey)[1] };
         }
-        const savedAttempt = attempts.find(attempt => this.isSaved(attempt, tableName, definition, identity, columnName));
-        if (savedAttempt) {
-            this.noteChangedKey(tableName, identity, savedAttempt.identity);
-            return savedAttempt;
+        const noteSaved = (result: CellUpdateResult) => {
+            this.noteChangedKey(tableName, identity, result.identity);
+            this.confirmedRows.add(rowOnPage);
+            return result;
+        };
+        const saved = unconfirmed.find(edit => this.isSaved(edit, tableName, identity));
+        if (saved) {
+            return noteSaved(saved.result);
         }
         const objection = expectedValue !== undefined && this.findObjection(tableName, definition, identity, columnName, expectedValue, expectedRow);
         if (objection) {
@@ -1229,6 +1215,7 @@ export class DatabaseService {
         let committed = false;
         let persistenceComplete = false;
         let databaseStateBeforeUpdate: Uint8Array | undefined;
+        let edited: EditedRow | undefined;
 
         try {
             databaseStateBeforeUpdate = this.exportDatabaseState();
@@ -1271,8 +1258,9 @@ export class DatabaseService {
             nextIdentity.parts = definition.columns.map((column, index) => ({ column, value: this.serializeIdentityValue(storedRow[index + 1]) }));
             const storedValue = this.serializeResultRow([storedRow[0]], 0, {})[0];
             const isLargeInteger = typeof storedRow[0] === 'bigint' && !Number.isSafeInteger(Number(storedRow[0]));
-            const result = { changes, identity: nextIdentity, value: storedValue, isLargeInteger, row: this.readShownRow(tableName, nextIdentity)?.row };
-            attempts.push(result);
+            const { values } = this.readShownRow(tableName, nextIdentity)!;
+            const result = { changes, identity: nextIdentity, value: storedValue, isLargeInteger, ...(definition.isNumbered ? { row: [...values] } : {}) };
+            edited = { result, values };
 
             this.db.run('COMMIT');
             transactionOpen = false;
@@ -1281,10 +1269,11 @@ export class DatabaseService {
             const databaseStateAfterUpdate = this.exportDatabaseState();
             await this.saveChangesToFile(databaseStateAfterUpdate);
             persistenceComplete = true;
-            this.noteChangedKey(tableName, identity, nextIdentity);
-
-            return result;
+            return noteSaved(result);
         } catch (error) {
+            if (edited && error instanceof FileChangedError && error.mayBeSaved) {
+                unconfirmed.push(edited);
+            }
             if (stmt) {
                 stmt.free();
             }
@@ -1447,7 +1436,7 @@ export class DatabaseService {
                 for (const [index, values] of parameters.entries()) {
                     lookupStatement.bind(values);
                     const shownRow = expectedRows?.[index];
-                    const currentRow = shownRow && this.readShownRow(tableName, identities[index])?.row;
+                    const currentRow = shownRow && [...this.readShownRow(tableName, identities[index])?.values.values() ?? []];
                     if (!lookupStatement.step() || (shownRow && !(currentRow?.length === shownRow.length &&
                         currentRow.every((value, column) => this.isShownAs(value, shownRow[column]))))) {
                         throw new OutdatedRowError('A selected row was changed or deleted meanwhile. Nothing was deleted, and the table shows the current rows.');
@@ -1699,6 +1688,9 @@ export class DatabaseService {
                 if (!canOverwriteInstead(error)) {
                     throw error;
                 }
+                if (error instanceof ProgramEndedError && !isUnchanged()) {
+                    throw new FileChangedError(true);
+                }
                 // Some folders are write-protected, and an old SQLite can't replace pages.
                 this.debugWarn('SaveFile', 'Overwriting the file:', error);
             } finally {
@@ -1719,7 +1711,7 @@ export class DatabaseService {
                 }
             });
             const savedState = readSavedFileState(databasePath, newContent);
-            throwIfReplaced(databasePath, ino);
+            throwIfReplaced(databasePath, ino, true);
             return savedState;
         } finally {
             await lockForOverwriting?.release();
@@ -1861,5 +1853,6 @@ export class DatabaseService {
         this.currentDatabasePath = null;
         this.currentEncryptionKey = null;
         this.changedKeys.clear();
+        this.confirmedRows.clear();
     }
 }

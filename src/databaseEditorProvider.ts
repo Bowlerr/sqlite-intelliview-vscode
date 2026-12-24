@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { hasChangedSince } from './databaseFileState';
-import { announceEdit, DatabaseService, OutdatedCellError, OutdatedRowError, RowIdentity } from './databaseService';
+import { announceEdit, DatabaseService, OutdatedCellError, OutdatedRowError, RowIdentity, RowValues } from './databaseService';
 import { DatabaseWatcher } from './databaseWatcher';
 import { isUnencryptedDatabase } from './isUnencryptedDatabase';
 import { plainText } from './plainText';
@@ -914,7 +914,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         await this.refreshEditors(databasePath);
     }
 
-    private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string, expectedValue?: unknown, expectedRow?: unknown[]) {
+    private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string, expectedValue?: unknown, expectedRow?: RowValues) {
         const rowsOnScreen = this.lastSync.get(webviewPanel)?.lastPageData;
         const knownKey = this.encryptionKeys.get(databasePath) || key;
         let dbService: DatabaseService | undefined;
@@ -955,8 +955,13 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     success: false,
                     message: error instanceof Error ? error.message : String(error),
                     outdated: error instanceof OutdatedCellError || error instanceof OutdatedRowError,
-                    ...(error instanceof OutdatedCellError
-                        ? { currentValue: error.value, currentValueIsLargeInteger: error.isLargeInteger, rowIdentity: error.identity } : {}),
+                    ...(error instanceof OutdatedCellError ? {
+                        currentValue: error.value,
+                        currentValueIsLargeInteger: error.isLargeInteger,
+                        rowIdentity: error.identity,
+                        row: error.row,
+                        mayBeOtherRow: error.mayBeOtherRow
+                    } : {}),
                     tableName: tableName,
                     requestId,
                     columnName: columnName

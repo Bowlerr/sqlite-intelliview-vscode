@@ -94,7 +94,7 @@ Open a focused demo:
 | Keep in mind | Current behavior |
 | --- | --- |
 | **Persisted changes** | Inline edits and row deletion write to the database file. Work on a copy when the data is important. |
-| **Changes by other programs** | IntelliView reads them before it saves an edit, so both are kept. If the same cell or a selected row has changed, or if another row may have taken its place, nothing is saved and a message says so. |
+| **Changes by other programs** | IntelliView reads them before it saves an edit, so both are kept. If the same cell or a selected row has changed, nothing is saved and a message says so. The same happens if anything else in the edited row has changed and the row has no key of its own, only a number from SQLite: without `AUTOINCREMENT`, another row can have got that number. |
 | **Source Control diffs** | The older side shows the older content and is read-only. |
 | **Query-editor writes** | SQL writes change the in-memory database and are **not saved automatically**. A later inline edit or deletion can save that in-memory state, but it is lost when the file is read again because another program changed it. Use a dedicated SQLite client for SQL write workflows. |
 | **Safe row identity** | Views and tables without a usable, stable row identity are read-only. |

@@ -22,7 +22,7 @@ function setupCell(value) {
   const html = win.renderTableCellHtml(value, 0, 0, ['body'], false, true, new Map(), {});
   win.document.body.innerHTML = `<div class="enhanced-table-wrapper" data-table="notes" data-table-id="notes"><table class="data-table"><tbody><tr data-local-index="0">${html}</tr></tbody></table></div>`;
   win.__tableDataStash = new win.Map([['notes', {
-    pageData: [[value]], rowIdentities: [{ kind: 'rowid', parts: [{ column: 'rowid', value: 1 }] }]
+    columns: ['body'], pageData: [[value]], rowIdentities: [{ kind: 'rowid', parts: [{ column: 'rowid', value: 1 }] }]
   }]]);
   return { dom, win, messages, errors, cell: win.document.querySelector('td') };
 }
@@ -57,8 +57,8 @@ test('the reported newline, carriage return and backslashes survive rendering an
   } finally { dom.window.close(); }
 });
 
-test('a save tells what the page shows, in the whole row if its number can belong to another one', () => {
-  for (const [revision, expectedRow] of [[7, ['old']], [undefined, undefined]]) {
+test('a save tells what the user knows about the cell and its row, and when that was read', () => {
+  for (const revision of [7, undefined]) {
     const { dom, win, cell, messages } = setupCell('old');
     try {
       win.__tableDataStash.get('notes').rowIdentities[0].revision = revision;
@@ -66,7 +66,8 @@ test('a save tells what the page shows, in the whole row if its number can belon
       cell.querySelector('.cell-input').value = 'new';
       win.saveCellEdit(cell);
       assert.equal(messages[0].expectedValue, 'old');
-      assert.deepEqual(messages[0].expectedRow, expectedRow);
+      assert.equal(messages[0].rowIdentity.revision, revision);
+      assert.deepEqual(Array.from(messages[0].expectedRow, entry => [...entry]), [['body', 'old']]);
     } finally { dom.window.close(); }
   }
 });

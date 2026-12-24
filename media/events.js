@@ -3044,7 +3044,8 @@ function initializeTableEvents(tableWrapper) {
       }
       if (keyEvent.key === "Enter" || keyEvent.key === "F2") {
         keyEvent.preventDefault();
-        startCellEditing(cell);
+        if (cell.classList.contains("editing")) cell.querySelector(".cell-input").focus();
+        else startCellEditing(cell);
       }
     });
 
@@ -3307,17 +3308,40 @@ function reportOpenCells() {
   openCellsAreKnown = edits.length > 0;
 }
 
+/**
+ * What the user knows about a row: what was read, with the user's own changes. An edit is compared with this if the row is
+ * only found by a number from SQLite, because that can belong to another row once another program has changed the file.
+ */
+function getKnownRow(snapshot, localIndex) {
+  const { columns, pageData, rowIdentities } = snapshot;
+  snapshot.knownRows ||= {};
+  // The other ones are about questions. They say what the row holds by now, and only their answers are compared with that.
+  return (snapshot.knownRows[localIndex] ||= [{
+    revision: rowIdentities[localIndex].revision,
+    values: new Map(columns.map((column, index) => [column, pageData[localIndex][index]])),
+  }])[0];
+}
+
+/** The part of a message that says which row an edit is for. */
+function describeRow(rowIdentity, { revision, values }) {
+  return { rowIdentity: { ...rowIdentity, revision }, expectedRow: [...values] };
+}
+
 function getOpenCellEdit(cell) {
   const wrapper = cell.closest(".enhanced-table-wrapper");
   const snapshot = getTableSnapshot(wrapper);
   const localIndex = Number(cell.closest("tr").dataset.localIndex);
+  if (!snapshot?.rowIdentities?.[localIndex]) return null;
   const content = cell.querySelector(".cell-content");
+  const { rowIdentity, expectedRow } = describeRow(snapshot.rowIdentities[localIndex], getKnownRow(snapshot, localIndex));
   const edit = {
     tableName: wrapper.dataset.table,
-    rowIdentity: snapshot?.rowIdentities?.[localIndex],
+    rowIdentity,
     columnName: cell.dataset.columnName,
     newValue: cell.querySelector(".cell-input").value,
-    expectedValue: snapshot?.pageData?.[localIndex]?.[cell.dataset.column],
+    expectedValue: snapshot.pageData[localIndex][cell.dataset.column],
+    // This is sent with every letter that is typed, so it must not be large.
+    expectedRow: expectedRow.filter(([, value]) => !ArrayBuffer.isView(value)),
     key: getCurrentState().encryptionKey,
   };
   try {
@@ -3325,6 +3349,8 @@ function getOpenCellEdit(cell) {
   } catch (error) {
     edit.error = error.message;
   }
+  // Without an answer, the text must not replace anything.
+  if (cell.hasAttribute("data-outdated")) edit.error = /** @type {any} */ (cell).__question.text;
   const isOldText = !edit.error && content.dataset.originalIsNull !== "true" && edit.newValue === getCellOriginalText(content);
   return isOldText ? null : edit;
 }
@@ -3332,7 +3358,7 @@ function getOpenCellEdit(cell) {
 /**
  * Save cell edit
  * @param {Element} cell - The cell element being edited
- * @param {Object} [answered] - The question that the user has already answered, if the edit is only sent again
+ * @param {Object} [answered] - What the row holds according to a question that the user has already answered, if the edit is only sent again
  */
 function saveCellEdit(cell, answered) {
   const wrapper = cell?.closest(".enhanced-table-wrapper");
@@ -3358,7 +3384,7 @@ function saveCellEdit(cell, answered) {
     return;
   }
 
-  const question = cell.hasAttribute("data-outdated") && /** @type {any} */ (cell).__question;
+  const question = cell.hasAttribute("data-outdated") ? /** @type {any} */ (cell).__question : null;
   if (question && !question.shown?.isConnected) {
     // The user has closed it, perhaps with an Escape somewhere else, and may not remember it.
     showCellQuestion(cell);
@@ -3435,20 +3461,14 @@ function saveCellEdit(cell, answered) {
     win.__pendingCellEdits = new Map();
   }
   const columnIndex = parseInt(cell.getAttribute("data-column") || "", 10);
-  // The answer to a question about the row counts for this cell only. If another one was saved without
-  // such a question since, it is the same row after all.
-  const answer = answered || question;
-  const { kind, parts, revision, saved = [] } = rowIdentity;
-  const sentIdentity = answer?.texts && answer.revision === revision
-    ? { kind, parts, texts: answer.texts.filter(([column]) => !saved.includes(column)) } : rowIdentity;
+  const known = answered || question?.known || getKnownRow(stashedTable, localIndex);
   win.__pendingCellEdits.set(requestId, {
     cell,
     tableId,
     localIndex,
     columnIndex,
-    rowIdentity,
-    sentIdentity,
-    answer,
+    known,
+    sentValues: known.values,
   });
 
   // Send update request to backend
@@ -3458,13 +3478,10 @@ function saveCellEdit(cell, answered) {
       type: "updateCellData",
       tableName: tableName,
       requestId: requestId,
-      rowIdentity: sentIdentity,
+      ...describeRow(rowIdentity, known),
       columnName: columnName,
       newValue: newValue,
       expectedValue: stashedTable.pageData?.[localIndex]?.[columnIndex],
-      // Once another program has changed the file, the number of this row can belong to another one.
-      expectedRow: sentIdentity.revision === undefined ? undefined
-        : stashedTable.expectedRows?.[localIndex] || stashedTable.pageData?.[localIndex],
       key: currentState.encryptionKey,
     });
     reportOpenCells();
@@ -3607,20 +3624,14 @@ function takeSavedCell(requestId) {
   return { ...pending, cell, wrapper, stashedTable, localIndex, columnIndex };
 }
 
-/**
- * Show the value that the database holds, and keep it for the next time the row is drawn.
- * @param {Array} [expectedRow] - What the next edit in this row is compared with. Without it, that is still the row as it
- *   was read: the value may be that of another row, and then the two would look the same.
- */
-function storeCellValue({ cell, wrapper, stashedTable, localIndex, columnIndex }, value, isLargeInteger, expectedRow) {
+/** Show the value that the database holds, and keep it for the next time the row is drawn. */
+function storeCellValue({ cell, wrapper, stashedTable, localIndex, columnIndex }, value, isLargeInteger) {
   if (
     stashedTable &&
     Array.isArray(stashedTable.pageData) &&
     Array.isArray(stashedTable.pageData[localIndex]) &&
     Number.isInteger(columnIndex)
   ) {
-    stashedTable.expectedRows ||= {};
-    stashedTable.expectedRows[localIndex] = expectedRow || stashedTable.expectedRows[localIndex] || [...stashedTable.pageData[localIndex]];
     stashedTable.pageData[localIndex][columnIndex] = value;
     if (typeof isLargeInteger === "boolean") {
       const setStorageType = (map, rowIndex) => {
@@ -3670,20 +3681,25 @@ function handleCellUpdateSuccess(message) {
   const { requestId, newValue, rowIdentity } = message;
 
   const saved = takeSavedCell(requestId);
-  const { cell, wrapper, stashedTable, localIndex } = saved;
-  // The user has agreed to save in a row that may be another one. The other cells still show the old one, and ask as well.
-  const mayBeOtherRow = !!saved.sentIdentity?.texts;
+  const { cell, wrapper, stashedTable, localIndex, known, sentValues } = saved;
   if (
     rowIdentity &&
     stashedTable &&
     Array.isArray(stashedTable.rowIdentities) &&
     Number.isInteger(localIndex)
   ) {
-    const { revision, saved: earlier = [] } = stashedTable.rowIdentities[localIndex] || {};
-    stashedTable.rowIdentities[localIndex] = mayBeOtherRow
-      ? { ...rowIdentity, revision, saved: [...earlier, message.columnName] } : rowIdentity;
+    stashedTable.rowIdentities[localIndex] = rowIdentity;
   }
-  storeCellValue(saved, newValue, message.newValueIsLargeInteger, mayBeOtherRow ? undefined : message.row);
+  const knownRows = stashedTable?.knownRows?.[localIndex];
+  if (known && knownRows) {
+    // What the user has changed, and what a trigger has added to it, is no change by another program. But after an answer,
+    // the other cells can still show an older row, or even another one. So they have to ask as well.
+    const changes = new Map(message.row?.filter(([column, value]) => !isSameValue(value, sentValues.get(column))));
+    for (const row of knownRows) {
+      row.values = new Map([...row.values].map(([column, value]) => [column, changes.has(column) ? changes.get(column) : value]));
+    }
+  }
+  storeCellValue(saved, newValue, message.newValueIsLargeInteger);
   const virtualState = /** @type {any} */ (wrapper)?.__virtualTableState;
 
   if (cell) {
@@ -3713,16 +3729,22 @@ function handleCellUpdateSuccess(message) {
   }
 }
 
-/** Say which keys to press in an open cell. After a click somewhere else, the keys go there. */
+/** Say which keys to press. Only the text of a cell and its save button take them: on the cancel button, for example, Enter cancels. */
 function addKeysForCell(cell, text, keys) {
-  return document.hasFocus() && cell.contains(document.activeElement)
+  return document.hasFocus() && cell.contains(document.activeElement) && document.activeElement.matches(".cell-input, .cell-save-btn")
     ? `${text} Press ${keys}.` : `${text} Go back to the cell and press ${keys.replace("Enter again", "Enter")}.`;
 }
 
-/** Show the question of a cell. It stays until the user has decided, because Enter replaces a newer value until then. */
+/**
+ * Show the question of a cell. It stays until the user has decided, because Enter replaces a newer value until then.
+ * While another table is open, there is nothing to answer, so this only says what has happened.
+ */
 function showCellQuestion(cell) {
   const { __question: question } = /** @type {any} */ (cell);
-  question.shown = showError(addKeysForCell(cell, question.text, question.keys), Infinity);
+  if (question.shown) removeNotification(question.shown);
+  question.isOnPage = cell.isConnected;
+  question.shown = cell.isConnected
+    ? showError(addKeysForCell(cell, question.text, question.keys), Infinity) : showError(`Failed to update cell: ${question.text}`);
   question.shownAt = Date.now();
 }
 
@@ -3748,8 +3770,7 @@ function endCellQuestion(cell) {
 
 /**
  * Ask whether the text of an open cell is to replace what the database holds by now.
- * @param {Object} question - What has changed, what the keys do, and the texts of the row if it may be another one than the
- *   one that was read with this revision
+ * @param {Object} question - What has changed, what the keys do, and what the row holds now
  */
 function askAboutCell(cell, question) {
   // Without the focus, the keys that follow belong to something else, for example to a text editor beside this one.
@@ -3757,12 +3778,22 @@ function askAboutCell(cell, question) {
   cell.__question = question;
   cell.setAttribute("data-outdated", "true");
   showCellQuestion(cell);
+  // Another table can be opened meanwhile. When this one comes back, its cell is still open.
   question.observer = new MutationObserver(() => {
-    if (cell.isConnected) return;
-    endCellQuestion(cell);
-    showError(`Failed to update cell: ${question.text}`);
+    if (cell.isConnected !== question.isOnPage) showCellQuestion(cell);
   });
   question.observer.observe(document.getElementById("data-content"), { childList: true });
+}
+
+/** Keep what the row of a refused edit holds now. The user's answer counts for exactly this row. */
+function addKnownRow({ stashedTable, localIndex, known, sentValues }, { rowIdentity, row = [] }) {
+  // A program that changes something in the row all the time would prevent the edit. So a column that was already
+  // different in the last question, and is again in this one, is left out from now on.
+  const isLeftOut = ([column, value]) => !sentValues.has(column) || (known.before &&
+    !isSameValue(known.before.get(column), sentValues.get(column)) && !isSameValue(sentValues.get(column), value));
+  const current = { revision: rowIdentity.revision, values: new Map(row.filter(entry => !isLeftOut(entry))), before: sentValues };
+  stashedTable.knownRows[localIndex].push(current);
+  return current;
 }
 
 /**
@@ -3774,9 +3805,8 @@ function handleCellUpdateError(message) {
 
   // Find the cell that failed to update
   const refused = takeSavedCell(requestId);
-  const { cell } = refused;
+  const { cell, stashedTable, known, sentValues } = refused;
   const wrapper = cell?.closest(".enhanced-table-wrapper") || refused.wrapper;
-  const rowIdentities = getTableSnapshot(wrapper)?.rowIdentities;
 
   if (cell) {
     const input = /** @type {HTMLInputElement} */ (cell.querySelector(".cell-input"));
@@ -3786,9 +3816,8 @@ function handleCellUpdateError(message) {
 
     // Another cell of the row was saved while this request waited. So the key was out of date, or the user's own
     // text in the other cell looked like a change by another program.
-    const rowIdentity = rowIdentities?.[refused.localIndex];
-    if (rowIdentity && JSON.stringify(rowIdentity) !== JSON.stringify(refused.rowIdentity)) {
-      saveCellEdit(cell, refused.answer);
+    if (known?.values !== sentValues) {
+      saveCellEdit(cell, known);
       return;
     }
 
@@ -3803,13 +3832,12 @@ function handleCellUpdateError(message) {
   if (wrapper && message.outdated) wrapper.dataset.refreshAfterEdit = "true";
   refreshTableAfterEdit(wrapper);
 
-  if (cell?.isConnected && message.currentValue !== undefined) {
+  if (known && stashedTable && message.currentValue !== undefined) {
     storeCellValue(refused, message.currentValue, message.currentValueIsLargeInteger);
     askAboutCell(cell, {
       text: message.message,
-      keys: message.rowIdentity ? "Enter again to save anyway, or Escape to see the current rows" : "Enter again to replace it, or Escape to keep it",
-      texts: (message.rowIdentity || refused.sentIdentity).texts,
-      revision: refused.rowIdentity.revision,
+      keys: message.mayBeOtherRow ? "Enter again to save anyway, or Escape to see the current rows" : "Enter again to replace it, or Escape to keep it",
+      known: addKnownRow(refused, message),
     });
   } else if (cell?.isConnected && message.outdated) {
     showError(addKeysForCell(cell, message.message, "Escape to see the current rows"));

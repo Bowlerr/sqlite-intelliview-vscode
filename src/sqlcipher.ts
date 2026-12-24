@@ -201,6 +201,9 @@ function runSqlCipher(databasePath: string, statements: string[], options?: stri
     return runSql('sqlcipher', databasePath, statements, options);
 }
 
+/** A program has ended without an error message, so nobody knows how much of its work it has done. */
+export class ProgramEndedError extends Error {}
+
 /** Runs SQL in the sqlcipher or sqlite3 program and returns what it prints. The program has ended when this returns or throws. */
 export async function runSql(program: string, databasePath: string, statements: string[], options?: string[]): Promise<string> {
     const sql = startSql(program, databasePath, options);
@@ -235,7 +238,7 @@ export function startSql(program: string, databasePath: string, options: string[
 
     runningPrograms.add(running);
     const timeout = setTimeout(() => {
-        failure = new Error(`${name} command timed out after ${TIMEOUT_MS / 1000} seconds`);
+        failure = new ProgramEndedError(`${name} command timed out after ${TIMEOUT_MS / 1000} seconds`);
         running.kill();
     }, TIMEOUT_MS);
 
@@ -258,7 +261,8 @@ export function startSql(program: string, databasePath: string, options: string[
             if (!failure && code === 0) {
                 resolve();
             } else {
-                reject(failure ?? new Error(`${name} exited with code ${code ?? signal}: ${stderr || stdout}`));
+                const reason = `${name} exited with code ${code ?? signal}: ${stderr || stdout}`;
+                reject(failure ?? (signal || !stderr ? new ProgramEndedError(reason) : new Error(reason)));
             }
         });
     });
@@ -289,7 +293,7 @@ export function startSql(program: string, databasePath: string, options: string[
                     resolve(stdout.slice(0, end));
                 }
             };
-            ended.then(() => reject(new Error(`${name} has ended.`)), reject);
+            ended.then(() => reject(new ProgramEndedError(`${name} has ended.`)), reject);
             send([...statements, `SELECT 'end of output';`]);
         }),
         end() {
