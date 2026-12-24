@@ -344,6 +344,19 @@ suite('Configurable row limits', () => {
         assert.deepStrictEqual(loads.map(load => load.data[0][1]), ['row-1', 'edited', 'edited']);
     });
 
+    test('a save that waited for a new key of its row is refused only after the page got that key', async () => {
+        await createRows(1);
+        const { provider, panel, messages } = providerHarness();
+        const { rowIdentities: [identity] } = await service.getTableData('records');
+        const save = (requestId: string, rowIdentity: unknown, column: string, value: string) =>
+            provider.handleCellUpdateRequest(panel, databasePath, 'records', requestId, rowIdentity, column, value);
+        await Promise.all([save('key', identity, 'id', '10'), save('text', identity, 'body', 'edited')]);
+        assert.deepStrictEqual(messages.map(({ type, requestId }) => [type, requestId]), [['cellUpdateSuccess', 'key'], ['cellUpdateError', 'text']]);
+
+        await save('text', messages[0].rowIdentity, 'body', 'edited');
+        assert.deepStrictEqual((await service.executeQuery('SELECT id, body FROM records')).values, [[10, 'edited']]);
+    });
+
     test('the page can ask for rows that wait for an open cell, and cannot save over a value that changed since', async () => {
         await createRows(1);
         const { provider, panel, messages } = providerHarness();
