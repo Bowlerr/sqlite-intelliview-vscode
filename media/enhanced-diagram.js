@@ -27,20 +27,6 @@ class DiagramManager {
         requestERDiagram();
       });
     }
-
-    const exportBtn = document.getElementById("export-diagram");
-    if (exportBtn) {
-      exportBtn.addEventListener("click", () => {
-        this.exportDiagram();
-      });
-    }
-
-    // Handle window resize for diagram
-    window.addEventListener("resize", () => {
-      if (this.currentDiagram && this.currentDiagram.handleResize) {
-        this.currentDiagram.handleResize();
-      }
-    });
   }
 
   render(data) {
@@ -76,6 +62,11 @@ class DiagramManager {
 
     // Stop loading messages if they're running
     stopLoadingMessages();
+
+    if (data.tables.length === 0) {
+      this.showNoTables();
+      return;
+    }
 
     if (window.debug) {
       window.debug.debug("Container cleared, starting D3 render...");
@@ -117,8 +108,7 @@ class DiagramManager {
     }
 
     const container = document.getElementById("diagram-container");
-    container.innerHTML =
-      '<div id="d3-diagram" style="width: 100%; height: 100%;"></div>';
+    container.innerHTML = '<div id="d3-diagram"></div>';
 
     if (window.debug) {
       window.debug.debug(
@@ -201,38 +191,51 @@ class DiagramManager {
     }
 
     // Remove any existing controls first
-    const existingControls = container.querySelector(
-      ".diagram-controls-overlay"
-    );
+    const existingControls = container.querySelector(".diagram-controls");
     if (existingControls) {
       existingControls.remove();
     }
 
     const controls = document.createElement("div");
-    controls.className = "diagram-controls-overlay";
+    controls.className = "diagram-controls";
 
     const actions = {
-      "Zoom In": "zoomIn",
-      "Zoom Out": "zoomOut",
-      Reset: "resetZoom",
-      Fit: "fitToViewport",
-      "Export PNG": "exportAsPNG",
+      "Zoom In": () => this.currentDiagram.zoomIn(),
+      "Zoom Out": () => this.currentDiagram.zoomOut(),
+      Reset: () => this.currentDiagram.resetZoom(),
+      Fit: () => this.currentDiagram.fitToViewport(),
+      "Export PNG": (event) => this.exportDiagram(event),
     };
     for (const [label, action] of Object.entries(actions)) {
       const button = document.createElement("button");
       button.className = "diagram-control-btn";
       button.textContent = label;
       // The page's Content Security Policy blocks onclick attributes.
-      button.addEventListener("click", () => {
+      button.addEventListener("click", (event) => {
         // The drawing is ready a moment after the buttons.
         if (this.currentDiagram.svg) {
-          this.currentDiagram[action]();
+          action(event);
         }
       });
       controls.appendChild(button);
     }
 
-    container.appendChild(controls);
+    container.prepend(controls);
+  }
+
+  showNoTables() {
+    const container = document.getElementById("diagram-container");
+    container.innerHTML = `
+            <div class="empty-state">
+                <div class="empty-state-icon">📈</div>
+                <div class="empty-state-title">No tables found</div>
+                <div class="empty-state-description">An ER diagram needs at least one table.</div>
+                <button id="generate-diagram" class="primary-button">Generate ER Diagram</button>
+            </div>
+        `;
+    container
+      .querySelector("#generate-diagram")
+      .addEventListener("click", requestERDiagram);
   }
 
   showError(message) {
@@ -256,14 +259,25 @@ class DiagramManager {
       .addEventListener("click", requestERDiagram);
   }
 
-  // Export current diagram
-  exportDiagram() {
-    if (this.currentDiagram && this.currentDiagram.exportAsPNG) {
-      this.currentDiagram.exportAsPNG();
-    } else {
-      if (window.debug) {
-        window.debug.warn("Export not available - D3 diagram not initialized");
-      }
+  // Export current diagram, one picture at a time. A large one takes seconds.
+  async exportDiagram({ currentTarget: button, detail }) {
+    // The second click of a double-click doesn't ask for a second picture.
+    if (detail > 1 || button.hasAttribute("aria-disabled")) {
+      return;
+    }
+
+    // Unlike disabled, this leaves the keyboard focus on the button.
+    button.setAttribute("aria-disabled", "true");
+    try {
+      // The page stands still while a large picture is made, so show the button's new state first.
+      await new Promise((resolve) => {
+        requestAnimationFrame(() => setTimeout(resolve));
+      });
+      await this.currentDiagram.exportAsPNG();
+      // Presses from that time come before this timer.
+      await new Promise((resolve) => setTimeout(resolve));
+    } finally {
+      button.removeAttribute("aria-disabled");
     }
   }
 }

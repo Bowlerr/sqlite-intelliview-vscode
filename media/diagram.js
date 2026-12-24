@@ -22,6 +22,10 @@ class D3ERDiagram {
     this.simulation = null;
     this.zoom = null;
     this.data = null;
+    // Where the running movement of the view ends
+    this.target = null;
+    // The view that shows the whole diagram, once it was fitted
+    this.fittedView = null;
 
     this.init();
   }
@@ -30,66 +34,23 @@ class D3ERDiagram {
     // Clear container
     this.container.html("");
 
-    // Force container to be visible and get dimensions
-    const containerNode = this.container.node();
+    // The size changes with the editor, with the sidebar, and when the tab is opened
+    if (window.ResizeObserver) {
+      this.sizeObserver = new ResizeObserver(() => this.handleResize());
+      this.sizeObserver.observe(this.container.node());
+    }
 
     // Use a small delay to ensure container is fully rendered
     setTimeout(() => {
-      // Get container dimensions
-      const containerRect = containerNode.getBoundingClientRect();
-      let containerWidth = containerRect.width;
-      let containerHeight = containerRect.height;
-
-      // If container height is 0 or too small, use parent dimensions
-      if (containerHeight < 100) {
-        const parent = containerNode.parentElement;
-        if (parent) {
-          const parentRect = parent.getBoundingClientRect();
-          containerHeight = parentRect.height;
-        }
-      }
-
-      // Fallback to minimum reasonable dimensions
-      containerWidth = containerWidth || this.options.width;
-      containerHeight = containerHeight || this.options.height;
-
-      // Ensure minimum dimensions
-      containerWidth = Math.max(containerWidth, 800);
-      containerHeight = Math.max(containerHeight, 600);
-
-      if (window.debug) {
-        window.debug.debug(
-          "Diagram",
-          "D3 Diagram init - Container dimensions:",
-          {
-            width: containerWidth,
-            height: containerHeight,
-            rect: containerRect,
-          }
-        );
-      }
-
-      // Update options with actual container dimensions
-      this.options.width = containerWidth;
-      this.options.height = containerHeight;
-
       // Create SVG that fills the container
       this.svg = this.container
         .append("svg")
         .attr("width", "100%")
         .attr("height", "100%")
-        .attr("viewBox", `0 0 ${containerWidth} ${containerHeight}`)
         .style("background-color", "var(--vscode-editor-background)")
         .style("min-height", "100%")
         .style("display", "block");
-
-      if (window.debug) {
-        window.debug.debug(
-          "Diagram",
-          "D3 Diagram SVG created with viewBox:",
-          `0 0 ${containerWidth} ${containerHeight}`
-        );
-      }
+      this.updateSVGDimensions();
 
       // Add defs for markers and patterns
       this.addDefs();
@@ -99,8 +60,6 @@ class D3ERDiagram {
         .zoom()
         .scaleExtent([0.1, 5])
         .on("zoom", (event) => {
-          // The automatic fit would undo a view the user has just chosen.
-          clearTimeout(this.autoFitTimer);
           this.svg.select(".main-group").attr("transform", event.transform);
         });
 
@@ -217,9 +176,7 @@ class D3ERDiagram {
       )
       .force(
         "center",
-        d3
-          .forceCenter(this.options.width / 2, this.options.height / 2)
-          .strength(0.05) // Gentle centering
+        d3.forceCenter(0, 0).strength(0.05) // Gentle centering
       )
       .force(
         "collision",
@@ -229,8 +186,8 @@ class D3ERDiagram {
           .strength(0.9) // Strong collision avoidance
           .iterations(3) // Multiple iterations for better collision resolution
       )
-      .force("x", d3.forceX(this.options.width / 2).strength(0.02)) // Very gentle X centering
-      .force("y", d3.forceY(this.options.height / 2).strength(0.02)) // Very gentle Y centering
+      .force("x", d3.forceX(0).strength(0.02)) // Very gentle X centering
+      .force("y", d3.forceY(0).strength(0.02)) // Very gentle Y centering
       .alpha(1) // Start with higher energy
       .alphaDecay(0.015) // Slower cooling for better settling
       .velocityDecay(0.4) // Increased friction for stability
@@ -241,6 +198,7 @@ class D3ERDiagram {
 
     // Render nodes
     this.renderNodes(nodes);
+    this.clearHighlight();
 
     // Start simulation with longer settling time for better layout
     this.simulation.on("tick", () => {
@@ -282,9 +240,9 @@ class D3ERDiagram {
         (tableImportance.get(b.name) || 0) - (tableImportance.get(a.name) || 0)
     );
 
-    // Use circular/radial layout for better distribution
-    const centerX = this.options.width / 2;
-    const centerY = this.options.height / 2;
+    // Use circular/radial layout for better distribution, around the middle of the drawing
+    const centerX = 0;
+    const centerY = 0;
     const maxRadius = Math.min(this.options.width, this.options.height) / 3;
 
     return sortedTables.map((table, index) => {
@@ -367,20 +325,7 @@ class D3ERDiagram {
       .attr("height", (d) => d.height)
       .attr("rx", 12)
       .attr("ry", 12)
-      .style("fill", "var(--vscode-editor-background)")
-      .style("stroke", (d) => {
-        // Color-code based on importance
-        if (d.importance > 5) {
-          return "var(--vscode-charts-red)";
-        }
-        if (d.importance > 2) {
-          return "var(--vscode-charts-orange)";
-        }
-        return "var(--vscode-focusBorder)";
-      })
-      .style("stroke-width", (d) => (d.importance > 3 ? 3 : 2)) // Thicker border for important tables
-      .style("filter", "url(#drop-shadow)")
-      .style("opacity", 0.95);
+      .style("fill", "var(--vscode-editor-background)");
 
     // Add table headers with better styling
     nodeGroups
@@ -576,27 +521,36 @@ class D3ERDiagram {
           .style("left", event.pageX + 15 + "px")
           .style("top", event.pageY - 10 + "px");
       })
-      .on("mouseleave", function (event, d) {
-        const node = d3.select(this);
+      .on("mouseleave", () => this.clearHighlight());
+  }
 
-        // Reset all styling
-        d3.selectAll(".node")
-          .style("opacity", 1)
-          .select(".node-bg")
-          .style("stroke-width", 2)
-          .style("stroke", "var(--vscode-focusBorder)")
-          .style("filter", "url(#drop-shadow)")
-          .style("opacity", 0.95);
+  // The look of the tables and links while the pointer is on none of them
+  clearHighlight() {
+    this.nodesGroup.selectAll(".node").style("opacity", null);
+    this.nodesGroup
+      .selectAll(".node-bg")
+      .style("stroke", (d) => {
+        // Color-code based on importance
+        if (d.importance > 5) {
+          return "var(--vscode-charts-red)";
+        }
+        if (d.importance > 2) {
+          return "var(--vscode-charts-orange)";
+        }
+        return "var(--vscode-focusBorder)";
+      })
+      .style("stroke-width", (d) => (d.importance > 3 ? 3 : 2)) // Thicker border for important tables
+      .style("filter", "url(#drop-shadow)")
+      .style("opacity", 0.95);
 
-        d3.selectAll(".link")
-          .style("opacity", 0.7)
-          .select(".link-line")
-          .style("stroke-width", 2)
-          .style("stroke", "var(--vscode-charts-blue)");
+    this.linksGroup.selectAll(".link").style("opacity", null);
+    this.linksGroup
+      .selectAll(".link-line")
+      .style("stroke", "var(--vscode-charts-blue)")
+      .style("stroke-width", 2); // Slightly thinner for less clutter
 
-        // Remove tooltip
-        d3.selectAll(".diagram-tooltip").remove();
-      });
+    // Remove tooltip
+    d3.selectAll(".diagram-tooltip").remove();
   }
 
   renderLinks(links) {
@@ -611,8 +565,6 @@ class D3ERDiagram {
     linkGroups
       .append("path")
       .attr("class", "link-line")
-      .style("stroke", "var(--vscode-charts-blue)")
-      .style("stroke-width", 2) // Slightly thinner for less clutter
       .style("opacity", 0.7)
       .style("fill", "none")
       .attr("marker-end", "url(#arrowhead)");
@@ -738,69 +690,87 @@ class D3ERDiagram {
 
   // Zoom and pan controls
   zoomIn() {
-    this.svg.transition().duration(300).call(this.zoom.scaleBy, 1.5);
+    this.zoomBy(1.5);
   }
 
   zoomOut() {
-    this.svg
-      .transition()
-      .duration(300)
-      .call(this.zoom.scaleBy, 1 / 1.5);
+    this.zoomBy(1 / 1.5);
+  }
+
+  zoomBy(factor) {
+    // The automatic fit would undo a view the user has just chosen.
+    clearTimeout(this.autoFitTimer);
+    const { x, y, k } = this.currentView();
+    const [min, max] = this.zoom.scaleExtent();
+    const scale = Math.max(min, Math.min(max, k * factor));
+    this.moveTo(d3.zoomIdentity.scale(scale).translate(x / k, y / k), 300);
   }
 
   resetZoom() {
-    this.svg
-      .transition()
-      .duration(500)
-      .call(this.zoom.transform, d3.zoomIdentity);
+    clearTimeout(this.autoFitTimer);
+    this.moveTo(d3.zoomIdentity, 500);
   }
 
-  fitToViewport() {
+  // The view, or the one that the running movement ends with, so that quick presses add up
+  currentView() {
+    return this.target || d3.zoomTransform(this.svg.node());
+  }
+
+  moveTo(view, duration) {
+    this.target = view;
+    this.svg
+      .transition()
+      .duration(duration)
+      .call(this.zoom.transform, view)
+      .on("end.view interrupt.view cancel.view", () => {
+        if (this.target === view) {
+          this.target = null;
+        }
+      });
+  }
+
+  // Show the whole diagram. It stays fitted when its size changes, until the user chooses another view.
+  fitToViewport(animated = true) {
     const bounds = this.mainGroup.node().getBBox();
     const parent = this.svg.node().parentElement;
-
-    // The drawing is at least 800 x 600 units, shown centered in a panel of any size.
-    // Measure the panel in those units.
-    const { width: drawingWidth, height: drawingHeight } = this.options;
-    const unitsPerPixel = Math.max(
-      drawingWidth / parent.clientWidth,
-      drawingHeight / parent.clientHeight
-    );
-    const fullWidth = parent.clientWidth * unitsPerPixel;
-    const fullHeight = parent.clientHeight * unitsPerPixel;
 
     const width = bounds.width;
     const height = bounds.height;
     const midX = bounds.x + width / 2;
     const midY = bounds.y + height / 2;
 
-    // A hidden diagram has no size, and a squeezed panel has no room.
+    // A hidden diagram has no size, and a squeezed panel has no room. It is fitted when it has some.
     if (
       width === 0 ||
       height === 0 ||
       parent.clientWidth === 0 ||
       parent.clientHeight === 0
     ) {
+      this.fittedView = this.currentView();
       return;
     }
 
+    // The drawing is at least 800 x 600 units, shown centered in a panel of any size.
+    // Measure the panel in those units.
+    const unitsPerPixel = Math.max(
+      this.options.width / parent.clientWidth,
+      this.options.height / parent.clientHeight
+    );
+    const fullWidth = parent.clientWidth * unitsPerPixel;
+    const fullHeight = parent.clientHeight * unitsPerPixel;
+
     // Use more generous padding for better visibility
     const scale = Math.min(fullWidth / width, fullHeight / height) * 0.75; // Reduced from 0.9 to 0.75
-    const translate = [
-      drawingWidth / 2 - scale * midX,
-      drawingHeight / 2 - scale * midY,
-    ];
+    this.fittedView = d3.zoomIdentity.scale(scale).translate(-midX, -midY);
 
     // A very large or very small diagram fits outside the usual limits. Leave room to zoom on.
     this.zoom.scaleExtent([Math.min(0.1, scale / 2), Math.max(5, scale * 2)]);
 
-    this.svg
-      .transition()
-      .duration(1000) // Slightly faster transition
-      .call(
-        this.zoom.transform,
-        d3.zoomIdentity.translate(translate[0], translate[1]).scale(scale)
-      );
+    if (animated) {
+      this.moveTo(this.fittedView, 1000); // Slightly faster transition
+    } else {
+      this.svg.call(this.zoom.transform, this.fittedView);
+    }
   }
 
   // Get current zoom level
@@ -809,7 +779,8 @@ class D3ERDiagram {
   }
 
   // Export the whole diagram as PNG
-  exportAsPNG() {
+  async exportAsPNG() {
+    this.clearHighlight();
     const svgNode = this.svg.node();
     const copy = svgNode.cloneNode(true);
 
@@ -841,74 +812,56 @@ class D3ERDiagram {
     canvas.height = Math.round(height * scale);
 
     const img = new Image();
-    const url = URL.createObjectURL(
+    img.src = URL.createObjectURL(
       new Blob([new XMLSerializer().serializeToString(copy)], {
         type: "image/svg+xml;charset=utf-8",
       })
     );
-    const fail = () => showError("The diagram could not be exported as PNG.");
-
-    img.onload = () => {
+    try {
+      await img.decode();
       const ctx = canvas.getContext("2d");
       ctx.fillStyle = background;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      URL.revokeObjectURL(url);
 
-      canvas.toBlob((blob) => {
-        if (blob) {
-          downloadFile(blob, "er-diagram.png", "image/png");
-        } else {
-          fail();
-        }
-      }, "image/png");
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      fail();
-    };
-
-    img.src = url;
+      // toBlob works in idle moments only, and takes seconds while the tables move.
+      const data = canvas.toDataURL("image/png").split("base64,")[1];
+      if (!data) {
+        throw new Error("The picture is too large");
+      }
+      const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+      downloadFile(bytes, "er-diagram.png", "image/png");
+    } catch (error) {
+      if (window.debug) {
+        window.debug.error("Diagram", "PNG export failed:", error);
+      }
+      showError("The diagram could not be exported as PNG.");
+    } finally {
+      URL.revokeObjectURL(img.src);
+    }
   }
 
   // Cleanup
   destroy() {
     clearTimeout(this.autoFitTimer);
+    this.sizeObserver?.disconnect();
     if (this.simulation) {
       this.simulation.stop();
     }
     this.container.html("");
   }
 
-  // Handle window resize
+  // Handle a new size, also when the tab is opened
   handleResize() {
-    if (!this.container || !this.svg) {
+    if (!this.simulation) {
       return;
     }
 
-    const containerRect = this.container.node().getBoundingClientRect();
-    const newWidth = containerRect.width;
-    const newHeight = containerRect.height;
-
-    if (newWidth > 0 && newHeight > 0) {
-      this.options.width = newWidth;
-      this.options.height = newHeight;
-
-      // Update SVG viewBox
-      this.svg.attr("viewBox", `0 0 ${newWidth} ${newHeight}`);
-
-      // Update force simulation center
-      if (this.simulation) {
-        this.simulation
-          .force(
-            "center",
-            d3.forceCenter(newWidth / 2, newHeight / 2).strength(0.05)
-          )
-          .force("x", d3.forceX(newWidth / 2).strength(0.02))
-          .force("y", d3.forceY(newHeight / 2).strength(0.02))
-          .alpha(0.3)
-          .restart();
-      }
+    this.updateSVGDimensions();
+    // The labels could not be measured while the tab was hidden
+    this.updatePositions();
+    if (this.currentView() === this.fittedView) {
+      this.fitToViewport(false);
     }
   }
 
@@ -936,9 +889,12 @@ class D3ERDiagram {
     containerWidth = Math.max(containerWidth, 800);
     containerHeight = Math.max(containerHeight, 600);
 
-    // Update SVG dimensions
+    // Update SVG dimensions. The middle of the drawing is 0,0, so it stays in the middle at any size.
     this.svg
-      .attr("viewBox", `0 0 ${containerWidth} ${containerHeight}`)
+      .attr(
+        "viewBox",
+        `${-containerWidth / 2} ${-containerHeight / 2} ${containerWidth} ${containerHeight}`
+      )
       .style("width", "100%")
       .style("height", "100%");
 

@@ -22,8 +22,11 @@
 - The cancel button of a cell no longer saves the text. It did when it was pressed for longer than a moment, pressed near its right edge, or reached with the Tab key. Enter now works on the cancel and save buttons, and Escape cancels from them too. A cell also stays open when another window takes the focus only for an instant.
 - The message for a cell that could not be saved now says "Failed to update cell" once instead of three times, and always gives the whole reason.
 - Starting a cell edit no longer logs a `tables is not defined` error.
-- The ER diagram now shows its Zoom In, Zoom Out, Reset, Fit, and Export PNG buttons. They were always hidden and could not have worked. Fit centers the diagram in an editor of any width, and Export PNG saves the whole diagram in the colors of your theme.
-- The button under an ER diagram error now always tries again. Depending on the error, it did nothing or only repeated the message.
+- The ER diagram now shows its Zoom In, Zoom Out, Reset, Fit, and Export PNG buttons, in a bar above the drawing. They were always hidden and could not have worked. Export PNG saves the whole diagram in the colors of your theme.
+- The ER diagram now stays fitted when the editor gets narrower or lower, until you zoom or move it. Before, tables ended up outside the page. A diagram that is drawn while another tab is open is now fitted when you come back.
+- Tables and lines in the ER diagram now keep their colors after the pointer has moved over a table.
+- For a database without tables, the ER Diagram tab now says so. Before, it stayed empty.
+- The button under an ER diagram error now tries again. Before, depending on the error, it did nothing or only repeated the message.
 
 ## [0.5.3] - 2026-12-23
 
