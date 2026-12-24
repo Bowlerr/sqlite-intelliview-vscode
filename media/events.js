@@ -3020,7 +3020,8 @@ function startCellEditing(cell) {
   }
 
   // Close any other editing cells. One that has just lost the focus is still to be
-  // saved, and one that is being saved closes when the answer arrives.
+  // saved, and one that is being saved closes when the answer arrives. If its text could
+  // not be saved, it stays open to be corrected.
   const table = cell.closest(".data-table");
   const otherEditingCells = table.querySelectorAll(".data-cell.editing");
   otherEditingCells.forEach((otherCell) => {
@@ -3028,7 +3029,10 @@ function startCellEditing(cell) {
       if (otherCell.hasAttribute("data-save-due")) {
         saveCellEdit(otherCell);
       }
-      if (!otherCell.classList.contains("saving")) {
+      if (
+        !otherCell.classList.contains("saving") &&
+        otherCell.getAttribute("data-edit-dirty") !== "true"
+      ) {
         cancelCellEdit(otherCell);
       }
     }
@@ -3164,6 +3168,7 @@ function saveCellEdit(cell) {
     tableId,
     localIndex,
     columnIndex,
+    rowIdentity,
   });
 
   // Send update request to backend
@@ -3391,7 +3396,7 @@ function handleCellUpdateError(message) {
   const pending = takePendingCellEdit(requestId);
   const cell = pending?.cell || findPendingEditCell(requestId);
 
-  if (cell && cell.isConnected) {
+  if (cell) {
     cell.classList.remove("saving");
     cell.classList.add("error");
     cell.removeAttribute("data-edit-request-id");
@@ -3405,6 +3410,12 @@ function handleCellUpdateError(message) {
   const wrapper = cell?.closest(".enhanced-table-wrapper") ||
     Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
       .find(candidate => candidate.dataset.tableId === pending?.tableId);
+  // If the row's key was saved while this request waited, the row was not found. Try the new key.
+  const rowIdentity = getTableSnapshot(wrapper)?.rowIdentities?.[pending?.localIndex];
+  if (cell && rowIdentity && JSON.stringify(rowIdentity) !== JSON.stringify(pending.rowIdentity)) {
+    saveCellEdit(cell);
+    return;
+  }
   // If the cell shows an older value, the rows are read again once it is closed.
   if (wrapper && message.outdated) wrapper.dataset.refreshAfterEdit = "true";
   refreshTableAfterEdit(wrapper);
