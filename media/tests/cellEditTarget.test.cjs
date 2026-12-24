@@ -121,6 +121,7 @@ async function openDatabase(t, moreTables = {}) {
   const cellIn = (row, column) => panel.querySelector(`tr[data-row-index="${row - 1}"] td[data-column-name="${column}"]`);
   const page = {
     tables, saves, extension, panel,
+    blob: (...bytes) => win.Uint8Array.from(bytes),
     openFromSidebar: table => find('.table-item', 'table', table).click(),
     openTab: table => find('.table-tab', 'tableKey', table).click(),
     openDataTab: () => win.document.querySelector('.tab[data-tab="data"]').click(),
@@ -690,6 +691,27 @@ for (const [key, name] of [['Enter', 'typed here'], ['Escape', 'todo']]) {
     assert.deepEqual(page.tables.first, { 1: name, 2: 'first 2' });
     assert.deepEqual(page.shown(), ['first', name, 'first 2']);
     assert.deepEqual(page.editors(), []);
+  });
+}
+
+for (const key of ['Escape', 'Enter']) {
+  test(`a cell that another program has filled with a BLOB is ${key === 'Escape' ? 'shown as one after' : 'a text again after'} ${key}, even while another cell is open`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('typed here');
+    page.tables.first[1] = page.blob(65, 66);
+    await page.press('Enter');
+    await page.doubleClick(2);
+    page.type('not an \\escape');
+    await page.press('Enter');
+    page.click(1);
+    await page.press(key);
+    assert.deepEqual(page.shown(), ['first', key === 'Escape' ? '🧩BLOB 2 B' : 'typed here', 'first 2']);
+    assert.equal(page.panel.querySelectorAll('[data-blob], .cell-content-blob').length, key === 'Escape' ? 1 : 0);
+    // Only a text can be edited.
+    await page.doubleClick(1);
+    assert.deepEqual(page.editors(), [...(key === 'Escape' ? [] : [[1, 'typed here']]), [2, 'not an \\escape']]);
   });
 }
 

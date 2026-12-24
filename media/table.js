@@ -882,47 +882,6 @@ function renderTableCellHtml(
     fkColumn = fkInfo.referencedColumn;
   }
 
-  let cellContentHtml = "";
-  if (cell === null || cell === undefined) {
-    cellContentHtml =
-      '<div class="cell-content" data-original-value="" data-original-is-null="true"><em>NULL</em></div>';
-  } else if (isBlob && blobBytes) {
-    const sizeText = formatBytes(blobBytes.length);
-    const mime = detectImageMime(blobBytes);
-    const isImage = !!mime;
-    const canThumb = isImage && blobBytes.length <= BLOB_THUMB_MAX_BYTES;
-    const thumbHtml = canThumb
-      ? `<img class="blob-thumb" alt="Image blob preview" src="data:${mime};base64,${uint8ToBase64(
-          blobBytes
-        )}" />`
-      : `<span class="blob-icon" aria-hidden="true">${
-          isImage ? "🖼️" : "🧩"
-        }</span>`;
-    const label = `${isImage ? "Image" : "BLOB"} ${sizeText}`;
-    cellContentHtml = `<div class="cell-content cell-content-blob" data-original-value="" data-blob="true" data-blob-size="${
-      blobBytes.length
-    }"${
-      mime ? ` data-blob-mime="${escapeHtmlFast(mime)}"` : ""
-    }>${thumbHtml}<span class="blob-label">${escapeHtmlFast(
-      label
-    )}</span></div>`;
-  } else {
-    const raw = encodeCellText(cell);
-    const original =
-      raw.length > CELL_ORIGINAL_LIMIT
-        ? raw.slice(0, CELL_ORIGINAL_LIMIT)
-        : raw;
-    const display =
-      raw.length > CELL_RENDER_LIMIT
-        ? raw.slice(0, CELL_RENDER_LIMIT) + "…"
-        : raw;
-    const truncatedAttr =
-      raw.length > CELL_ORIGINAL_LIMIT ? ' data-original-truncated="true"' : "";
-    cellContentHtml = `<div class="cell-content" data-original-value="${escapeHtmlFast(
-      original
-    )}" data-original-encoding="escaped" data-original-is-null="false"${truncatedAttr}>${escapeHtmlFast(display)}</div>`;
-  }
-
   const cellEditable = isEditable && !isBlob;
   const ariaValue =
     isBlob && blobBytes
@@ -949,7 +908,7 @@ function renderTableCellHtml(
                 aria-label="Row ${globalIndex + 1}, Column ${
     cellIndex + 1
   }: ${escapeHtmlFast(ariaValue)}${isForeignKey ? " (Foreign Key)" : ""}">
-              ${cellContentHtml}
+              ${renderCellContentHtml(cell)}
               ${
                 // Safari gives a pressed button the focus only if it has a tabindex. Otherwise the
                 // focus goes from the text to the cell around the button, and the text is saved.
@@ -963,6 +922,45 @@ function renderTableCellHtml(
               }
             </td>
           `;
+}
+
+/** What a cell shows: its text with escaped control characters, NULL, or the size and perhaps a picture of a BLOB. */
+function renderCellContentHtml(value) {
+  if (value === null || value === undefined) {
+    return '<div class="cell-content" data-original-value="" data-original-is-null="true"><em>NULL</em></div>';
+  }
+  const blobBytes = normalizeBlobValue(value);
+  if (blobBytes) {
+    const sizeText = formatBytes(blobBytes.length);
+    const mime = detectImageMime(blobBytes);
+    const isImage = !!mime;
+    const canThumb = isImage && blobBytes.length <= BLOB_THUMB_MAX_BYTES;
+    const thumbHtml = canThumb
+      ? `<img class="blob-thumb" alt="Image blob preview" src="data:${mime};base64,${uint8ToBase64(
+          blobBytes
+        )}" />`
+      : `<span class="blob-icon" aria-hidden="true">${
+          isImage ? "🖼️" : "🧩"
+        }</span>`;
+    const label = `${isImage ? "Image" : "BLOB"} ${sizeText}`;
+    return `<div class="cell-content cell-content-blob" data-original-value="" data-blob="true" data-blob-size="${
+      blobBytes.length
+    }"${
+      mime ? ` data-blob-mime="${escapeHtmlFast(mime)}"` : ""
+    }>${thumbHtml}<span class="blob-label">${escapeHtmlFast(
+      label
+    )}</span></div>`;
+  }
+  const raw = encodeCellText(value);
+  const original =
+    raw.length > CELL_ORIGINAL_LIMIT ? raw.slice(0, CELL_ORIGINAL_LIMIT) : raw;
+  const display =
+    raw.length > CELL_RENDER_LIMIT ? raw.slice(0, CELL_RENDER_LIMIT) + "…" : raw;
+  const truncatedAttr =
+    raw.length > CELL_ORIGINAL_LIMIT ? ' data-original-truncated="true"' : "";
+  return `<div class="cell-content" data-original-value="${escapeHtmlFast(
+    original
+  )}" data-original-encoding="escaped" data-original-is-null="false"${truncatedAttr}>${escapeHtmlFast(display)}</div>`;
 }
 
 /**

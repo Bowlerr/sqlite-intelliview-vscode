@@ -3136,8 +3136,8 @@ function startCellEditing(cell) {
     return;
   }
 
-  // Only allow editing for cells marked as editable
-  if (!cell.hasAttribute("data-editable")) {
+  // Only allow editing for cells marked as editable, unless another program has filled one with a BLOB meanwhile
+  if (!cell.hasAttribute("data-editable") || cell.querySelector("[data-blob]")) {
     return;
   }
 
