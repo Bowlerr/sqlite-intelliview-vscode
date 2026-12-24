@@ -6,7 +6,8 @@
   min-height: 0;
 }
 
-.header {
+/* Only the page's own header: Monaco's pop-ups have a .header too. */
+.container > .header {
   padding: var(--container-padding);
   border-bottom: 1px solid var(--vscode-panel-border);
   background-color: var(--vscode-editor-background);

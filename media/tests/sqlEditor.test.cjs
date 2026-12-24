@@ -27,12 +27,14 @@ class TestWorker {
 }
 
 /** Starts the SQL editor of the page with a stand-in for Monaco that asks for a worker as Monaco does. */
-async function startEditor(t, workerCode) {
+async function startEditor(t, workerCode, { themeColors = {} } = {}) {
   const data = workerCode === undefined ? '' : `<script type="application/json" id="monaco-worker-code">${
     JSON.stringify(workerCode).replace(/</g, '\\u003c')}</script>`;
   const dom = new JSDOM(`<!doctype html><body><div id="query-editor-container"></div>${data}</body>`, { runScripts: 'outside-only' });
   t.after(() => dom.window.close());
   const win = dom.window;
+  // VS Code gives a webview the colors of the theme as variables of the page.
+  for (const [name, color] of Object.entries(themeColors)) { win.document.documentElement.style.setProperty(name, color); }
   const blobs = new Map();
   win.Blob = class { constructor(parts, { type }) { this.code = parts.join(''); this.type = type; } };
   win.URL.createObjectURL = blob => { blobs.set(`blob:page/${blobs.size + 1}`, blob); return `blob:page/${blobs.size}`; };
@@ -47,7 +49,7 @@ async function startEditor(t, workerCode) {
   const editor = {};
   const monaco = {
     editor: {
-      defineTheme() {}, setTheme() {},
+      defineTheme(_name, theme) { editor.theme = theme; }, setTheme() {},
       create(_container, options) {
         editor.options = options;
         try { editor.worker = askForWorker(); } catch (error) { editor.workerError = error; }
@@ -115,4 +117,69 @@ for (const [what, code] of [['is empty', null], ['is missing', undefined]]) {
 test('the editor shows no links, because a webview can\'t open them', async t => {
   const { options } = await startEditor(t, 'null');
   assert.equal(options.links, false);
+});
+
+test('the editor\'s pop-ups may reach over the edge of the panel, which would cut them off', async t => {
+  const { options } = await startEditor(t, 'null');
+  assert.equal(options.fixedOverflowWidgets, true);
+});
+
+test('Monaco gets the colors of the theme in the only form that it reads', async t => {
+  const names = [...new Set(read('query-editor-enhanced.js').match(/--vscode-[\w-]+/g))];
+  const seeThrough = Object.fromEntries(names.map(name => [name, 'rgba(135, 139, 145, 0.5)']));
+  const themeColors = {
+    ...seeThrough,
+    '--vscode-editor-background': '#272822',
+    '--vscode-editorWidget-border': 'rgba(204, 204, 204, 0.2)',
+  };
+  const { theme: { colors } } = await startEditor(t, 'null', { themeColors });
+  assert.equal(colors['editor.background'], '#272822');
+  assert.equal(colors['editorWidget.border'], '#cccccc33');
+  assert.equal(colors['editor.selectionBackground'], '#878b9180');
+  // Monaco shows anything else in red.
+  for (const [name, color] of Object.entries(colors)) { assert.match(color, /^#([0-9a-f]{6}|[0-9a-f]{8})$/, name); }
+});
+
+test('the suggestions have the colors of the theme for their text as well as for their background', async t => {
+  // Solarized Light: Monaco would write in white on this background. The theme has no color for the icon.
+  const themeColors = {
+    '--vscode-editorSuggestWidget-border': 'rgba(97, 97, 97, 0.2)',
+    '--vscode-editorSuggestWidget-highlightForeground': '#b58900',
+    '--vscode-editorSuggestWidget-selectedBackground': 'rgba(223, 202, 136, 0.4)',
+    '--vscode-editorSuggestWidget-selectedForeground': '#6c6c6c',
+    '--vscode-editorSuggestWidget-focusHighlightForeground': '#b58901',
+  };
+  const { theme: { colors } } = await startEditor(t, 'null', { themeColors });
+  const list = name => colors[`editorSuggestWidget.${name}`];
+  assert.equal(list('border'), '#61616133');
+  assert.equal(list('highlightForeground'), '#b58900');
+  assert.equal(list('selectedBackground'), '#dfca8866');
+  assert.equal(list('selectedForeground'), '#6c6c6c');
+  assert.equal(list('selectedIconForeground'), '#6c6c6c');
+  assert.equal(list('focusHighlightForeground'), '#b58901');
+});
+
+test('the styles of the page leave the details box beside the suggestions alone', t => {
+  const styles = fs.readdirSync(path.join(__dirname, '../css'), { recursive: true }).filter(file => file.endsWith('.css'));
+  const [, page] = read('../src/databaseEditorProvider.ts').match(/<body>([\s\S]*?)<script/);
+  const dom = new JSDOM(`<!doctype html><style>${styles.map(file => read(`css/${file}`)).join('\n')}</style><body>${page}</body>`);
+  t.after(() => dom.window.close());
+  const { document } = dom.window;
+  // The box as Monaco builds it
+  document.getElementById('query-editor-container').innerHTML = `<div class="monaco-editor"><div class="suggest-details-container">
+    <div class="suggest-details"><div class="monaco-scrollable-element"><div class="body"><div class="header">
+      <span class="codicon codicon-close"></span><p class="type">Table name</p></div><p class="docs"></p></div></div></div></div></div>`;
+  const look = element => {
+    const style = dom.window.getComputedStyle(element);
+    return Array.from(style, name => `${name}: ${style.getPropertyValue(name)}`);
+  };
+  const box = [...document.querySelectorAll('.monaco-editor *')];
+  const looks = box.map(look);
+  for (const element of box) { element.removeAttribute('class'); }
+  assert.deepEqual(looks, box.map(look), 'Monaco\'s class names mean nothing to the page');
+
+  // The header of the page has a class name in common with that box, and keeps its style.
+  const header = document.querySelector('.header');
+  assert.equal(header.querySelector('h1').textContent, 'SQLite IntelliView');
+  assert.equal(dom.window.getComputedStyle(header).zIndex, '20');
 });

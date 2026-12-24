@@ -79,6 +79,18 @@ WHERE column1 = 'value';`;
     return fallback;
   }
 
+  /** Monaco reads only hex colors and shows any other, such as rgba(), as red. */
+  toHexColor(color, fallback) {
+    if (color.startsWith("#")) {
+      return color;
+    }
+    const alpha = color.match(/^rgba\(.*,\s*([\d.]+)\s*\)$/i);
+    const alphaHex = Math.round((alpha ? Number(alpha[1]) : 1) * 255)
+      .toString(16)
+      .padStart(2, "0");
+    return this.withAlpha(color, alphaHex, fallback);
+  }
+
   getMonacoBaseTheme() {
     if (document.body.classList.contains("vscode-high-contrast")) {
       return "hc-black";
@@ -98,13 +110,21 @@ WHERE column1 = 'value';`;
     }
 
     const themeName = "sqlite-intelliview-vscode-theme";
-    const color = (name, fallback) => this.getCssVariable(name, fallback);
+    const color = (name, fallback) =>
+      this.toHexColor(this.getCssVariable(name, fallback), fallback);
     const editorBackground = color("--vscode-editor-background", "#1e1e1e");
     const editorForeground = color("--vscode-editor-foreground", "#d4d4d4");
     const lineHighlightBackground = this.withAlpha(
       editorForeground,
       "10",
       "#80808010"
+    );
+
+    // The suggestions take their backgrounds from the theme, so they need its
+    // text colors too. Monaco's own can be unreadable on them.
+    const selectedForeground = color(
+      "--vscode-editorSuggestWidget-selectedForeground",
+      color("--vscode-list-activeSelectionForeground", "#ffffff")
     );
 
     window.monaco.editor.defineTheme(themeName, {
@@ -153,13 +173,30 @@ WHERE column1 = 'value';`;
           "--vscode-editorSuggestWidget-background",
           color("--vscode-editorWidget-background", editorBackground)
         ),
+        "editorSuggestWidget.border": color(
+          "--vscode-editorSuggestWidget-border",
+          color("--vscode-editorWidget-border", editorForeground)
+        ),
         "editorSuggestWidget.foreground": color(
           "--vscode-editorSuggestWidget-foreground",
+          editorForeground
+        ),
+        "editorSuggestWidget.highlightForeground": color(
+          "--vscode-editorSuggestWidget-highlightForeground",
           editorForeground
         ),
         "editorSuggestWidget.selectedBackground": color(
           "--vscode-editorSuggestWidget-selectedBackground",
           color("--vscode-list-activeSelectionBackground", "#264f78")
+        ),
+        "editorSuggestWidget.selectedForeground": selectedForeground,
+        "editorSuggestWidget.selectedIconForeground": color(
+          "--vscode-editorSuggestWidget-selectedIconForeground",
+          selectedForeground
+        ),
+        "editorSuggestWidget.focusHighlightForeground": color(
+          "--vscode-editorSuggestWidget-focusHighlightForeground",
+          selectedForeground
         ),
       },
     });
@@ -313,6 +350,9 @@ WHERE column1 = 'value';`;
             lineNumbers: "on",
             // VS Code lets no webview open a window, so a link would do nothing.
             links: false,
+            // Monaco places its pop-ups by the size of the whole page, but the
+            // panel cuts off what sticks out of it. Fixed ones are not cut off.
+            fixedOverflowWidgets: true,
             readOnly: false,
           });
           this.registerSQLCompletions();
