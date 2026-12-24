@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ChildProcess, spawn } from 'child_process';
+import { randomInt } from 'crypto';
 
 const TIMEOUT_MS = 30000;
 const FOLDER_PREFIX = 'sqlite-intelliview-';
@@ -73,10 +74,17 @@ export async function encryptDatabase(
             `ATTACH DATABASE ${quoteText(encryptedPath)} AS encrypted KEY ${quoteText(encryptionKey)};`,
             ...(settings.salt ? [`PRAGMA encrypted.cipher_salt = "x'${settings.salt}'";`] : []),
             `SELECT sqlcipher_export('encrypted');`,
+            // Tables can be on other pages now. A program that has the database open looks for them again only
+            // if this number has changed. Otherwise it would write to the old pages and damage the file.
+            `PRAGMA encrypted.schema_version = ${randomInt(1, 2 ** 31)};`,
             `PRAGMA encrypted.user_version = ${settings.userVersion};`,
             `PRAGMA encrypted.application_id = ${settings.applicationId};`,
             ...(settings.walMode ? [`PRAGMA encrypted.journal_mode = WAL;`] : []),
             `DETACH DATABASE encrypted;`
+        ], [
+            // Without this, new versions ignore the statement that sets schema_version. Old versions don't know
+            // this command, but go on if it comes as an argument.
+            '-cmd', '.dbconfig defensive off'
         ]);
         fs.rmSync(plainPath);
 
@@ -187,10 +195,10 @@ function throwIfShuttingDown(): void {
 }
 
 /** Runs SQL in the sqlcipher program. The program has ended when this returns or throws, so nothing uses its files any more. */
-function runSqlCipher(databasePath: string, statements: string[]): Promise<string> {
+function runSqlCipher(databasePath: string, statements: string[], options: string[] = []): Promise<string> {
     return new Promise((resolve, reject) => {
         throwIfShuttingDown();
-        const sqlcipher = spawn('sqlcipher', [databasePath], {
+        const sqlcipher = spawn('sqlcipher', [...options, databasePath], {
             stdio: ['pipe', 'pipe', 'pipe']
         });
         let stdout = '';

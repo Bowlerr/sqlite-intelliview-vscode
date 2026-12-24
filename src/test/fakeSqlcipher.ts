@@ -15,7 +15,7 @@ interface EncryptedFile {
     database?: initSqlJs.Database;
 }
 
-async function run(databasePath: string, statements: string[]): Promise<void> {
+async function run(databasePath: string, options: string[], statements: string[]): Promise<void> {
     const SQL = await initSqlJs({
         locateFile: file => path.join(__dirname, '..', '..', 'node_modules', 'sql.js', 'dist', file)
     });
@@ -38,7 +38,8 @@ async function run(databasePath: string, statements: string[]): Promise<void> {
                 attached.salt = /[0-9a-f]{32}/.exec(value)![0];
             } else if (name === 'journal_mode') {
                 attached.journalMode = value.toLowerCase();
-            } else {
+            } else if (name !== 'schema_version' || options.includes('.dbconfig defensive off')) {
+                // The real program ignores a new schema_version without a word, too.
                 attached.database!.exec(`PRAGMA ${name} = ${value}`);
             }
         } else if (/^DETACH DATABASE /.test(statement)) {
@@ -83,7 +84,8 @@ async function main(): Promise<void> {
     for await (const text of process.stdin.setEncoding('utf8')) {
         input += text;
     }
-    await run(process.argv[2], input.split('\n'));
+    const options = process.argv.slice(2);
+    await run(options.pop()!, options, input.split('\n'));
 }
 
 main().catch(error => {

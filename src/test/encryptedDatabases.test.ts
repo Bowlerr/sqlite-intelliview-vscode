@@ -2,7 +2,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { spawn, spawnSync } from 'child_process';
+import { ChildProcessWithoutNullStreams, spawn, spawnSync } from 'child_process';
 import * as vscode from 'vscode';
 import initSqlJs = require('sql.js');
 import { DatabaseEditorProvider } from '../databaseEditorProvider';
@@ -12,6 +12,7 @@ import { DatabaseSettings, decryptDatabase, encryptDatabase, finishSqlCipherWork
 import { SqlCipherProgram, waitUntil } from './sqlcipherProgram';
 
 const KEY = `it's a "key"`;
+const QUOTED_KEY = `'it''s a "key"'`;
 const SETTINGS: DatabaseSettings = {
     userVersion: 7,
     applicationId: 4242,
@@ -197,25 +198,72 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         await save;
     });
 
-    test('waits for another program that is writing', async function () {
-        if (!sqlcipher) {
-            this.skip();
-        }
-        const writer = spawn(sqlcipher, [databasePath]);
-        try {
+    suite('that another program has open', () => {
+        let otherProgram: ChildProcessWithoutNullStreams;
+
+        setup(async function () {
+            if (!sqlcipher) {
+                this.skip();
+            }
+            otherProgram = spawn(sqlcipher, [databasePath]);
+            await ask(`PRAGMA key = ${QUOTED_KEY}; PRAGMA journal_mode = DELETE;`);
+        });
+
+        teardown(() => {
+            otherProgram?.kill();
+        });
+
+        /** Returns what the other program answers. */
+        async function ask(sql: string): Promise<string> {
             let output = '';
-            writer.stdout.on('data', data => { output += data; });
-            writer.stdin.write(`PRAGMA key = '${KEY.replace(/'/g, `''`)}'; PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;
-                UPDATE people SET name = 'Zoe' WHERE id = 1; SELECT 'is writing';\n`);
-            await waitUntil(() => output.includes('is writing'), 'the other program was writing');
+            const listener = (data: Buffer) => { output += data; };
+            otherProgram.stdout.on('data', listener);
+            otherProgram.stderr.on('data', listener);
+            otherProgram.stdin.write(`${sql}\nSELECT 'end of the answer';\n`);
+            await waitUntil(() => output.includes('end of the answer'), 'the other program had answered');
+            otherProgram.stdout.off('data', listener);
+            otherProgram.stderr.off('data', listener);
+            return output.replace('end of the answer', '').trim();
+        }
+
+        test('waits while it is writing', async () => {
+            await ask(`BEGIN EXCLUSIVE; UPDATE people SET name = 'Zoe' WHERE id = 1;`);
             const opening = service.openDatabase(databasePath, KEY);
             await waitUntil(() => program.runs === 1, 'the database was being opened');
-            setTimeout(() => writer.stdin.end('COMMIT;\n'), 1000);
+            setTimeout(() => void ask('COMMIT;'), 1000);
             await opening;
             assert.deepStrictEqual((await service.executeQuery('SELECT name FROM people WHERE id = 1')).values, [['Zoe']]);
-        } finally {
-            writer.kill();
+        });
+
+        test('lets it go on after a save, which moves tables to other pages', async () => {
+            await ask(`CREATE TABLE numbers(n INTEGER PRIMARY KEY, text);
+                WITH RECURSIVE count(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM count WHERE n < 3000)
+                INSERT INTO numbers SELECT n, 'number ' || n FROM count;
+                CREATE TABLE visits(id INTEGER PRIMARY KEY);`);
+            const findVisits = `SELECT rootpage FROM sqlite_master WHERE name = 'visits';`;
+            const pages = new Set([await ask(findVisits)]);
+            for (const visit of [1, 2, 3]) {
+                await service.openDatabase(databasePath, KEY);
+                await rename(`Visitor ${visit}`);
+                assert.strictEqual(await ask(`INSERT INTO visits VALUES (${visit}); SELECT count(*) FROM visits; PRAGMA integrity_check;`), `${visit}\nok`);
+                pages.add(await ask(findVisits));
+            }
+            assert.ok(pages.size > 1, 'This test needs a table that moves');
+        });
+    });
+
+    test('gives the file another schema version with each save', async () => {
+        const readVersion = () => spawnSync('sqlcipher', [databasePath], {
+            input: `PRAGMA key = ${QUOTED_KEY};\nSELECT 'version ' || schema_version FROM pragma_schema_version;\n`, encoding: 'utf8'
+        }).stdout.match(/version (\d+)/)?.[1];
+        await service.openDatabase(databasePath, KEY);
+        const versions = [readVersion()];
+        for (const name of ['Zoe', 'Zack']) {
+            await rename(name);
+            versions.push(readVersion());
         }
+        assert.ok(!versions.includes(undefined));
+        assert.strictEqual(new Set(versions).size, 3, versions.join());
     });
 
     test('waits for a save when VS Code is closing', async () => {

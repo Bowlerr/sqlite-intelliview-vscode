@@ -42,7 +42,7 @@ if [ -e fail ]; then
     exit 1
 fi
 if [ -e lose ]; then
-    case "$1" in */decrypted*) set -- "$PWD/missing.db" ;; esac
+    case "$3" in */decrypted*) set -- "$1" "$2" "$PWD/missing.db" ;; esac
 fi
 [ -e "after$run" ] || exec ${this.command} "$@"
 ${this.command} "$@"
