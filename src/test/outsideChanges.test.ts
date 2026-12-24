@@ -670,14 +670,18 @@ suite('Changes by another program', function () {
             if (process.platform === 'win32') {
                 this.skip(); // The program is a shell script.
             }
-            const program = path.join(folder, 'sqlite3');
-            fs.writeFileSync(program, `#!/bin/sh\nexec '${sqlite3}' -cmd '${setting}' "$@"\n`, { mode: 0o755 });
+            const script = (name: string, args: string) => {
+                const file = path.join(folder, name);
+                fs.writeFileSync(file, `#!/bin/sh\nexec '${sqlite3.replace(/'/g, `'\\''`)}' ${args}\n`, { mode: 0o755 });
+                return file;
+            };
+            const program = script('sqlite3', `-cmd '${setting}' "$@"`);
+            const change = script('change', `'${databasePath}' 'INSERT INTO visits DEFAULT VALUES'`);
             await start().run(PEOPLE);
             const edit = "UPDATE people SET name = 'edited' WHERE id = 1;";
             for (const isChanged of [false, true]) {
                 const lock = await databaseLock.lockDatabase(program, databasePath, null);
-                const change = `.shell '${sqlite3}' '${databasePath}' 'INSERT INTO visits DEFAULT VALUES'`;
-                const state = await lock.save(isChanged ? [edit, 'COMMIT;', change, 'BEGIN;'] : [edit]);
+                const state = await lock.save(isChanged ? [edit, 'COMMIT;', `.shell '${change}'`, 'BEGIN;'] : [edit]);
                 await lock.release();
                 assert.strictEqual(state, isChanged ? undefined : readDatabaseFileState(databasePath));
             }

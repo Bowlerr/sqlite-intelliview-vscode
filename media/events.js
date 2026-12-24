@@ -3003,7 +3003,10 @@ function initializeTableEvents(tableWrapper) {
       if (saveBtn) {
         e.stopPropagation();
         const cell = saveBtn.closest(".data-cell");
-        saveCellEdit(cell);
+        // The second click of a double-click does not answer a question that has only just appeared.
+        if (e.detail < 2 || !cell.hasAttribute("data-outdated")) {
+          saveCellEdit(cell);
+        }
         return;
       }
       const cancelBtn = target.closest(".cell-cancel-btn");
@@ -3024,17 +3027,20 @@ function initializeTableEvents(tableWrapper) {
       if (!target.closest(".cell-editing-controls")) {
         return;
       }
+      // The key belongs to a character that is still being composed, for example a Japanese one. Safari tells only by the code.
+      if (keyEvent.isComposing || keyEvent.keyCode === 229) {
+        return;
+      }
 
-      if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
+      const cell = target.closest(".data-cell");
+      if (keyEvent.key === "Enter" && keyEvent.repeat && cell.hasAttribute("data-outdated")) {
+        // A key that is still held down does not answer a question that has only just appeared. On the save button, it would click again.
         keyEvent.preventDefault();
-        const cell = target.closest(".data-cell");
-        // Holding the key down does not answer a question that has only just appeared.
-        if (!keyEvent.repeat || !cell.hasAttribute("data-outdated")) {
-          saveCellEdit(cell);
-        }
+      } else if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
+        keyEvent.preventDefault();
+        saveCellEdit(cell);
       } else if (keyEvent.key === "Escape") {
         keyEvent.preventDefault();
-        const cell = target.closest(".data-cell");
         cancelCellEdit(cell);
       }
     });

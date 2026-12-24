@@ -185,11 +185,15 @@ async function openDatabase(t, moreTables = {}) {
       input.dispatchEvent(new win.Event('input', { bubbles: true }));
     },
     /** Press a key. On a button, a browser turns Enter and Space into a click, unless the page stops the key. */
-    async press(key, repeat = false) {
+    async press(key, details = {}) {
       const target = win.document.activeElement;
-      const goesOn = target.dispatchEvent(new win.KeyboardEvent('keydown', { key, repeat, bubbles: true, cancelable: true }));
+      const goesOn = target.dispatchEvent(new win.KeyboardEvent('keydown', { key, ...details, bubbles: true, cancelable: true }));
       if (goesOn && target.matches('button') && ['Enter', ' '].includes(key)) target.click();
       await sleep(20);
+    },
+    doubleClickButton(name) {
+      const button = page.goToButton(name);
+      for (const detail of [1, 2]) button.dispatchEvent(new win.MouseEvent('click', { detail, bubbles: true }));
     },
     /** Scroll a long table until this row is at the top. */
     async scrollTo(row) {
@@ -689,14 +693,44 @@ for (const [key, name] of [['Enter', 'typed here'], ['Escape', 'todo']]) {
   });
 }
 
-test('only the user decides about a newer value: neither a click elsewhere nor a key that is still held down does', async t => {
+for (const [what, answer] of Object.entries({
+  'a key that is still held down': async page => { await page.press('Enter'); await page.press('Enter', { repeat: true }); },
+  'a key that is still held down on the save button': async page => { page.goToButton('save'); await page.press('Enter'); await page.press('Enter', { repeat: true }); },
+  'a double-click on the save button': async page => page.doubleClickButton('save'),
+  'an Enter that ends the input of a character': async page => { await page.press('Enter'); await page.press('Enter', { isComposing: true }); await page.press('Enter', { keyCode: 229 }); },
+})) {
+  test(`${what} does not answer the question about a newer value, but Enter after that does`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    await page.doubleClick(1);
+    page.type('typed here');
+    page.tables.first[1] = 'changed elsewhere';
+    await answer(page);
+    assert.deepEqual([page.tables.first[1], page.editors()], ['changed elsewhere', [[1, 'typed here']]]);
+    assert.deepEqual(page.messages(), [question('changed elsewhere')]);
+    await page.press('Enter');
+    assert.equal(page.tables.first[1], 'typed here');
+  });
+}
+
+test('keys that belong to a character that is still being composed neither save nor close a cell', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('に');
+  for (const key of ['Enter', 'Escape']) await page.press(key, { isComposing: true });
+  assert.deepEqual([page.saves, page.editors()], [[], [[1, 'に']]]);
+  await page.press('Enter');
+  assert.equal(page.tables.first[1], 'に');
+});
+
+test('only the user decides about a newer value, not a click elsewhere', async t => {
   const page = await openDatabase(t);
   page.openFromSidebar('first');
   await page.doubleClick(1);
   page.type('typed here');
   page.tables.first[1] = 'changed elsewhere';
   await page.press('Enter');
-  await page.press('Enter', true);
   page.click(2);
   await sleep(LEFT_CELL_SAVED);
   await page.doubleClick(2);

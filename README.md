@@ -122,7 +122,7 @@ Choose **Custom…** in the rows-per-page selector to enter a positive whole num
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `walCheckpointMode` | `"full"` | Used when a database is loaded: `full` attempts a full checkpoint, `passive` makes a less intrusive attempt, and `off` skips automatic checkpointing. Saving an edit always makes a full checkpoint. |
+| `walCheckpointMode` | `"full"` | Used when a database is loaded: `full` attempts a full checkpoint, `passive` makes a less intrusive attempt, and `off` skips automatic checkpointing. Saving an edit makes a full checkpoint, unless the file can't be locked. |
 | `walAutoCheckpoint` | `true` | Compatibility switch: `false` has the same effect as the mode `off`. |
 | `walMonitoring` | `true` | Watches database, WAL, and SHM files for external changes. |
 | `externalRefreshDebounceMs` | `500` | Groups nearby file events into one refresh. Increase this for busy external writers. |

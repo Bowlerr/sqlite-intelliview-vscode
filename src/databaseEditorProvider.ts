@@ -864,7 +864,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 });
             }
         } catch (error) {
-            this.debugError('handleCellUpdateRequest', 'Cell update failed:', error);
+            // The message of an OutdatedCellError says what the cell holds, which does not belong in a log.
+            this.debugError('handleCellUpdateRequest', 'Cell update failed:', error instanceof OutdatedCellError ? 'The cell was changed meanwhile.' : error);
             if (this.closedPanels.has(webviewPanel)) {
                 this.reportUnsavedChange(databasePath, error);
             } else {

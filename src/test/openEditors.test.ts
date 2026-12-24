@@ -2,6 +2,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { inspect } from 'util';
 import * as vscode from 'vscode';
 import { DatabaseEditorProvider } from '../databaseEditorProvider';
 import { DatabaseWatcher } from '../databaseWatcher';
@@ -220,6 +221,26 @@ suite('Several editors of one database', function () {
         assert.deepStrictEqual(names(await second.answer('tableData')), ['edited']);
         assert.deepStrictEqual((await third.answer('tableData')).data, [[7], [8]]);
         assert.deepStrictEqual(readNames(), ['edited']);
+    });
+
+    test('a log does not say what a cell holds', async () => {
+        const editor = await open(file());
+        const rows = await editor.showTable('people');
+        change("UPDATE people SET name = 'secret' WHERE id = 1");
+        const logged: unknown[] = [];
+        const { info, warn, error } = console;
+        const log = (...args: unknown[]) => { logged.push(...args); };
+        Object.assign(console, { info: log, warn: log, error: log });
+        provider.isDevelopment = true;
+        try {
+            editor.send(editOfFirst(rows, 'edited'));
+            assert.match((await editor.answer('cellUpdateError')).message, /secret/);
+        } finally {
+            Object.assign(console, { info, warn, error });
+        }
+        assert.match(inspect(logged), /Cell update failed/);
+        assert.doesNotMatch(inspect(logged, { depth: null }), /secret/);
+        editor.close();
     });
 
     test('the older side of a diff shows its own content and changes nothing', async () => {
