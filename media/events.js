@@ -3302,7 +3302,7 @@ function saveCellEdit(cell) {
     }
     if (typeof showError !== "undefined") {
       showError(
-        "This row cannot be identified safely. Refresh the table before editing.",
+        "The cell was not saved. Its row cannot be identified safely. Refresh the table before editing.",
       );
     }
     cancelCellEdit(cell);

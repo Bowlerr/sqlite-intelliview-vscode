@@ -312,6 +312,13 @@
   scroll-padding-left: var(--pinned-columns-width);
 }
 
+/* Typing in a cell that was scrolled away brings it back into view, below the header that
+   covers the top. Only while a cell is open: otherwise, moving the focus from header to
+   header would scroll the table. */
+.table-scroll-container:has(.data-cell.editing) {
+  scroll-padding-top: 64px;
+}
+
 /* This bar must stay the same height when a row is selected or a control loses focus.
    Otherwise the table moves between the two clicks of a double-click, and a different
    row opens for editing. Controls that come and go here keep their space and only
