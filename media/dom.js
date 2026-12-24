@@ -170,6 +170,9 @@ function switchTab(tabName) {
   const tabs = getDOMElement("tabs");
   const tabPanels = getDOMElement("tabPanels");
 
+  // The table does not know its scroll position while it is hidden.
+  if (typeof captureCurrentDataViewState === "function") captureCurrentDataViewState();
+
   // Update active tab
   // Only use forEach if tabs is a NodeList (not a single Element)
   if (tabs && NodeList.prototype.isPrototypeOf(tabs)) {
@@ -191,6 +194,7 @@ function switchTab(tabName) {
 
   // Load data for the data tab if a table is selected
   if (tabName === "data") {
+    if (typeof restoreScrollPosition === "function") restoreScrollPosition();
     const currentState =
       typeof getCurrentState === "function" ? getCurrentState() : {};
     let isResultTab = false;
@@ -239,21 +243,15 @@ function switchTab(tabName) {
       window.vscode &&
       typeof window.vscode.postMessage === "function"
     ) {
-      // Use persisted pageSize from state if available
-      const pageSize =
-        typeof currentState.pageSize === "number" &&
-        !isNaN(currentState.pageSize)
-          ? currentState.pageSize
-          : typeof PAGINATION_CONFIG !== "undefined" &&
-            PAGINATION_CONFIG.defaultPageSize
-          ? PAGINATION_CONFIG.defaultPageSize
-          : 100;
+      // Not page 1: a cell that is still open keeps its own page on the screen.
+      const { page, pageSize } = window.getTabViewState(currentState.selectedTable);
       window.vscode.postMessage({
         type: "getTableData",
         tableName: currentState.selectedTable,
         key: currentState.encryptionKey || "",
-        page: 1,
-        pageSize: pageSize,
+        page,
+        pageSize,
+        preserveEditing: true,
       });
     }
   }

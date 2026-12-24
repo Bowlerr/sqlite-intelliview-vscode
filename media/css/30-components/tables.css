@@ -303,13 +303,27 @@
   scrollbar-width: thin;
   scrollbar-color: var(--vscode-scrollbarSlider-background)
     var(--vscode-scrollbar-shadow);
+  /* A long table draws its rows again while it is scrolled. If the browser then scrolled
+     along with them, the table would draw them again, and so on without an end. */
+  overflow-anchor: none;
 }
-
-/* Typing in a cell that was scrolled away brings it back into view, below the header that
-   covers the top. Only while a cell is open: otherwise, moving the focus from header to
-   header would scroll the table. */
-.table-scroll-container:has(.data-cell.editing) {
+/* Typing in a cell that was scrolled away brings it back into view, below the header and beside the
+   pinned columns, which cover the edges. Only while that cell has the focus: otherwise, moving the
+   focus from header to header would scroll the table. */
+.table-scroll-container:has(.cell-editing-controls:focus-within) {
   scroll-padding-top: 64px;
+}
+/* Pinned columns cover only the columns after them. A pinned cell itself never moves sideways, so
+   there the browser would scroll the table on and on. */
+.table-scroll-container:has(td.pinned ~ td:not(.pinned) .cell-editing-controls:focus-within) {
+  scroll-padding-left: var(--pinned-columns-width);
+}
+/* The same for an open cell that the page shows without giving it the focus. */
+.data-table .data-cell.editing:not(:focus-within) {
+  scroll-margin-top: 64px;
+}
+.data-table td.pinned ~ .data-cell.editing:not(.pinned, :focus-within) {
+  scroll-margin-left: var(--pinned-columns-width);
 }
 
 /* This bar must stay the same height when a row is selected or a control loses focus.
@@ -905,23 +919,7 @@
   /* Add more resets if future pinned styles are added */
 }
 .data-table td.unpinned {
-  left: auto !important;
-  z-index: 10 !important;
-  box-shadow: none !important;
-  color: var(--vscode-foreground) !important;
-  background: var(--sqlite-table-row-background) !important;
-  background-color: var(--sqlite-table-row-background) !important;
-  position: static !important;
-  /* Remove any transform or pinned-specific styles */
-  transform: none !important;
-  will-change: auto !important;
-  overflow: visible;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  min-height: 100%;
-  display: table-cell;
-  vertical-align: middle;
-  /* Add more resets if future pinned styles are added */
+  left: auto !important; /* the place it had while it was pinned stays in its style attribute */
 }
 
 /* ===== COLUMN RESIZE HANDLES & FEEDBACK ===== */
@@ -1022,10 +1020,13 @@ body.resizing {
 .data-table .data-cell.editing {
   background: var(--vscode-editor-background);
   border: 2px solid var(--vscode-focusBorder);
-  padding: 0;
+  padding-block: 11.5px; /* 12px without the half pixel that the thicker border takes */
 }
+/* The text keeps its room, so that the row keeps its height while a cell in it is open. Otherwise
+   the rows below move when the first click of a double-click closes the cell, and the second click
+   lands on a different row. */
 .data-table .data-cell.editing .cell-content {
-  display: none;
+  visibility: hidden;
 }
 .data-table .data-cell.editing .cell-editing-controls {
   display: flex !important;

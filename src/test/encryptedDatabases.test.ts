@@ -89,10 +89,10 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
     }
 
     /** The names in the file, which is read by a connection of its own. */
-    async function namesInFile(): Promise<unknown[]> {
+    async function namesInFile(column = 'name'): Promise<unknown[]> {
         const reader = new DatabaseService();
         await reader.openDatabase(databasePath, KEY);
-        const { values } = await reader.executeQuery('SELECT name FROM people ORDER BY id');
+        const { values } = await reader.executeQuery(`SELECT ${column} FROM people ORDER BY id`);
         reader.closeDatabase();
         return values.map(([name]) => name);
     }
@@ -379,6 +379,37 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         assert.ok(fs.readFileSync(databasePath).equals(template));
     });
 
+    test('does not wait until a large file is written when VS Code is closing, and leaves nothing of it', async () => {
+        await service.openDatabase(databasePath, KEY);
+        const { writeFile } = fs.promises, { setImmediate } = globalThis;
+        let goOn!: () => void;
+        const isWriting = new Promise<void>(reached => {
+            const pause = new Promise<void>(resolve => { goOn = resolve; });
+            Object.assign(fs.promises, {
+                writeFile: async (...parameters: Parameters<typeof writeFile>) => {
+                    reached();
+                    await pause;
+                    await writeFile(...parameters);
+                }
+            });
+        });
+        const refused = assert.rejects(rename('Zoe'), /ENOENT/);
+        try {
+            await isWriting;
+            // When the time is up, there may be none left for whatever else is waiting to run.
+            Object.assign(globalThis, { setImmediate: () => undefined });
+            await finishSqlCipherWork(50);
+        } finally {
+            Object.assign(globalThis, { setImmediate });
+            Object.assign(fs.promises, { writeFile });
+        }
+        assertNothingLeft();
+        goOn();
+        await refused;
+        assertNothingLeft();
+        assert.ok(fs.readFileSync(databasePath).equals(template));
+    });
+
     test('leaves no decrypted copy when VS Code closes while a database is being opened, and starts nothing after that', async () => {
         const pause = program.pause('after', 1);
         const opening = service.openDatabase(databasePath, KEY).catch(() => undefined);
@@ -466,6 +497,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
 
         /** Opens an editor as VS Code does, with a page that collects the messages it gets. */
         async function openEditor(provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any, uri: object = { scheme: 'file', fsPath: databasePath }) {
+            await new Promise(resolve => setImmediate(resolve)); // an editor that was closed before is completely gone then
             const messages: any[] = [];
             const listeners = { message: (_: unknown) => { }, close: () => { }, fileEvent: () => { } };
             provider.getHtmlForWebview = () => '';
@@ -510,7 +542,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
                 close: () => {
                     isClosed = true;
                     listeners.close();
-                    document.dispose();
+                    setImmediate(() => document.dispose()); // VS Code reports this on its own, after the editor
                 }
             };
         }
@@ -915,6 +947,225 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             assert.deepStrictEqual(shownErrors, []);
         });
 
+        for (const what of ['reloaded twice', 'closed, opened again and closed']) {
+            test(`does not read the database for nobody when it is ${what} while an edit is being saved`, async () => {
+                const isReloaded = what === 'reloaded twice';
+                const editor = await openEditor();
+                editor.showPeople();
+                await editor.waitFor('tableData');
+                const pause = program.pause('before', 2);
+                editor.rename('Zoe');
+                await pause.reached();
+                let last = editor;
+                if (isReloaded) {
+                    editor.send({ type: 'reloadDatabase' });
+                } else {
+                    editor.close();
+                    last = await openEditor(editor.provider);
+                    last.showPeople();
+                }
+                const [{ dbService }] = editor.provider.openings.values();
+                if (isReloaded) {
+                    editor.send({ type: 'reloadDatabase' });
+                } else {
+                    last.close();
+                }
+                pause.end();
+                await finishSqlCipherWork(50000);
+                startSqlCipherWork();
+                assert.strictEqual(dbService.db, null, 'nobody would ever close this database');
+                assert.strictEqual(program.runs, (isReloaded ? 2 : 1) + RUNS_TO_SAVE);
+                assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
+                editor.provider.closeConnection(databasePath);
+            });
+        }
+
+        /**
+         * An editor whose database is being read again, because the user has asked for it. An edit is waiting
+         * for that, and there is text in an open cell of the same row, which the edit gives another key.
+         */
+        async function editWhileReading({ key = KEY as string | undefined, isSaving = false } = {}) {
+            const editor = await openEditor();
+            await editor.provider.connectOpenEditor(databasePath, KEY);
+            editor.send({ type: 'getTableData', tableName: 'people', page: 1, pageSize: 10, key });
+            await editor.waitFor('tableData');
+            const { rowIdentities } = editor.received('tableData')[0];
+            const ben = { tableName: 'people', rowIdentity: rowIdentities[1], key };
+            const pause = program.pause('before', 2);
+            if (isSaving) {
+                editor.send({ type: 'updateCellData', requestId: '1', ...ben, rowIdentity: rowIdentities[0], columnName: 'name', newValue: 'Zoe' });
+                await pause.reached();
+            }
+            editor.send({ type: 'reloadDatabase' });
+            await pause.reached();
+            const [{ dbService }] = editor.provider.openings.values();
+            editor.send({ type: 'updateCellData', requestId: '2', ...ben, columnName: 'id', expectedValue: 2, newValue: '7' });
+            editor.send({ type: 'openCellsChanged', edits: [{ ...ben, columnName: 'name', expectedValue: 'Ben', newValue: 'Bob' }] });
+            return { ...editor, pause, dbService, rowIdentities };
+        }
+        const NUMBERED_NAME = `id || ' ' || name`;
+
+        for (const [from, key] of [['the page', KEY], ['a command', undefined]]) {
+            for (const [when, isSaving] of [['is read again', false], ['waits to be read again after a save', true]] as const) {
+                test(`saves everything, and forgets a key from ${from}, when it is closed while the database ${when}`, async () => {
+                    const editor = await editWhileReading({ key, isSaving });
+                    editor.send({ type: 'deleteRows', tableName: 'people', requestId: '3', rowIdentities: [editor.rowIdentities[2]], key });
+                    editor.close();
+                    editor.pause.end();
+                    await finishSqlCipherWork(50000);
+                    startSqlCipherWork();
+                    assert.deepStrictEqual(shownErrors, []);
+                    // It is read twice. Another connection for the last changes would read it once more.
+                    assert.strictEqual(program.runs, 2 + (isSaving ? 4 : 3) * RUNS_TO_SAVE);
+                    assert.deepStrictEqual(await namesInFile(NUMBERED_NAME), [isSaving ? '1 Zoe' : '1 Ann', '7 Bob']);
+                    assert.strictEqual(editor.dbService.db, null);
+                    assert.strictEqual(editor.provider.activeConnections.size, 0);
+
+                    const next = await openEditor(editor.provider);
+                    next.send({ type: 'requestDatabaseInfo', key: undefined });
+                    await next.waitFor('error');
+                    // The file does not open without its key. One from the stand-in begins with readable text, so it does not look encrypted.
+                    assert.match(next.received('error')[0].message, /Please provide the SQLCipher key|does not appear to be a valid SQLite database/);
+                    next.close();
+                });
+            }
+        }
+
+        for (const [what, key] of [['does not know the key', undefined], ['has a wrong key', 'wrong']]) {
+            test(`saves everything when it is reloaded and closed while the database is read again, and its page ${what}`, async () => {
+                const editor = await editWhileReading({ key });
+                editor.send({ type: 'reloadDatabase' });
+                editor.close();
+                editor.pause.end();
+                await finishSqlCipherWork(50000);
+                startSqlCipherWork();
+                assert.deepStrictEqual(shownErrors, []);
+                assert.deepStrictEqual(await namesInFile(NUMBERED_NAME), ['1 Ann', '3 Cleo', '7 Bob']);
+                assert.strictEqual(editor.provider.activeConnections.size, 0);
+            });
+        }
+
+        for (const [what, change, names] of [
+            ['an edit', { type: 'updateCellData', columnName: 'name', newValue: 'Bob' }, ['Ann', 'Bob', 'Cleo']],
+            ['a deletion', { type: 'deleteRows' }, ['Ann', 'Cleo']]
+        ] as const) {
+            test(`completes ${what} that was waiting for the database when it was closed, without reading it once more`, async () => {
+                const editor = await openEditor();
+                editor.showPeople();
+                await editor.waitFor('tableData');
+                const rowIdentity = editor.received('tableData')[0].rowIdentities[1];
+                const pause = program.pause('before', 2);
+                editor.send({ type: 'reloadDatabase' });
+                await pause.reached();
+                editor.send({ tableName: 'people', requestId: '1', rowIdentity, rowIdentities: [rowIdentity], ...change });
+                editor.close();
+                pause.end();
+                await finishSqlCipherWork(50000);
+                startSqlCipherWork();
+                assert.strictEqual(program.runs, 2 + RUNS_TO_SAVE);
+                assert.deepStrictEqual(await namesInFile(), names);
+                assert.deepStrictEqual(shownErrors, []);
+            });
+        }
+
+        test('saves everything when VS Code is closing while the database is read again', async () => {
+            const editor = await editWhileReading();
+            const closing = closeVsCode(editor);
+            editor.pause.end();
+            await closing;
+            assertNothingLeft();
+            startSqlCipherWork();
+            assert.deepStrictEqual(await namesInFile(NUMBERED_NAME), ['1 Ann', '3 Cleo', '7 Bob']);
+            editor.close();
+        });
+
+        for (const what of ['whose page is loaded anew', 'that is closed and opened again']) {
+            test(`goes on with everything that was typed in an editor ${what} while the database is read again`, async () => {
+                const editor = await editWhileReading();
+                let next: Pick<typeof editor, 'send' | 'received' | 'waitFor' | 'close'> = editor;
+                if (what === 'that is closed and opened again') {
+                    editor.close();
+                    next = await openEditor(editor.provider);
+                }
+                const answers = next.received('databaseInfo').length;
+                next.send({ type: 'requestDatabaseInfo', pageLoaded: true });
+                editor.pause.end();
+                await next.waitFor('databaseInfo', answers + (next === editor ? 2 : 1)); // one more is for the page before
+                const count = next.received('tableData').length;
+                next.send({ type: 'getTableData', tableName: 'people', page: 1, pageSize: 10 });
+                await next.waitFor('tableData', count + 1);
+                const { data, rowIdentities } = next.received('tableData')[count];
+                assert.deepStrictEqual(data, [[1, 'Ann'], [3, 'Cleo'], [7, 'Bob']]);
+                assert.strictEqual(editor.provider.activeConnections.size, 1);
+
+                next.send({ type: 'updateCellData', tableName: 'people', requestId: '3', rowIdentity: rowIdentities[1], columnName: 'name', newValue: 'Clea' });
+                await waitUntil(() => next.received('cellUpdateSuccess').some(({ requestId }) => requestId === '3'), 'the last edit was saved');
+                assert.deepStrictEqual(await namesInFile(NUMBERED_NAME), ['1 Ann', '3 Clea', '7 Bob']);
+                assert.deepStrictEqual(shownErrors, []);
+                next.close();
+            });
+        }
+
+        test('reports what could not be saved when it is closed and opened again, and the database cannot be read any more', async () => {
+            const editor = await editWhileReading();
+            editor.close();
+            const next = await openEditor(editor.provider);
+            next.showPeople();
+            program.setFault('fail');
+            editor.pause.end();
+            await next.waitFor('error');
+            assert.strictEqual(shownErrors.length, 2);
+            shownErrors.forEach(message => assert.match(message, /^A change to .+ was not saved\. .*disk I\/O error/));
+            next.close();
+        });
+
+        /** VS Code calls deactivate() and ends the extension after five seconds, whether it has finished or not. */
+        async function closeVsCode(editor: any): Promise<void> {
+            const providers = DatabaseEditorProvider as any, { activeProvider } = providers;
+            providers.activeProvider = editor.provider;
+            let timer: NodeJS.Timeout | undefined;
+            try {
+                await Promise.race([
+                    deactivate(),
+                    new Promise(resolve => { timer = setTimeout(resolve, 5000); })
+                ]);
+            } finally {
+                clearTimeout(timer);
+                providers.activeProvider = activeProvider;
+            }
+        }
+        const typeName = (editor: any, name: string) => editor.send({
+            type: 'openCellsChanged', edits: [{
+                tableName: 'people', rowIdentity: editor.received('tableData')[0].rowIdentities[0], columnName: 'name', newValue: name, key: KEY
+            }]
+        });
+
+        test('saves the text of an open cell when VS Code is closing', async () => {
+            const editor = await openEditor();
+            editor.showPeople();
+            await editor.waitFor('tableData');
+            typeName(editor, 'Zoe');
+            await closeVsCode(editor);
+            assertNothingLeft();
+            startSqlCipherWork();
+            assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
+            editor.close();
+        });
+
+        test('leaves no decrypted copy when VS Code does not wait until the text of an open cell is saved', async () => {
+            const editor = await openEditor();
+            editor.showPeople();
+            await editor.waitFor('tableData');
+            const pause = program.pause('before', 2);
+            typeName(editor, 'Zoe');
+            await closeVsCode(editor);
+            const left = fs.readdirSync(tempDir);
+            pause.end();
+            assert.deepStrictEqual(left, []);
+            assert.ok(fs.readFileSync(databasePath).equals(template));
+            editor.close();
+        });
+
         test('does not take its own reading and saving for a change from outside', async () => {
             const pause = program.pause('before', 1);
             const editor = await openEditor();
@@ -1012,7 +1263,7 @@ async function createPlainDatabase(change = ''): Promise<Uint8Array> {
 }
 
 function assertOnlyUserCanRead(directory: string): void {
-    const names = fs.readdirSync(directory);
+    const names = fs.readdirSync(directory, { recursive: true, encoding: 'utf8' });
     assert.ok(names.length > 0, 'There should be a decrypted copy at this moment');
     for (const name of names) {
         const { mode } = fs.statSync(path.join(directory, name));

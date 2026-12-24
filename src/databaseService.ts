@@ -155,7 +155,7 @@ export interface Change {
 const unfinishedEdits = new Map<string, Promise<void>>();
 
 /** Makes the next opening of a database wait for an edit. */
-function announceEdit(databasePath: string, edit: Promise<unknown>): void {
+export function announceEdit(databasePath: string, edit: Promise<unknown>): void {
     const end = Promise.allSettled([unfinishedEdits.get(databasePath), edit]).then(() => {
         if (unfinishedEdits.get(databasePath) === end) {
             unfinishedEdits.delete(databasePath);
@@ -183,6 +183,8 @@ export class DatabaseService {
     /** Counts how often the database was closed, so that an opening notices when it has been overtaken. */
     private closings = 0;
     private editQueue: Promise<void> = Promise.resolve();
+    /** Where rows are whose key was changed here, by their earlier keys. An edit that was asked for before that still names such a key. */
+    private changedKeys: Map<string, string> = new Map();
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
     /** @param readOnlyReason Why nothing can be edited or deleted, if that is so for the whole database. */
@@ -493,11 +495,12 @@ export class DatabaseService {
         this.encryptedFileSettings = current.encryptedFileSettings;
         this.lastFileState = current.lastFileState;
         this.revision = current.revision;
+        this.changedKeys.clear();
     }
 
     /** Close the database once the edits that were already asked for are saved. */
-    closeAfterEdits(): void {
-        void this.enqueueEdit(async () => this.closeDatabase());
+    closeAfterEdits(): Promise<void> {
+        return this.enqueueEdit(async () => this.closeDatabase());
     }
 
     private getSettings() {
@@ -1158,6 +1161,23 @@ export class DatabaseService {
         return isOldRowGone && !!row?.every((value, index) => this.isShownAs(value, attempt.row?.[index]));
     }
 
+    /** Call this when a row was changed, with the key that it has now, or when it was deleted. */
+    private noteChangedKey(tableName: string, identity: RowIdentity, newIdentity?: RowIdentity): void {
+        const key = JSON.stringify([tableName, identity.parts]);
+        const newKey = newIdentity && JSON.stringify([tableName, newIdentity.parts]);
+        for (const [earlierKey, currentKey] of this.changedKeys) {
+            if (currentKey === key && newKey) {
+                this.changedKeys.set(earlierKey, newKey);
+            } else if (currentKey === key || currentKey === newKey) {
+                this.changedKeys.delete(earlierKey); // this row is gone, or another one has taken its key
+            }
+        }
+        if (newKey) {
+            this.changedKeys.set(key, newKey);
+            this.changedKeys.delete(newKey);
+        }
+    }
+
     private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue: unknown, expectedRow: unknown[] | undefined, attempts: CellUpdateResult[]): Promise<CellUpdateResult> {
         if (!this.db) {
             throw new Error('Database not opened');
@@ -1185,8 +1205,13 @@ export class DatabaseService {
             throw new Error('The selected row identity is incomplete or no longer matches the table schema. Refresh the table and try again.');
         }
 
+        const newKey = this.changedKeys.get(JSON.stringify([tableName, identity.parts]));
+        if (newKey && !this.readShownRow(tableName, identity)) {
+            identity = { ...identity, parts: JSON.parse(newKey)[1] };
+        }
         const savedAttempt = attempts.find(attempt => this.isSaved(attempt, tableName, definition, identity, columnName));
         if (savedAttempt) {
+            this.noteChangedKey(tableName, identity, savedAttempt.identity);
             return savedAttempt;
         }
         const objection = expectedValue !== undefined && this.findObjection(tableName, definition, identity, columnName, expectedValue, expectedRow);
@@ -1256,6 +1281,7 @@ export class DatabaseService {
             const databaseStateAfterUpdate = this.exportDatabaseState();
             await this.saveChangesToFile(databaseStateAfterUpdate);
             persistenceComplete = true;
+            this.noteChangedKey(tableName, identity, nextIdentity);
 
             return result;
         } catch (error) {
@@ -1482,6 +1508,7 @@ export class DatabaseService {
                 }
                 throw error;
             }
+            identities.forEach(identity => this.noteChangedKey(tableName, identity));
             return parameters.length;
         });
     }
@@ -1833,5 +1860,6 @@ export class DatabaseService {
         // Clear stored paths and keys
         this.currentDatabasePath = null;
         this.currentEncryptionKey = null;
+        this.changedKeys.clear();
     }
 }

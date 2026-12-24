@@ -15,8 +15,10 @@ function fixture(t, rows = [[2, 'Bob'], [1, 'Alice']], options = {}) {
   t.after(() => dom.window.close());
   const win = dom.window;
   win.TextEncoder = TextEncoder;
+  win.Element.prototype.scrollIntoView = () => {}; // JSDOM has no layout
   const messages = [], errors = [], copies = [], exports = [];
-  win.vscode = { postMessage: message => messages.push(plain(message)) };
+  // What is typed in an open cell is reported all the time. cellEditTarget.test.cjs covers that.
+  win.vscode = { postMessage: message => message.type === 'openCellsChanged' || messages.push(plain(message)) };
   win.getCurrentState = () => ({ selectedTable: tableName });
   win.showError = message => errors.push(message);
   win.showSuccess = () => {};
@@ -63,6 +65,20 @@ test('checkbox, row click, and keyboard checkbox activation each select once', t
   assert.equal(win.getSelectionStore(wrapper).size, 0);
   wrapper.querySelector('.cell-input').click();
   assert.equal(win.getSelectionStore(wrapper).size, 0, 'editing inputs do not select rows');
+});
+
+test('a double-click on a word does not leave its row selected, and dragging over text does not select the row', t => {
+  const { win, wrapper } = fixture(t);
+  let selectedText = '';
+  win.getSelection = () => ({ toString: () => selectedText });
+  const click = detail => wrapper.querySelector('.cell-content').dispatchEvent(new win.MouseEvent('click', { bubbles: true, detail }));
+  click(1);
+  assert.equal(win.getSelectionStore(wrapper).size, 1);
+  selectedText = 'Bob'; // the second press selects it
+  click(2);
+  assert.equal(win.getSelectionStore(wrapper).size, 0);
+  click(1);
+  assert.equal(win.getSelectionStore(wrapper).size, 0);
 });
 
 test('sorting and pinning address data columns after checkbox insertion', t => {
@@ -700,4 +716,37 @@ test('virtual viewport selection work is bounded by rendered rows, with empty an
   assert.equal(selection.size, 5000);
   scroll(300000);
   assert.equal(selectAll.checked, true);
+});
+
+test('no click of a double-click or triple-click changes which rows are selected, whatever text was selected before', t => {
+  const { win, wrapper } = fixture(t);
+  let selectedText = '';
+  win.getSelection = () => ({ toString: () => selectedText });
+  const cell = wrapper.querySelector('td[data-column="1"]');
+  const click = (detail, target) => target.dispatchEvent(new win.MouseEvent('click', { bubbles: true, detail }));
+  const selected = () => Array.from(win.getSelectionStore(wrapper));
+
+  selectedText = 'Bob'; // for example to copy it
+  [1, 2, 3].forEach(detail => click(detail, cell.querySelector('.cell-content')));
+  assert.deepEqual(selected(), []);
+
+  // In an open cell, a press can be drawn over its text, and released over the next cell. A second press selects words.
+  win.startCellEditing(cell);
+  selectedText = '';
+  const press = target => target.dispatchEvent(new win.MouseEvent('mousedown', { bubbles: true, detail: 1 }));
+  press(cell.querySelector('.cell-input'));
+  click(1, cell.closest('tr'));
+  assert.deepEqual(selected(), []);
+  click(1, cell.querySelector('.cell-input'));
+  selectedText = 'Bob';
+  click(2, cell.closest('tr'));
+  assert.deepEqual(selected(), []);
+
+  selectedText = '';
+  press(cell.closest('tr'));
+  click(1, cell.closest('tr'));
+  assert.deepEqual(selected(), [0]);
+  // A row that was selected before stays so.
+  [1, 2, 3].forEach(detail => click(detail, cell.closest('tr')));
+  assert.deepEqual(selected(), [0]);
 });

@@ -5,7 +5,7 @@ import { DatabaseEditorProvider } from './databaseEditorProvider';
 import { DatabaseExplorerProvider } from './databaseExplorerProvider';
 import { plainText } from './plainText';
 import { getSQLiteFileExtensions, isSQLiteFilePath } from './fileExtensions';
-import { finishSqlCipherWork, startSqlCipherWork } from './sqlcipher';
+import { finishBeforeClosing, finishSqlCipherWork, startSqlCipherWork } from './sqlcipher';
 
 let databaseExplorerProvider: DatabaseExplorerProvider;
 
@@ -253,6 +253,8 @@ export function activate(context: vscode.ExtensionContext) {
 
 // This method is called when your extension is deactivated
 export function deactivate(): Promise<void> {
-	// Let an edit be saved that was just confirmed, and don't leave decrypted files behind.
+	// Let the text in open cells be saved, and an edit that was just confirmed. VS Code waits for five seconds
+	// in all, so they share the time limit. After that, no decrypted files may stay behind.
+	void finishBeforeClosing(DatabaseEditorProvider.getActiveProvider()?.saveAllOpenCells() ?? Promise.resolve());
 	return finishSqlCipherWork();
 }
