@@ -8,6 +8,14 @@
 
 ### Fixed
 
+- Suggestions in the SQL editor now show their icons. They were empty squares, because the page did not allow the editor's own icon font.
+- The SQL editor now marks characters outside quoted text that are invisible or easy to confuse, such as a non-breaking space copied from a web page. This needs a web worker, which could never start inside VS Code. The page also logged an error 30 seconds after a database was opened.
+- The suggestions in the SQL editor and the box with details beside them are now shown in full. The edge of the panel cut them off, in a narrow editor so far that the names could not be read. The text in the box also sat too low.
+- The SQL editor now shows partly transparent colors of the theme. They were bright red, such as the border of the suggestions in most themes and selected text in Monokai. The text of the suggestions has the colors of the theme now, too.
+- The SQL editor can now be read in the light high contrast theme. It had the colors for a black background, so numbers were white on white.
+- The SQL editor now also suggests tables when the first letters of the name are already there, for example after you close the suggestions and press Ctrl+Space. Before, tables only appeared right after a word like FROM and a space. Tables are no longer suggested after words like DESC, where Enter could write the name of a table instead of LIMIT.
+- Clicking Execute Query no longer freezes the page when the SQL editor holds a long script, moves the cursor to the start, or empties the undo history.
+- Running a query with Cmd+Enter on a Mac, or Ctrl+Enter on Windows and Linux, no longer adds an empty line to the SQL.
 - The Schema, Query, Data, and ER Diagram tabs now stay in reach in a narrow editor. They move closer together and then take two rows. Before, the ER Diagram tab could end up outside the page, where it could not be clicked. A wide list of tables now gives way so that the tabs keep some room.
 - High contrast themes now show which tab is active, and give the Generate ER Diagram, Retry, and Try Again buttons a visible edge.
 - The ER diagram now shows its Zoom In, Zoom Out, Reset, Fit, and Export PNG buttons, in a bar above the drawing. They were always hidden and could not have worked. Export PNG saves the whole diagram in the colors of your theme.

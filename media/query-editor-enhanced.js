@@ -88,12 +88,25 @@ WHERE column1 = 'value';`;
     return fallback;
   }
 
-  getMonacoBaseTheme() {
-    if (document.body.classList.contains("vscode-high-contrast")) {
-      return "hc-black";
+  /** Monaco reads only hex colors and shows any other, such as rgba(), as red. */
+  toHexColor(color, fallback) {
+    if (color.startsWith("#")) {
+      return color;
     }
+    const alpha = color.match(/^rgba\(.*,\s*([\d.]+)\s*\)$/i);
+    const alphaHex = Math.round((alpha ? Number(alpha[1]) : 1) * 255)
+      .toString(16)
+      .padStart(2, "0");
+    return this.withAlpha(color, alphaHex, fallback);
+  }
+
+  getMonacoBaseTheme() {
+    // In a light high contrast theme, VS Code gives the page both classes.
     if (document.body.classList.contains("vscode-high-contrast-light")) {
       return "hc-light";
+    }
+    if (document.body.classList.contains("vscode-high-contrast")) {
+      return "hc-black";
     }
     if (document.body.classList.contains("vscode-light")) {
       return "vs";
@@ -107,7 +120,8 @@ WHERE column1 = 'value';`;
     }
 
     const themeName = "sqlite-intelliview-vscode-theme";
-    const color = (name, fallback) => this.getCssVariable(name, fallback);
+    const color = (name, fallback) =>
+      this.toHexColor(this.getCssVariable(name, fallback), fallback);
     const editorBackground = color("--vscode-editor-background", "#1e1e1e");
     const editorForeground = color("--vscode-editor-foreground", "#d4d4d4");
     const lineHighlightBackground = this.withAlpha(
@@ -116,10 +130,22 @@ WHERE column1 = 'value';`;
       "#80808010"
     );
 
+    // The suggestions take their backgrounds from the theme, so they need its
+    // text colors too. Monaco's own can be unreadable on them.
+    const selectedForeground = color(
+      "--vscode-editorSuggestWidget-selectedForeground",
+      color("--vscode-list-activeSelectionForeground", "#ffffff")
+    );
+
+    const base = this.getMonacoBaseTheme();
     window.monaco.editor.defineTheme(themeName, {
-      base: this.getMonacoBaseTheme(),
+      base,
       inherit: true,
-      rules: [],
+      // Monaco's gray for words like AND, JOIN and NULL is too pale there.
+      rules:
+        base === "hc-light"
+          ? [{ token: "operator.sql", foreground: editorForeground }]
+          : [],
       colors: {
         "editor.background": editorBackground,
         "editor.foreground": editorForeground,
@@ -162,13 +188,30 @@ WHERE column1 = 'value';`;
           "--vscode-editorSuggestWidget-background",
           color("--vscode-editorWidget-background", editorBackground)
         ),
+        "editorSuggestWidget.border": color(
+          "--vscode-editorSuggestWidget-border",
+          color("--vscode-editorWidget-border", editorForeground)
+        ),
         "editorSuggestWidget.foreground": color(
           "--vscode-editorSuggestWidget-foreground",
+          editorForeground
+        ),
+        "editorSuggestWidget.highlightForeground": color(
+          "--vscode-editorSuggestWidget-highlightForeground",
           editorForeground
         ),
         "editorSuggestWidget.selectedBackground": color(
           "--vscode-editorSuggestWidget-selectedBackground",
           color("--vscode-list-activeSelectionBackground", "#264f78")
+        ),
+        "editorSuggestWidget.selectedForeground": selectedForeground,
+        "editorSuggestWidget.selectedIconForeground": color(
+          "--vscode-editorSuggestWidget-selectedIconForeground",
+          selectedForeground
+        ),
+        "editorSuggestWidget.focusHighlightForeground": color(
+          "--vscode-editorSuggestWidget-focusHighlightForeground",
+          selectedForeground
         ),
       },
     });
@@ -187,6 +230,33 @@ WHERE column1 = 'value';`;
       attributes: true,
       attributeFilter: ["class", "style"],
     });
+  }
+
+  /**
+   * Let Monaco start its web worker from the copy of the code in the page.
+   * By default the worker loads the file itself, but VS Code doesn't answer
+   * requests from a worker in a webview. They fail after 30 seconds, and
+   * nothing that needs the worker works, such as marking invisible characters.
+   */
+  provideMonacoWorker() {
+    let workerUrl = "";
+    window.MonacoEnvironment = {
+      // Monaco stops an idle worker and asks for a new one when it needs it.
+      getWorker(_moduleId, label) {
+        if (!workerUrl) {
+          const data = document.getElementById("monaco-worker-code");
+          const code = data && JSON.parse(data.textContent);
+          if (!code) {
+            // Monaco catches this and does the worker's tasks in the page.
+            throw new Error("The page has no code for Monaco's web worker");
+          }
+          workerUrl = URL.createObjectURL(
+            new Blob([code], { type: "text/javascript" })
+          );
+        }
+        return new Worker(workerUrl, { name: label });
+      },
+    };
   }
 
   async waitForRequire(maxWaitMs = 5000) {
@@ -266,6 +336,8 @@ WHERE column1 = 'value';`;
         },
       });
 
+      this.provideMonacoWorker();
+
       if (window.debug) {
         window.debug.info("Monaco", "Loading Monaco editor main module...");
       }
@@ -291,8 +363,17 @@ WHERE column1 = 'value';`;
             wordWrap: "on",
             fontSize: 14,
             lineNumbers: "on",
+            // VS Code lets no webview open a window, so a link would do nothing.
+            links: false,
+            // Monaco places its pop-ups by the size of the whole page, but the
+            // panel cuts off what sticks out of it. Fixed ones are not cut off.
+            fixedOverflowWidgets: true,
+            // Monaco puts a box around characters that are invisible or look like
+            // others, because they break a query. In quotes, they are just text.
+            unicodeHighlight: { includeStrings: false },
             readOnly: false,
           });
+          this.adaptMonacoToPage();
           this.registerSQLCompletions();
           this.registerSQLSnippets();
           this.registerDynamicCompletions();
@@ -379,6 +460,41 @@ WHERE column1 = 'value';`;
         );
       }
       throw new Error("Monaco Editor require function not available");
+    }
+  }
+
+  /** Change what Monaco does by default where it doesn't fit this page. */
+  adaptMonacoToPage() {
+    const { editor, languages, KeyCode, KeyMod } = window.monaco;
+
+    // The page runs the query for these keys (see events.js). For two of them,
+    // Monaco would also add an empty line. Let it only close its suggestions.
+    const { CtrlCmd, WinCtrl, Shift } = KeyMod;
+    for (const keys of [CtrlCmd, WinCtrl, CtrlCmd | Shift, WinCtrl | Shift]) {
+      editor.addKeybindingRule({
+        keybinding: keys | KeyCode.Enter,
+        command: "hideSuggestWidget",
+        when: "editorTextFocus",
+      });
+    }
+
+    // In SQLite, a name can contain "$". Monaco would end the word there and
+    // write a suggestion for "a$" behind these letters instead of over them.
+    // This is Monaco's own pattern for a word, with "$" allowed.
+    languages.setLanguageConfiguration("sql", {
+      wordPattern: /(-?\d*\.\d\w*)|([^\s`~!@#%^&*()\-=+[{\]}\\|;:'",.<>/?]+)/g,
+    });
+
+    // Above a text with over 1000 marked characters, Monaco shows a button that
+    // stops the marking. It would only change a setting that nothing reads.
+    for (const kind of ["Ambiguous", "Invisible"]) {
+      editor.registerCommand(
+        `editor.action.unicodeHighlight.disableHighlightingOf${kind}Characters`,
+        () => {
+          const option = `${kind.toLowerCase()}Characters`;
+          this.editor.updateOptions({ unicodeHighlight: { [option]: false } });
+        }
+      );
     }
   }
 
@@ -517,8 +633,10 @@ WHERE column1 = 'value';`;
           endColumn: position.column,
         });
         // Table name completions after FROM, JOIN, INTO, UPDATE, etc.
+        // The first letters of the name can be there already. A keyword follows
+        // after DESC, ALTER, and an UPDATE as in "DO UPDATE SET" or "AFTER UPDATE ON".
         const tableTriggers =
-          /\b(FROM|JOIN|INTO|UPDATE|TABLE|DESC|DESCRIBE|TRUNCATE|ALTER|REFERENCES)\s+$/i;
+          /\b(FROM|JOIN|INTO|(?<!\b(DO|ON|OF|AFTER|BEFORE)\s+)UPDATE|TABLE|DESCRIBE|TRUNCATE|REFERENCES)\s+[\w$\u0080-\uffff]*$/i;
         if (tableTriggers.test(textUntilPosition)) {
           const tables = Array.isArray(window._sqlAllTables)
             ? window._sqlAllTables
@@ -576,25 +694,6 @@ WHERE column1 = 'value';`;
     }
   }
 
-  // When query is executed, show results in modal
-  executeQuery() {
-    if (!this.editor) {
-      return;
-    }
-    const query = this.editor.getValue();
-    if (!query.trim()) {
-      return;
-    }
-    if (window.executeQuery) {
-      // Instead of dispatching event, call VS Code API or backend as before
-      window.executeQuery(query);
-    } else {
-      // Fallback: dispatch event, but modal will be used for results
-      const event = new CustomEvent("executeQuery", { detail: { query } });
-      document.dispatchEvent(event);
-    }
-  }
-
   getValue() {
     return this.editor ? this.editor.getValue() : "";
   }
@@ -609,55 +708,14 @@ WHERE column1 = 'value';`;
 // Export for use in other modules
 window.QueryEditor = QueryEditor;
 
-// Add global executeQuery function for backward compatibility
-window.executeQuery = function (query) {
-  if (window.queryEditor && window.queryEditor.executeQuery) {
-    // If we have a custom query, set it first
-    if (query && typeof query === "string") {
-      window.queryEditor.setValue(query);
-    }
-    window.queryEditor.executeQuery();
-  } else {
-    // Fallback to the original handleExecuteQuery
-    if (typeof handleExecuteQuery === "function") {
-      handleExecuteQuery();
-    }
-  }
-};
-
 // Function to connect existing query buttons to the enhanced editor
+// (events.js runs the query for the Execute button and for Ctrl+Enter)
 function connectQueryButtons() {
   if (window.debug) {
     window.debug.debug(
       "QueryEditor",
       "Connecting query buttons to enhanced editor..."
     );
-  }
-
-  // Execute button
-  const executeBtn = document.getElementById("execute-query");
-  if (executeBtn) {
-    executeBtn.addEventListener("click", () => {
-      if (window.debug) {
-        window.debug.debug("QueryEditor", "Execute button clicked");
-      }
-      if (window.queryEditor && window.queryEditor.executeQuery) {
-        window.queryEditor.executeQuery();
-      } else {
-        if (window.debug) {
-          window.debug.warn(
-            "QueryEditor",
-            "Enhanced query editor not available, using fallback"
-          );
-        }
-        if (typeof handleExecuteQuery === "function") {
-          handleExecuteQuery();
-        }
-      }
-    });
-    if (window.debug) {
-      window.debug.debug("QueryEditor", "Execute button connected");
-    }
   }
 
   // Clear button
