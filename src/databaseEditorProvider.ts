@@ -283,10 +283,12 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                             // errors are already surfaced via handleDatabaseInfoRequest
                         })
                         .finally(() => {
-                            void this.postWebviewMessage(webviewPanel.webview, {
-                                type: 'databaseReloaded',
-                                databasePath: document.uri.fsPath
-                            });
+                            if (!this.closedPanels.has(webviewPanel)) {
+                                void this.postWebviewMessage(webviewPanel.webview, {
+                                    type: 'databaseReloaded',
+                                    databasePath: document.uri.fsPath
+                                });
+                            }
                             // The page of this editor asks for its rows itself.
                             void this.refreshEditors(databasePath, webviewPanel);
                         });
