@@ -370,16 +370,13 @@ suite('Atomic selection deletion', function () {
         assert.deepStrictEqual(fs.readFileSync(databasePath), before);
     });
 
-    test('restores in-memory and on-disk state after a failed persistence operation', async function () {
-        if (process.getuid?.() === 0) {
-            this.skip(); // Nothing is write-protected for root.
-        }
+    test('restores in-memory and on-disk state after a failed persistence operation', async () => {
         await open('CREATE TABLE records(id INTEGER PRIMARY KEY); INSERT INTO records VALUES (1),(2),(3);');
         const before = fs.readFileSync(databasePath);
         const rows = await identities();
         await service.executeQuery('INSERT INTO records VALUES (4)');
-        fs.chmodSync(databasePath, 0o444);
-        await assert.rejects(service.deleteRows('records', rows), /Failed to save changes/);
+        (service as any).saveChangesToFile = async () => { throw new Error('disk full'); };
+        await assert.rejects(service.deleteRows('records', rows), /disk full/);
         assert.deepStrictEqual((await service.getTableData('records')).values, [[1], [2], [3], [4]]);
         assert.deepStrictEqual(fs.readFileSync(databasePath), before);
     });

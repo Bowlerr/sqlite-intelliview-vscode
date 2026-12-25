@@ -182,6 +182,19 @@ suite('Database files', () => {
         assert.notStrictEqual(readDatabaseFileState(databasePath), state);
     });
 
+    test('a change right after another one is noticed on screen, even if it leaves the times as they are', () => {
+        fs.writeFileSync(databasePath, 'encrypted content');
+        const { mtimeNs, ctimeNs } = fs.statSync(databasePath, { bigint: true });
+        const restore = replaceFunction('fstatSync', fstatSync => (...parameters: any[]) => Object.assign((fstatSync as any)(...parameters), { mtimeNs, ctimeNs }));
+        try {
+            const state = readDatabaseFileState(databasePath, true);
+            fs.writeFileSync(databasePath, 'another content!!');
+            assert.notStrictEqual(readDatabaseFileState(databasePath, true), state);
+        } finally {
+            restore();
+        }
+    });
+
     for (const [kind, header, isNoticed] of [
         ['a database in WAL mode', 'SQLite format 3\0\x10\0\x02\x02', true],
         ['an encrypted database', 'random characters', true],
@@ -220,7 +233,7 @@ function fileError(code: string): Error {
 }
 
 /** Puts another function in the place of one in Node's `fs`, and returns a way to undo that. */
-function replaceFunction(name: 'writeSync' | 'fsyncSync', create: (original: any) => (...parameters: any[]) => unknown): () => void {
+function replaceFunction(name: 'writeSync' | 'fsyncSync' | 'fstatSync', create: (original: any) => (...parameters: any[]) => unknown): () => void {
     const originalFs = require('fs') as any;
     const original = originalFs[name];
     originalFs[name] = create(original);
