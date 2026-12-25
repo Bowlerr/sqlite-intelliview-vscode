@@ -1633,6 +1633,20 @@ test('the extension keeps refused text until the page has got the refusal, also 
   assert.deepEqual(knownTexts(page), [[2, 'name', 'typed']]);
 });
 
+test('the extension also keeps an empty text that was refused in place of a BLOB', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('');
+  page.tables.first[1] = page.blob(65, 66);
+  await page.press('Enter');
+  page.extension.refuses = REFUSAL;
+  await page.answer();
+  await page.doubleClick(2);
+  page.type('typed');
+  assert.deepEqual(knownTexts(page), [[1, 'name', ''], [2, 'name', 'typed']]);
+});
+
 test('text that a page before this one has sent is reported when it is refused, but not once more when the editor is closed', async t => {
   const page = await openDatabase(t);
   page.extension.refuses = REFUSAL;

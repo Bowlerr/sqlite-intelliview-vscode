@@ -3345,8 +3345,9 @@ function getOpenCellEdit(cell) {
   }
   // Without an answer, the text must not replace anything.
   if (cell.hasAttribute("data-outdated")) edit.error = /** @type {any} */ (cell).__question.text;
-  const isOldText = !edit.error && content.dataset.originalIsNull !== "true" && edit.newValue === getCellOriginalText(content);
-  return isOldText ? null : edit;
+  // A BLOB, which another program can have put there meanwhile, has no original text.
+  const hasOldText = content.dataset.originalIsNull !== "true" && !content.hasAttribute("data-blob");
+  return !edit.error && hasOldText && edit.newValue === getCellOriginalText(content) ? null : edit;
 }
 
 /**
