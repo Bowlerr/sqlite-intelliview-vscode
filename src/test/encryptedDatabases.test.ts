@@ -1000,7 +1000,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             await pause.reached();
             const [{ dbService }] = editor.provider.openings.values();
             editor.send({ type: 'updateCellData', requestId: '2', ...ben, columnName: 'id', expectedValue: 2, newValue: '7' });
-            editor.send({ type: 'openCellsChanged', edits: [{ ...ben, columnName: 'name', expectedValue: 'Ben', newValue: 'Bob' }] });
+            editor.send({ type: 'openCellsChanged', edits: [{ ...ben, columnName: 'name', expectedValue: 'Ben', newValue: 'Bob' }], pendingRequests: ['2'] });
             return { ...editor, pause, dbService, rowIdentities };
         }
         const NUMBERED_NAME = `id || ' ' || name`;
@@ -1137,7 +1137,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         const typeName = (editor: any, name: string) => editor.send({
             type: 'openCellsChanged', edits: [{
                 tableName: 'people', rowIdentity: editor.received('tableData')[0].rowIdentities[0], columnName: 'name', newValue: name, key: KEY
-            }]
+            }], pendingRequests: []
         });
 
         test('saves the text of an open cell when VS Code is closing', async () => {

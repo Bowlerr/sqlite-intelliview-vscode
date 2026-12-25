@@ -334,13 +334,13 @@ suite('Several editors of one database', function () {
         change("CREATE TABLE tasks(id INTEGER PRIMARY KEY, title, status); INSERT INTO tasks VALUES (1,'Write report','todo')");
         const editor = await open(file(), 'tasks');
         const rows = await editor.showTable('tasks'), edit = editOfFirst(rows, 'Send report', 'title');
-        editor.send({ type: 'openCellsChanged', edits: [editOfFirst(rows, 'done', 'status')] });
+        editor.send({ type: 'openCellsChanged', edits: [editOfFirst(rows, 'done', 'status')], pendingRequests: [] });
         change("UPDATE tasks SET title = 'Write the report'");
         editor.send(edit);
         const { rowIdentity, row, currentValue } = await editor.answer('cellUpdateError');
         editor.send({ ...edit, rowIdentity, expectedRow: row, expectedValue: currentValue });
         await editor.answer('cellUpdateSuccess');
-        editor.send({ type: 'openCellsChanged', edits: [editOfFirst(rows, 'done', 'status')] });
+        editor.send({ type: 'openCellsChanged', edits: [editOfFirst(rows, 'done', 'status')], pendingRequests: [] });
         editor.close();
         assert.deepStrictEqual((await (await open(file(), 'visits')).showTable('tasks')).data, [[1, 'Send report', 'done']]);
     });
@@ -422,6 +422,7 @@ suite('Several editors of one database', function () {
         Object.assign(vscode.window, { showErrorMessage: (message: string) => { reports.push(message); } });
         try {
             editor.send(editOfFirst(rows, 'mine'));
+            editor.send({ type: 'openCellsChanged', edits: [], pendingRequests: ['mine'] });
             await new Promise(resolve => setImmediate(resolve));
             editor.close();
             for (let tries = 0; !reports.length && tries < 500; tries++) {

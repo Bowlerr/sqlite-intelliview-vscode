@@ -71,6 +71,8 @@ export interface OpenCellEdit extends Omit<UpdateCellDataMessage, 'type' | 'requ
 export interface OpenCellsMessage {
     type: 'openCellsChanged';
     edits: OpenCellEdit[];
+    /** The ids of the requests to save that the page has no answer to yet. One of them can already be refused. */
+    pendingRequests: string[];
 }
 
 export interface DeleteRowMessage {
@@ -378,7 +380,7 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 isRecord(edit) &&
                 isOptionalString(edit.error) &&
                 isWebviewToExtensionMessage({ ...edit, type: 'updateCellData', requestId: '' })
-            );
+            ) && Array.isArray(value.pendingRequests) && value.pendingRequests.every(isString);
         case 'deleteRow':
             return isString(value.tableName) && hasDefinedProperty(value, 'rowId') && isOptionalString(value.key);
         case 'deleteRows':

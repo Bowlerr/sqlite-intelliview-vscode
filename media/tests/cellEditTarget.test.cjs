@@ -87,6 +87,13 @@ async function openDatabase(t, moreTables = {}) {
     askedForRows: null,
     /** A big database takes a while to save. Until then, everything the page sends has to wait. */
     waiting: null,
+    /** What it has sent to the page, if that takes a moment to arrive. */
+    onItsWay: null,
+    arrive() {
+      const messages = extension.onItsWay;
+      extension.onItsWay = null;
+      messages.forEach(send);
+    },
     /** Answer only the waiting messages of one type. */
     answer(type) {
       const isThis = answer => answer.message.type === type, answers = extension.waiting.filter(isThis);
@@ -99,7 +106,7 @@ async function openDatabase(t, moreTables = {}) {
       extension.waiting = null;
     },
   };
-  const send = message => win.handleExtensionMessage({ data: message });
+  const send = message => extension.onItsWay ? extension.onItsWay.push(message) : win.handleExtensionMessage({ data: message });
   const columns = ['id', 'name', 'title'];
   const rowOf = (tableName, id) => [['id', id], ['name', tables[tableName][id]], ['title', extension.titles[`${tableName} ${id}`] ?? null]];
 
@@ -126,9 +133,9 @@ async function openDatabase(t, moreTables = {}) {
       rowIdentities: ids.map(value => ({ revision: extension.revision, kind: 'primaryKey', parts: [{ column: 'id', value }] })),
       page: number, pageSize, totalRows: all.length, totalRowsKnown: true, editable: true, deletable: true, preserveEditing });
   };
-  /** The page hears of it a moment later. So until it reports its open cells again, the extension keeps the text by itself. */
+  /** The page hears of it a moment later. So as long as it waits for the answer, the extension keeps the text by itself. */
   const refuseEdit = ({ tableName, requestId, rowIdentity, columnName, newValue }, message, details) => {
-    extension.openCells = [...extension.openCells, { tableName, rowIdentity, columnName, newValue, error: message }];
+    extension.openCells = [...extension.openCells, { requestId, tableName, rowIdentity, columnName, newValue, error: message }];
     send({ type: 'cellUpdateError', success: false, tableName, requestId, message, ...details });
   };
   const save = edit => {
@@ -176,7 +183,10 @@ async function openDatabase(t, moreTables = {}) {
           load(message.tableName, message.preserveEditing, message.page);
         }
         if (message.type === 'requestDatabaseInfo') extension.askedForTables.push(message.pageLoaded);
-        if (message.type === 'openCellsChanged') extension.openCells = message.edits;
+        if (message.type === 'openCellsChanged') {
+          const refused = extension.openCells.filter(({ requestId }) => message.pendingRequests.includes(requestId));
+          extension.openCells = [...message.edits, ...refused];
+        }
         if (message.type === 'updateCellData') save(message);
       };
       if (extension.waiting) extension.waiting.push(Object.assign(answer, { message }));
@@ -1601,6 +1611,26 @@ test('the extension does not count a cell as open while it is being saved, or it
   await page.press('Enter');
   page.extension.answer('openCellsChanged');
   assert.deepEqual(knownTexts(page), []);
+});
+
+test('the extension keeps refused text until the page has got the refusal, also if other text is typed before that', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  page.extension.refuses = REFUSAL;
+  await page.doubleClick(1);
+  page.type('refused');
+  page.extension.onItsWay = [];
+  await page.press('Enter');
+  assert.deepEqual(knownTexts(page), [[1, 'name', 'refused']]);
+  await page.doubleClick(2);
+  page.type('typed');
+  assert.deepEqual(knownTexts(page), [[2, 'name', 'typed'], [1, 'name', 'refused']]);
+
+  page.extension.arrive();
+  assert.deepEqual(knownTexts(page), [[1, 'name', 'refused'], [2, 'name', 'typed']]);
+  page.click(1);
+  await page.press('Escape');
+  assert.deepEqual(knownTexts(page), [[2, 'name', 'typed']]);
 });
 
 test('text that a page before this one has sent is reported when it is refused, but not once more when the editor is closed', async t => {

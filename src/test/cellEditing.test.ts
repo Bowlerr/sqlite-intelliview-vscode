@@ -525,16 +525,17 @@ suite('Stable cell editing', function () {
         const edit = { tableName: 'records', rowIdentity, columnName: 'name', expectedValue: 'short' };
         const key = { ...edit, columnName: 'id', expectedValue: 1 };
         const nextEvent = () => new Promise(resolve => setImmediate(resolve)); // VS Code reports one thing at a time
+        const report = (edits: unknown[], pendingRequests: string[] = []) => receive({ type: 'openCellsChanged', edits, pendingRequests });
         const editor = {
             provider, receive, rowIdentity: rowIdentity!,
             /** Resolves when everything is done that was asked for. */
             finish: () => Promise.all(running),
-            type: (newValue: string, details = {}) => receive({ type: 'openCellsChanged', edits: [{ ...edit, newValue, ...details }] }),
-            typeKeyAndName: (newKey: string, name: string) => receive({ type: 'openCellsChanged', edits: [{ ...key, newValue: newKey }, { ...edit, newValue: name }] }),
-            cancel: () => receive({ type: 'openCellsChanged', edits: [] }),
+            type: (newValue: string, details = {}, pendingRequests?: string[]) => report([{ ...edit, newValue, ...details }], pendingRequests),
+            typeKeyAndName: (newKey: string, name: string) => report([{ ...key, newValue: newKey }, { ...edit, newValue: name }]),
+            cancel: () => report([]),
             async save(newValue: string, details = {}) {
                 receive({ type: 'updateCellData', requestId: 'edit', ...edit, ...details, newValue });
-                editor.cancel(); // the page does not count it as open any more
+                report([], ['edit']); // the page does not count it as open any more
                 await nextEvent();
             },
             saveKey: (newValue: string) => editor.save(newValue, key),
@@ -595,6 +596,17 @@ suite('Stable cell editing', function () {
             'text that has just been refused is reported, even if the page does not know of that yet': {
                 act: async ({ save, finish }) => { await save('typed', { expectedValue: 'older' }); await finish(); },
                 says: [notSaved('This cell was changed to "short" meanwhile. Nothing was saved.')]
+            },
+            'text that has just been refused is reported, and other text that was typed before the page knew of that is saved': {
+                act: async ({ saveKey, finish, type }) => { await saveKey('no number'); await finish(); type('typed', {}, ['edit']); },
+                name: 'typed', says: [notSaved('datatype mismatch')]
+            },
+            'refused text is reported once if its cell is open again': {
+                act: async ({ save, finish, type }) => { await save('much too long for this table'); await finish(); type('much too long for this table'); },
+                says: [notSaved('CHECK constraint failed: length(name)<20')]
+            },
+            'refused text that was cancelled then is not reported': {
+                act: async ({ save, finish, cancel }) => { await save('much too long for this table'); await finish(); cancel(); }
             },
             'text is not saved in another row that has taken the place of the old one, and is reported': {
                 act: ({ type }) => type('typed', { expectedRow: [['id', 5], ['name', 'short']] }),
@@ -863,16 +875,20 @@ suite('Stable cell editing', function () {
         }
     });
 
-    test('accepts the texts of open cells only together with their cells', () => {
+    test('accepts the texts of open cells only together with their cells and the requests that the page waits for', () => {
         const edit = { tableName: 'records', rowIdentity: { kind: 'rowid', parts: [{ column: 'rowid', value: 1 }] }, columnName: 'name', newValue: 'typed' };
-        assert.ok(isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [] }));
-        assert.ok(isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [edit, { ...edit, error: 'Invalid escape' }] }));
-        assert.ok(isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [{ ...edit, expectedRow: [['name', null], ['photo', new Uint8Array(2)]] }] }));
+        const message = { type: 'openCellsChanged', edits: [], pendingRequests: [] };
+        assert.ok(isWebviewToExtensionMessage(message));
+        assert.ok(isWebviewToExtensionMessage({ ...message, edits: [edit, { ...edit, error: 'Invalid escape' }], pendingRequests: ['edit 1', 'edit 2'] }));
+        assert.ok(isWebviewToExtensionMessage({ ...message, edits: [{ ...edit, expectedRow: [['name', null], ['photo', new Uint8Array(2)]] }] }));
         const invalidRows = [{}, ['name'], [['name']], [[1, 'one']], [['name', {}]]].map(expectedRow => ({ ...edit, expectedRow }));
         for (const invalid of [null, 'typed', { ...edit, rowIdentity: undefined }, { ...edit, tableName: 1 }, { ...edit, error: 1 }, ...invalidRows]) {
-            assert.ok(!isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [edit, invalid] }), JSON.stringify(invalid));
+            assert.ok(!isWebviewToExtensionMessage({ ...message, edits: [edit, invalid] }), JSON.stringify(invalid));
         }
-        assert.ok(!isWebviewToExtensionMessage({ type: 'openCellsChanged' }));
+        assert.ok(!isWebviewToExtensionMessage({ ...message, edits: undefined }));
+        for (const pendingRequests of [undefined, 'edit 1', ['edit 1', 2]]) {
+            assert.ok(!isWebviewToExtensionMessage({ ...message, pendingRequests }), JSON.stringify(pendingRequests));
+        }
     });
 
     test('restores deleted rows in memory and on disk when persistence fails', async () => {

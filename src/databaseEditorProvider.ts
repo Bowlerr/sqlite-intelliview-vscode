@@ -53,8 +53,11 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     private webviewPanels: Map<string, Set<vscode.WebviewPanel>> = new Map();
     /** Documents that are not the file itself, such as the older side of a diff, by their getDatabasePath */
     private otherVersions: Map<string, vscode.Uri> = new Map();
-    /** What is typed in the open cells of an editor and not saved yet. Once the editor closes, its page can't send it any more. */
-    private openCells: Map<vscode.WebviewPanel, { databasePath: string; edits: OpenCellEdit[] }> = new Map();
+    /**
+     * What is typed in the open cells of an editor and not saved yet. Once the editor closes, its page can't send it any more.
+     * Text that was just refused has the id of its request, until the page knows that.
+     */
+    private openCells: Map<vscode.WebviewPanel, { databasePath: string; edits: Array<OpenCellEdit & { requestId?: string }> }> = new Map();
     /** cache full pages keyed by `${db}:${table}:${page}:${pageSize}` → QueryResult.values */
     private lastPageCache = new Map<string, any[][]>();
     /** cache row counts keyed by `${db}:${table}` → COUNT(*) */
@@ -296,9 +299,12 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 case 'getTableData':
                     this.handleTableDataRequest(webviewPanel, databasePath, e.tableName, e.key, e.page, e.pageSize, true, undefined, e.preserveEditing);
                     return;
-                case 'openCellsChanged':
-                    this.openCells.set(webviewPanel, { databasePath, edits: e.edits });
+                case 'openCellsChanged': {
+                    // The page can have sent this before it got a refusal. Then it still waits for that request.
+                    const refused = this.openCells.get(webviewPanel)?.edits.filter(({ requestId }) => requestId && e.pendingRequests.includes(requestId)) ?? [];
+                    this.openCells.set(webviewPanel, { databasePath, edits: [...e.edits, ...refused] });
                     return;
+                }
                 case 'updateCellData':
                     this.handleCellUpdateRequest(webviewPanel, databasePath, e.tableName, e.requestId, e.rowIdentity, e.columnName, e.newValue, e.key, e.expectedValue, e.expectedRow);
                     return;
@@ -949,7 +955,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 const message = error instanceof Error ? error.message : String(error);
                 // The page reports this text as open again, but the editor can be closed before that.
                 const edits = this.openCells.get(webviewPanel)?.edits ?? [];
-                this.openCells.set(webviewPanel, { databasePath, edits: [...edits, { tableName, rowIdentity, columnName, newValue, error: message }] });
+                this.openCells.set(webviewPanel, { databasePath, edits: [...edits, { requestId, tableName, rowIdentity, columnName, newValue, error: message }] });
                 this.postWebviewMessage(webviewPanel.webview, {
                     type: 'cellUpdateError',
                     success: false,

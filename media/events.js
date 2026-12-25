@@ -3294,7 +3294,8 @@ let openCellsAreKnown = false;
 
 /**
  * The page saves a cell when it is left, but not once its editor is closed. So the extension
- * always knows what is typed in the open cells, and saves it then. This leaves out those that are being saved.
+ * always knows what is typed in the open cells, and saves it then. This leaves out those that are being saved,
+ * and names their requests instead. If the extension has refused one of them just now, it keeps that text.
  */
 function reportOpenCells() {
   tablesLeftWithOpenCell.forEach((table, name) => {
@@ -3304,7 +3305,8 @@ function reportOpenCells() {
   const edits = places
     .flatMap(place => Array.from(place.querySelectorAll('.data-cell.editing[data-edit-dirty="true"]:not(.saving)'), getOpenCellEdit))
     .filter(Boolean);
-  if (edits.length || openCellsAreKnown) window.vscode?.postMessage({ type: "openCellsChanged", edits });
+  const pendingRequests = Array.from(window.__pendingCellEdits?.keys() ?? []);
+  if (edits.length || openCellsAreKnown) window.vscode?.postMessage({ type: "openCellsChanged", edits, pendingRequests });
   openCellsAreKnown = edits.length > 0;
 }
 
