@@ -5,7 +5,7 @@ import { randomUUID } from 'crypto';
 import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readSavedFileState } from './databaseFileState';
 import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages, throwIfReplaced } from './databaseLock';
 import { replaceFile } from './replaceFile';
-import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing, ProgramEndedError, quoteText } from './sqlcipher';
+import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing, ProgramEndedError } from './sqlcipher';
 import { hasWalFiles, checkpointWalWithRetry, getWalFilePaths, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
 import { normalizePageSize, normalizeTablePage, readRowLimitSettings, RowLimitReader } from './rowLimits';
 import { isSerializedIntegerIdentityValue, SerializedIntegerIdentityValue } from './integerIdentity';
@@ -211,16 +211,8 @@ export function announceEdit(databasePath: string, edit: Promise<unknown>): void
 /** Counts the readings of files and the edits, to tell which came first. */
 let revisions = 0;
 
-/** What has happened to a file here. A page can still show rows from before that, even if the database was closed and opened again. */
-interface FileHistory {
-    /** All edits and deletions */
-    changes: OwnChange[];
-    /** Tables whose rows were only found by a number that SQLite can give to another row, whenever that was */
-    numberedTables: Set<string>;
-}
-
-/** By path */
-const histories = new Map<string, FileHistory>();
+/** What was done to each file here, by path. A page can still show rows from before that, even if the database was closed and opened again. */
+const histories = new Map<string, OwnChange[]>();
 
 /** Nobody needs to know what has happened to a file once no page shows it any more. The edits of the last page come first. */
 export async function forgetHistory(databasePath: string): Promise<void> {
@@ -248,7 +240,7 @@ export class DatabaseService {
     private unsavedEdit: Promise<unknown> | undefined;
     /** The only table that it has changed, or nothing if a trigger or a foreign key may have changed others too. */
     private unsavedTable: string | undefined;
-    private history!: FileHistory;
+    private history!: OwnChange[];
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
     /** @param readOnlyReason Why nothing can be edited or deleted, if that is so for the whole database. */
@@ -722,7 +714,7 @@ export class DatabaseService {
             this.currentEncryptionKey = encryptionKey || null;
             this.encryptedFileSettings = encryptedFileSettings;
             this.revision = ++revisions;
-            this.history = histories.get(databasePath) ?? { changes: [], numberedTables: new Set() };
+            this.history = histories.get(databasePath) ?? [];
             histories.set(databasePath, this.history);
             
             // Test the database by running a simple query
@@ -978,7 +970,8 @@ export class DatabaseService {
                 definition: {
                     kind: 'primaryKey',
                     columns: primaryKeyColumns.map(column => column.name),
-                    isNumbered: primaryKeyIsRowidAlias && (this.history.numberedTables.has(tableName) || !this.usesNumbersOnce(tableName, primaryKeyColumns[0].name))
+                    // Also with AUTOINCREMENT: the numbers begin again if a program makes the table anew, for example to fill it with test data.
+                    isNumbered: primaryKeyIsRowidAlias
                 },
                 deleteError
             };
@@ -1009,16 +1002,6 @@ export class DatabaseService {
             },
             deleteError
         };
-    }
-
-    /**
-     * With AUTOINCREMENT, SQLite remembers the highest number that it has given to a row of the table, and new rows get higher ones.
-     * But it does not remember one that an UPDATE has set.
-     */
-    private usesNumbersOnce(tableName: string, keyColumn: string): boolean {
-        const highest = `SELECT ifnull(max(${this.quoteIdentifier(keyColumn)}), 0) FROM ${this.quoteIdentifier(tableName)}`;
-        return this.readNumber(`SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_sequence'`) > 0 &&
-            this.readNumber(`SELECT count(*) FROM sqlite_sequence WHERE name = ${quoteText(tableName)} AND seq >= (${highest})`) > 0;
     }
 
     private async getTableDataWithIdentities(tableName: string, limit: number, offset: number): Promise<EditableTableData> {
@@ -1060,10 +1043,6 @@ export class DatabaseService {
 
         if (hiddenIdentity) {
             columns = columns.slice(1);
-        }
-
-        if (definition?.isNumbered && rawRows.length > 0) {
-            this.history.numberedTables.add(tableName);
         }
 
         const values = rawRows;
@@ -1159,7 +1138,7 @@ export class DatabaseService {
 
     /** What the page gets now is newer than all changes until then. */
     private get currentRevision(): number {
-        return Math.max(this.revision, this.history.changes.at(-1)?.revision ?? 0);
+        return Math.max(this.revision, this.history.at(-1)?.revision ?? 0);
     }
 
     /**
@@ -1170,7 +1149,7 @@ export class DatabaseService {
     private followRow(tableName: string, identity: RowIdentity, shownRow: Map<string, unknown>, page?: object): { identity: RowIdentity; unseen: Set<string> } {
         const unseen = new Set<string>();
         let row: string | undefined = nameRow(tableName, identity);
-        for (const change of this.history.changes.filter(({ revision }) => revision > identity.revision!)) {
+        for (const change of this.history.filter(({ revision }) => revision > identity.revision!)) {
             if (change.row === row) {
                 row = change.newRow;
                 for (const [column, [before, after]] of change.values) {
@@ -1266,7 +1245,7 @@ export class DatabaseService {
         // get rows in between.
         const saved = unconfirmed.splice(0).find(edit => this.isSaved(edit, tableName, identity));
         if (saved) {
-            this.history.changes.push(saved.change);
+            this.history.push(saved.change);
             return saved.result;
         }
         const before = this.readShownRow(tableName, identity);
@@ -1357,13 +1336,9 @@ export class DatabaseService {
             committed = true;
 
             const databaseStateAfterUpdate = this.exportDatabaseState();
-            if (definition.columns.includes(columnName)) {
-                // Even with AUTOINCREMENT, SQLite can give a number that comes from an edit to another row.
-                this.history.numberedTables.add(tableName);
-            }
             await this.saveChangesToFile(databaseStateAfterUpdate);
             persistenceComplete = true;
-            this.history.changes.push(edited.change);
+            this.history.push(edited.change);
             return edited.result;
         } catch (error) {
             if (edited && error instanceof FileChangedError && error.mayBeSaved) {
@@ -1592,7 +1567,7 @@ export class DatabaseService {
                 }
                 throw error;
             }
-            identities.forEach(identity => this.history.changes.push({ revision: ++revisions, row: nameRow(tableName, identity), values: new Map() }));
+            identities.forEach(identity => this.history.push({ revision: ++revisions, row: nameRow(tableName, identity), values: new Map() }));
             return parameters.length;
         });
     }

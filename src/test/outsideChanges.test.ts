@@ -472,52 +472,26 @@ suite('Changes by another program', function () {
         assert.strictEqual(await program.run('SELECT title, status FROM tasks WHERE id = 3'), 'Feed the cat|by me');
     });
 
-    test('a number that SQLite never gives to another row belongs to its row, whatever else changes', async () => {
-        const program = start();
-        const [createTasks, addTasks] = TASKS.replace('PRIMARY KEY', 'PRIMARY KEY AUTOINCREMENT').split(';');
-        await program.run(`${createTasks}; CREATE TABLE others(id INTEGER PRIMARY KEY, "autoincrement"); INSERT INTO others VALUES (1, 'one')`);
-        await service.openDatabase(databasePath);
-        assert.deepStrictEqual((await service.getTableData('tasks')).values, []); // SQLite has no last number for this table yet.
-        await program.run(addTasks);
-        await service.readOutsideChanges();
-        const { identity, row } = shownRow(await service.getTableData('tasks'), 2);
-        const other = shownRow(await service.getTableData('others'), 0);
-        await program.run("UPDATE others SET \"autoincrement\" = 'two'; UPDATE tasks SET title = 'Pay rent', done_at = 7 WHERE id = 3");
-        await assert.rejects(service.updateCellData('others', other.identity, 'id', '5', 1, other.row), { message: anotherRow('"autoincrement" is now "two"') });
-        await service.updateCellData('tasks', identity, 'status', 'by me', 'todo', row);
-        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|12:03|Pay rent|me|by me|7');
-
-        await program.run(replaceLastTask('Buy bread', 'me'));
-        await assert.rejects(service.updateCellData('tasks', identity, 'status', 'again', 'by me', row), OutdatedRowError);
-        assert.strictEqual(await program.run('SELECT id, title FROM tasks WHERE id > 2'), '4|Buy bread');
-
-        // If the table is made anew without that, a number means as little as in other tables.
-        await program.run(`DROP TABLE tasks; ${TASKS}; UPDATE tasks SET title = 'Buy bread' WHERE id = 3`);
-        await assert.rejects(service.updateCellData('tasks', identity, 'status', 'again', 'todo', row), { message: anotherRow('"title" is now "Buy bread"') });
-    });
-
-    for (const [who, renumberTask] of Object.entries({
-        'the user': async () => {
-            const shown = shownRow(await service.getTableData('tasks'), 2);
-            await service.updateCellData('tasks', shown.identity, 'id', '4', 3, shown.row);
-            return shown;
-        },
-        'another program': async (program: Program) => {
-            await program.run('UPDATE tasks SET id = 4 WHERE id = 3');
-            await service.readOutsideChanges();
-            return shownRow(await service.getTableData('tasks'), 2);
-        }
+    for (const [what, giveNumbersAgain] of Object.entries({
+        'makes the table anew': (createTasks: string) => `DROP TABLE tasks; ${createTasks}`,
+        'empties the table and lets its numbers begin again': () => "DELETE FROM tasks; DELETE FROM sqlite_sequence WHERE name = 'tasks'",
+        'sets the numbers itself': () => 'DELETE FROM tasks WHERE id < 3; UPDATE tasks SET id = 4'
     })) {
-        test(`but if ${who} has changed the number of a row, SQLite can give the new one to another row`, async () => {
+        test(`the same is true with AUTOINCREMENT, for example if another program ${what}`, async () => {
             const program = start();
-            await program.run(TASKS.replace('PRIMARY KEY', 'PRIMARY KEY AUTOINCREMENT'));
+            const [createTasks, addTasks] = TASKS.replace('PRIMARY KEY', 'PRIMARY KEY AUTOINCREMENT').split(';');
+            await program.run(`${createTasks}; ${addTasks}`);
             await service.openDatabase(databasePath);
-            const { identity, row } = await renumberTask(program);
-            service.closeDatabase();
-            await service.openDatabase(databasePath);
-            await program.run("DELETE FROM tasks WHERE id = 4; INSERT INTO tasks(title, status) VALUES ('Pay rent', 'todo')");
-            await assert.rejects(service.updateCellData('tasks', identity, 'status', 'by me', 'todo', row), { message: anotherRow('"title" is now "Pay rent"') });
-            assert.strictEqual(await program.run('SELECT id, title, status FROM tasks WHERE id > 2'), '4|Pay rent|todo');
+            const { identity, row } = shownRow(await service.getTableData('tasks'), 2);
+            await program.run(`${giveNumbersAgain(createTasks)};
+                INSERT INTO tasks(id, title, status) VALUES (1, 'Buy bread', 'todo'), (2, 'Feed the cat', 'todo'), (3, 'Pay rent', 'todo')`);
+            let refusal: OutdatedCellError | undefined;
+            await assert.rejects(service.updateCellData('tasks', identity, 'status', 'by me', 'todo', row), (error: OutdatedCellError) => {
+                refusal = error;
+                return error.message === anotherRow('"title" is now "Pay rent"');
+            });
+            await service.updateCellData('tasks', refusal!.identity, 'status', 'by me', 'todo', refusal!.row);
+            assert.strictEqual(await program.run('SELECT id, title, status FROM tasks WHERE id < 4'), '1|Buy bread|todo 2|Feed the cat|todo 3|Pay rent|by me');
         });
     }
 
