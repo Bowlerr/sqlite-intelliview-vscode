@@ -193,7 +193,7 @@ While focus is inside the IntelliView editor:
 | Symptom | Try this |
 | --- | --- |
 | Database locked or checkpoint fails | Close other apps holding the file, then run **Checkpoint WAL and Refresh**. |
-| An edit is refused because another program is using the file | Finish the open transaction in that program or close it, then save the edit again. |
+| An edit is refused because another program is using the file | Finish the open transaction in that program or close it, then save the edit again. If it was stopped and has left a `-wal` or `-journal` file, only SQLite can put that in order: install `sqlite3` if the message says so. |
 | Encrypted database will not open | Check that `sqlcipher -version` works, then reconnect with the correct key. |
 | WAL data appears stale | Confirm that checkpointing is enabled and the database is writable. Another active writer may prevent a complete checkpoint. |
 | Repeated external-change notifications | Keep monitoring enabled and increase `externalRefreshDebounceMs`, for example to `750` or `1000`. |

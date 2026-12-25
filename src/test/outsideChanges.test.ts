@@ -1057,6 +1057,68 @@ suite('Changes by another program', function () {
         });
     }
 
+    /** Lets the real sqlite3 run where no file can get larger than that. SQLite calls it an error of the disk. */
+    function limitFileSize(blocks: number): void {
+        const limited = path.join(folder, 'sqlite3');
+        fs.writeFileSync(limited, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${blocks}\nexec '${sqlite3.replace(/'/g, `'\\''`)}' "$@"\n`, { mode: 0o755 });
+        walUtils.getSqlite3CliInfo = async () => ({ command: limited, source: 'system' });
+    }
+
+    test('an error of the disk is reported as such, and edits work again once it is gone', async function () {
+        if (process.platform === 'win32') {
+            this.skip(); // The program is a shell script.
+        }
+        const program = start();
+        await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}`);
+        await service.openDatabase(databasePath);
+        const edit = () => service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        limitFileSize(0);
+        await assert.rejects(edit, /disk I\/O error/);
+        walUtils.getSqlite3CliInfo = getSqlite3CliInfo;
+        await edit();
+        assert.strictEqual(await program.run('SELECT * FROM people'), '1|edited 2|two 3|three');
+    });
+
+    test('a database in WAL mode can be edited on a drive where programs can not share memory', async function () {
+        if (process.platform === 'win32') {
+            this.skip(); // The program is a shell script.
+        }
+        const creator = start();
+        await creator.run("PRAGMA page_size=512; PRAGMA journal_mode=wal; CREATE TABLE people(id INTEGER PRIMARY KEY, name); INSERT INTO people VALUES (1,'one'),(2,'two')");
+        await creator.close();
+        await service.openDatabase(databasePath);
+        limitFileSize(16); // SQLite wants to share 32 KB.
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        assert.strictEqual(await start().run('SELECT * FROM people; PRAGMA integrity_check'), '1|edited 2|two ok');
+    });
+
+    for (const isInUse of [false, true]) {
+        test(`a write-protected database in WAL mode is reported as such${isInUse ? ', also while another program has it open' : ', and nothing is left beside it'}`, async function () {
+            const program = start();
+            await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}; PRAGMA wal_checkpoint(TRUNCATE)`);
+            await (isInUse ? program.run('INSERT INTO visits VALUES (1)') : program.close());
+            const files = fs.readdirSync(folder);
+            // So it is if it belongs to another user, for example to a program in a container.
+            fs.chmodSync(databasePath, 0o444);
+            try {
+                fs.accessSync(databasePath, fs.constants.W_OK);
+                this.skip(); // This user may write to every file.
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'EACCES') {
+                    throw error;
+                }
+            }
+            await service.openDatabase(databasePath);
+            await assert.rejects(service.updateCellData('people', person(1), 'name', 'edited', 'one'), {
+                message: "test.sqlite can't be changed. It is write-protected, or belongs to another user."
+            });
+            assert.deepStrictEqual(fs.readdirSync(folder), files);
+            fs.chmodSync(databasePath, 0o644);
+            // Otherwise a -shm file that nobody else may write to would stop the program that owns the database.
+            await start().run('INSERT INTO visits VALUES (2)');
+        });
+    }
+
     test("the user's own settings for sqlite3 have no effect on an edit", async () => {
         await start().run(PEOPLE);
         await service.openDatabase(databasePath);
@@ -1149,6 +1211,24 @@ suite('Changes by another program', function () {
                 });
                 await service.deleteRows('people', [person(4)]);
                 assert.strictEqual(await start().run('SELECT count(*) FROM people; SELECT count(*) FROM pages; PRAGMA integrity_check'), '3 80 ok');
+            });
+        }
+
+        for (const [left, statements] of [
+            ['changes in a -wal file', `PRAGMA journal_mode=wal; ${PEOPLE}; PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO visits VALUES (1)`],
+            ['only a -shm file', `PRAGMA journal_mode=wal; ${PEOPLE}; PRAGMA wal_checkpoint(TRUNCATE)`],
+            ['a -journal file', `${PEOPLE}; PRAGMA cache_size=1; BEGIN; UPDATE pages SET content = hex(zeroblob(1499))`]
+        ]) {
+            test(`if a killed program has left ${left}, the user is told what helps, and it does`, async () => {
+                const program = start();
+                await program.run(statements);
+                await program.kill();
+                await service.openDatabase(databasePath);
+                const edit = () => service.updateCellData('people', person(1), 'name', 'edited', 'one');
+                await assert.rejects(edit, /or was stopped.*install sqlite3/); // There is no program that the user could close.
+                Object.assign(walUtils, { getSqlite3CliInfo });
+                await edit();
+                assert.strictEqual(await start().run('SELECT * FROM people; SELECT DISTINCT length(content) FROM pages; PRAGMA integrity_check'), '1|edited 2|two 3|three 3000 ok');
             });
         }
 

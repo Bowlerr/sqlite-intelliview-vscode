@@ -95,6 +95,22 @@ suite('Database files', () => {
         assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
     });
 
+    test('a file gets its old content back if the quota turns out to be used up while it is flushed', () => {
+        fs.writeFileSync(databasePath, 'the old content');
+        // On some network drives writing seems to work, and only this tells that the new end of the file was lost. Node has no name for this error.
+        const errno = -os.constants.errno.EDQUOT, code = `Unknown system error ${errno}`;
+        const restore = replaceFunction('fsyncSync', () => () => {
+            fs.truncateSync(databasePath, 'the old content'.length);
+            throw Object.assign(new Error(code), { code, errno });
+        });
+        try {
+            assert.throws(() => replaceFile(Buffer.from('the new content, which is longer'), databasePath), /Unknown system error/);
+        } finally {
+            restore();
+        }
+        assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
+    });
+
     for (const [what, write, result] of [
         ['has changed it', () => fs.writeFileSync(databasePath, 'NEW old content'), 'NEW old content'],
         ['has made it longer', () => fs.appendFileSync(databasePath, ' and more'), 'new old content and more'],

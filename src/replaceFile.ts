@@ -85,8 +85,9 @@ function flush(file: number): void {
     try {
         fs.fsyncSync(file);
     } catch (error) {
-        // Some network drives can't do this at all. That is no reason to refuse a save.
-        if (['ENOSPC', 'EDQUOT', 'EIO'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+        const { code, errno } = error as NodeJS.ErrnoException;
+        // Some network drives can't do this at all. That is no reason to refuse a save, but a used-up quota is. Node only knows its number.
+        if (code === 'ENOSPC' || code === 'EIO' || errno === -os.constants.errno.EDQUOT) {
             throw error;
         }
     }

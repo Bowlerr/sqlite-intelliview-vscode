@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { readDatabaseFileState } from './databaseFileState';
 import { quoteText, runSql, startSql } from './sqlcipher';
@@ -16,6 +17,20 @@ export class FileChangedError extends Error {
 export function throwIfReplaced(databasePath: string, ino: number, mayBeSaved = false): void {
     if (fs.statSync(databasePath, { throwIfNoEntry: false })?.ino !== ino) {
         throw new FileChangedError(mayBeSaved);
+    }
+}
+
+/**
+ * SQLite also opens a file that it can only read. In WAL mode it then calls the reason an error of the disk, and leaves files beside
+ * the database that nobody else may write to. The program that owns the database could not go on.
+ */
+export function throwIfWriteProtected(databasePath: string): void {
+    try {
+        fs.accessSync(databasePath, fs.constants.W_OK);
+    } catch (error) {
+        if (['EACCES', 'EPERM', 'EROFS'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+            throw new Error(`${path.basename(databasePath)} can't be changed. It is write-protected, or belongs to another user.`);
+        }
     }
 }
 
@@ -46,7 +61,8 @@ export function canMeanNoLocks(error: unknown): boolean {
 export async function canLockFilesBeside(program: string, databasePath: string): Promise<boolean> {
     const probe = `${followLink(databasePath)}-lock-${randomUUID()}`;
     try {
-        await runSql(program, probe, ['BEGIN IMMEDIATE;']);
+        // Without a journal in a file, this only locks and writes nothing. A full or broken disk must not look like missing locks.
+        await runSql(program, probe, ['PRAGMA journal_mode = MEMORY;', 'BEGIN IMMEDIATE;']);
         return true;
     } catch (error) {
         return !canMeanNoLocks(asFileChangedError(error));

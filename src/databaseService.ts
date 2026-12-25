@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { randomUUID } from 'crypto';
 import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readSavedFileState } from './databaseFileState';
-import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages, throwIfReplaced } from './databaseLock';
+import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages, throwIfReplaced, throwIfWriteProtected } from './databaseLock';
 import { replaceFile } from './replaceFile';
 import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing, ProgramEndedError } from './sqlcipher';
 import { hasWalFiles, checkpointWalWithRetry, getWalFilePaths, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
@@ -448,6 +448,7 @@ export class DatabaseService {
             if (!this.db || !this.currentDatabasePath) {
                 throw new Error('Database not opened');
             }
+            throwIfWriteProtected(this.currentDatabasePath);
             // SQLCipher takes a while to read and write a file. So an encrypted database is only locked to
             // save it, unless another program has changed it again each time.
             this.lock = this.currentEncryptionKey && attempt < 3 ? undefined : await this.lockFile(this.currentDatabasePath, this.currentEncryptionKey);
@@ -462,6 +463,10 @@ export class DatabaseService {
         });
         const queued = this.enqueueEdit(() => editUnlessInUse().catch(async error => {
             const sqlite3 = canMeanNoLocks(error) && this.canLock && !this.currentEncryptionKey && await getSqlite3CliInfo();
+            if (sqlite3 === null && error instanceof FileChangedError) {
+                // Only SQLite can tell whether these files belong to a program that is still at work, and put them in order if not.
+                throw new Error('Another program is using this file, or was stopped and has left its -wal or -journal file. Close that program, or install sqlite3, and try again.');
+            }
             if (!sqlite3 || !this.currentDatabasePath || await canLockFilesBeside(sqlite3.command, this.currentDatabasePath)) {
                 throw error;
             }
@@ -506,6 +511,12 @@ export class DatabaseService {
         }
         const sqlite3 = this.canLock && await getSqlite3CliInfo();
         return sqlite3 ? lockDatabase(sqlite3.command, databasePath, null, forOverwriting).catch(error => {
+            // On some drives, programs can't share memory. In WAL mode they need it, unless one has the file for itself.
+            if (/disk I\/O error/.test(String(error)) && !forOverwriting) {
+                return lockDatabase(sqlite3.command, databasePath, null, true);
+            }
+            throw error;
+        }).catch(error => {
             if (!canDoWithoutLock(error)) {
                 throw error;
             }
