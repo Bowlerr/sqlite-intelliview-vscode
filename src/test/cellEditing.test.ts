@@ -823,6 +823,7 @@ suite('Stable cell editing', function () {
             }
         })) {
             test(`is saved in that row if the page has asked for the rows while a new key ${what}`, async () => {
+                (service as any).canLock = false; // With a lock, no other program could write meanwhile.
                 const saveChangesToFile = (service as any).saveChangesToFile.bind(service);
                 let reading!: Promise<EditableTableData>;
                 (service as any).saveChangesToFile = async (content: Uint8Array) => {

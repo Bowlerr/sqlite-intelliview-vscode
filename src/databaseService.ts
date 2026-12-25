@@ -1262,7 +1262,9 @@ export class DatabaseService {
 
         const shownRow = new Map(expectedRow), followed = this.followRow(tableName, identity, shownRow, page);
         identity = followed.identity;
-        const saved = unconfirmed.find(edit => this.isSaved(edit, tableName, identity));
+        // An attempt that is not in the file now was not saved. If the next one is, its own revision counts, because the page can
+        // get rows in between.
+        const saved = unconfirmed.splice(0).find(edit => this.isSaved(edit, tableName, identity));
         if (saved) {
             this.history.changes.push(saved.change);
             return saved.result;

@@ -691,24 +691,34 @@ suite('Changes by another program', function () {
         assert.deepStrictEqual([value, await program.run('SELECT * FROM people')], ['ABC', 'ABC|one']);
     });
 
-    test('rows that the page has asked for during a save lead to the edited row, even if the program ended before it could say that it was saved', async function () {
-        if (!canReplacePages(sqlite3)) {
-            this.skip();
+    test('rows that the page has asked for during a save lead to the edited row, even if nobody knows at first whether it was saved', async function () {
+        if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
+            this.skip(); // The other program is started by a shell.
         }
         const program = start();
         await program.run(PEOPLE);
         await service.openDatabase(databasePath);
-        let reading!: Promise<EditableTableData>;
-        beforeSaving(async () => { reading = service.getTableData('people'); });
-        databaseLock.replacePages = (...pages) => {
-            databaseLock.replacePages = replacePages;
-            return [...replacePages(...pages), 'COMMIT;', '.quit'];
+        const save = (service as any).saveChangesToFile.bind(service), readings: Promise<EditableTableData>[] = [];
+        (service as any).saveChangesToFile = (content: Uint8Array) => {
+            readings.push(service.getTableData('people'));
+            return save(content);
+        };
+        // The program ends without saving, and another one changes the file. The next time, it ends right after saving.
+        databaseLock.replacePages = () => {
+            databaseLock.replacePages = (...pages) => {
+                databaseLock.replacePages = replacePages;
+                return [...replacePages(...pages), 'COMMIT;', '.quit'];
+            };
+            return ['ROLLBACK;', `.shell '${sqlite3}' '${databasePath}' 'INSERT INTO visits VALUES (1)'`, '.quit'];
         };
         await service.updateCellData('people', person(1), 'id', '7', 1);
-        const people = await reading, { identity, row } = shownRow(people, 0);
-        assert.deepStrictEqual(people.values, SHOWN);
-        await service.updateCellData('people', identity, 'name', 'edited', 'one', row);
-        assert.strictEqual(await program.run('SELECT * FROM people'), '2|two 3|three 7|edited');
+        assert.strictEqual(readings.length, 2);
+        for (const [index, people] of (await Promise.all(readings)).entries()) {
+            assert.deepStrictEqual(people.values, SHOWN);
+            const { identity, row } = shownRow(people, 0);
+            await service.updateCellData('people', identity, 'name', `edit ${index}`, ['one', 'edit 0'][index], row);
+        }
+        assert.strictEqual(await program.run('SELECT * FROM people; SELECT count(*) FROM visits'), '2|two 3|three 7|edit 1 1');
     });
 
     test('what a trigger changes in the row after an edit is no reason to ask before the next one', async () => {
