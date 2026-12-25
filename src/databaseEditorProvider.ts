@@ -933,11 +933,11 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
     private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string, expectedValue?: unknown, expectedRow?: RowValues) {
         const knownKey = this.encryptionKeys.get(databasePath) || key;
+        // What the editors show. If the database has to be opened for this edit, the file is read again.
+        const revision = this.findConnection(databasePath)?.revision;
         let dbService: DatabaseService | undefined;
-        let revision: number | undefined;
         try {
             dbService = await this.getConnectionForEdits(databasePath, key);
-            revision = dbService.revision;
             const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue, expectedValue, expectedRow, webviewPanel);
 
             // Send success response
@@ -988,7 +988,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 });
             }
             // Nothing was saved, so the rows on screen are only out of date if the file was read again.
-            if (dbService?.revision === revision) {
+            if (!dbService || dbService.revision === revision) {
                 return;
             }
         }
@@ -1205,11 +1205,10 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
 
     private async handleDeleteRowsRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentities: RowIdentity[], key?: string, expectedRows?: unknown[][]) {
         const originatingSync = this.lastSync.get(webviewPanel);
+        const revision = this.findConnection(databasePath)?.revision;
         let dbService: DatabaseService | undefined;
-        let revision: number | undefined;
         try {
             dbService = await this.getConnectionForEdits(databasePath, key);
-            revision = dbService.revision;
             const changes = await dbService.deleteRows(tableName, rowIdentities, expectedRows);
             // The page of this editor asks for its rows itself.
             void this.refreshEditors(databasePath, webviewPanel);

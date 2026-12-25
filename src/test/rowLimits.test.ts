@@ -447,6 +447,7 @@ suite('Configurable row limits', function () {
         await service.executeQuery('CREATE TABLE log(id INTEGER PRIMARY KEY, entry TEXT)');
         await service.executeQuery('CREATE TRIGGER log_changes AFTER UPDATE ON records BEGIN INSERT INTO log(entry) VALUES (NEW.body); END');
         const { provider, panel, messages } = providerHarness();
+        provider.activeConnections.set(`${databasePath}:`, service);
         const open = async (table: string) => {
             await provider.handleTableDataRequest(panel, databasePath, table, undefined, 1, 10);
             await new Promise<void>(resolve => setImmediate(resolve));

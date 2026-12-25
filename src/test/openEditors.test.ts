@@ -400,6 +400,25 @@ suite('Several editors of one database', function () {
         assert.deepStrictEqual(names(await other.answer('tableData')), ['one', 'theirs']);
     });
 
+    for (const [what, request] of Object.entries<(rows: Message) => Message>({
+        'an edit': rows => editOfFirst(rows, '2', 'id'),
+        'a deletion': rows => ({ type: 'deleteRows', tableName: 'locked', requestId: 'delete', rowIdentities: rows.rowIdentities })
+    })) {
+        test(`${what} that is refused shows the rows of the others again if it was the first to open the file after that could not be read`, async () => {
+            change(`CREATE TABLE locked(id INTEGER PRIMARY KEY, name); INSERT INTO locked VALUES (1,'one'),(2,'two');
+                CREATE TRIGGER kept BEFORE DELETE ON locked BEGIN SELECT raise(ABORT, 'kept'); END`);
+            const [editor, other] = [await open(file(), 'locked'), await open(file())];
+            const rows = await editor.showTable('locked'), content = fs.readFileSync(databasePath);
+            fs.writeFileSync(databasePath, content.subarray(0, 10)); // another program has not written all of it yet
+            reportChange();
+            await other.answer('error');
+            fs.writeFileSync(databasePath, content);
+            editor.send(request(rows));
+            await editor.answer(what === 'an edit' ? 'cellUpdateError' : 'deleteRowsError');
+            assert.deepStrictEqual(names(await other.answer('tableData')), ['one', 'two']);
+        });
+    }
+
     test('editors that are closed while they are being refreshed leave no connection behind', async () => {
         const editors = [await open(file()), await open(file(), 'visits'), await open(file(), 'visits')];
         const connection = provider.findConnection(databasePath);
