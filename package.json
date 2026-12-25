@@ -214,7 +214,7 @@
             "off"
           ],
           "default": "full",
-          "markdownDescription": "WAL checkpoint mode used when opening databases with `-wal` files. `full` merges WAL contents and may block writers, `passive` is less intrusive, and `off` skips auto-checkpointing. If `walAutoCheckpoint` is `false`, this setting is ignored and auto-checkpointing remains off."
+          "markdownDescription": "WAL checkpoint mode used when opening databases with `-wal` files. `full` merges WAL contents and may block writers, `passive` is less intrusive, and `off` skips auto-checkpointing. Saving an edit always merges WAL contents. If `walAutoCheckpoint` is `false`, this setting is ignored and auto-checkpointing remains off."
         },
         "sqliteIntelliView.walMonitoring": {
           "type": "boolean",

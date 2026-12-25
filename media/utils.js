@@ -183,17 +183,9 @@ function getCellOriginalText(content) {
     : value;
 }
 
+/** Show another value in a cell, as if the table was drawn again. */
 function setCellContentValue(content, value) {
-  const isNull = value === null || value === undefined;
-  const text = isNull ? "" : encodeCellText(value);
-  content.setAttribute("data-original-value", text);
-  content.setAttribute("data-original-encoding", "escaped");
-  content.setAttribute("data-original-is-null", String(isNull));
-  if (isNull) {
-    content.innerHTML = "<em>NULL</em>";
-  } else {
-    content.textContent = text;
-  }
+  content.outerHTML = renderCellContentHtml(value);
 }
 
 /**

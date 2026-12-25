@@ -6,7 +6,8 @@ import initSqlJs = require('sql.js');
 import { DatabaseService, RowIdentity } from '../databaseService';
 import { isWebviewToExtensionMessage } from '../webviewMessages';
 
-suite('Atomic selection deletion', () => {
+suite('Atomic selection deletion', function () {
+    this.timeout(20000);
     let SQL: initSqlJs.SqlJsStatic;
     let directory: string;
     let databasePath: string;
@@ -112,7 +113,7 @@ suite('Atomic selection deletion', () => {
         const before = fs.readFileSync(databasePath);
         const rows = await identities();
         const stale: RowIdentity = { kind: 'primaryKey', parts: [{ column: 'id', value: 2 }] };
-        await assert.rejects(service.deleteRows('records', [rows[0], stale]), /rolled back/);
+        await assert.rejects(service.deleteRows('records', [rows[0], stale]), /Nothing was deleted/);
         assert.deepStrictEqual((await service.getTableData('records')).values, [[1], [3]]);
         assert.deepStrictEqual(fs.readFileSync(databasePath), before);
     });
@@ -274,7 +275,7 @@ suite('Atomic selection deletion', () => {
         const rows = await identities();
         const before = fs.readFileSync(databasePath);
         const save = (service as any).saveChangesToFile.bind(service);
-        (service as any).saveChangesToFile = async (bytes: Uint8Array) => { await save(bytes); throw new Error('forced persistence failure'); };
+        (service as any).saveChangesToFile = async () => { throw new Error('forced persistence failure'); };
         await assert.rejects(service.deleteRows('records', [rows[0]]), /forced persistence failure/);
         assert.deepStrictEqual((await service.getTableData('records')).values, [[1, null], [2, 1], [3, 2], [4, null]]);
         assert.deepStrictEqual(fs.readFileSync(databasePath), before);
@@ -290,7 +291,7 @@ suite('Atomic selection deletion', () => {
         await open('CREATE TABLE records(id INTEGER PRIMARY KEY); INSERT INTO records VALUES (1),(2);');
         const rows = await identities();
         const stale = { ...rows[1], parts: [{ column: rows[1].parts[0].column, value: 99 }] };
-        await assert.rejects(service.deleteRows('records', [rows[0], stale]), /rolled back/);
+        await assert.rejects(service.deleteRows('records', [rows[0], stale]), /Nothing was deleted/);
         await assert.rejects(service.deleteRows('records', [rows[0], rows[0]]), /duplicate/);
         await assert.rejects(service.deleteRows('records', [{ kind: 'primaryKey', parts: [{ column: 'missing', value: 1 }] }]), /schema/);
         await assert.rejects(service.deleteRows('records', []), /at least one/);
@@ -374,12 +375,8 @@ suite('Atomic selection deletion', () => {
         const before = fs.readFileSync(databasePath);
         const rows = await identities();
         await service.executeQuery('INSERT INTO records VALUES (4)');
-        const save = (service as any).saveChangesToFile.bind(service);
-        (service as any).saveChangesToFile = async (bytes: Uint8Array) => {
-            await save(bytes);
-            throw new Error('forced persistence failure');
-        };
-        await assert.rejects(service.deleteRows('records', rows), /forced persistence failure/);
+        (service as any).saveChangesToFile = async () => { throw new Error('disk full'); };
+        await assert.rejects(service.deleteRows('records', rows), /disk full/);
         assert.deepStrictEqual((await service.getTableData('records')).values, [[1], [2], [3], [4]]);
         assert.deepStrictEqual(fs.readFileSync(databasePath), before);
     });

@@ -64,7 +64,7 @@ export async function encryptDatabase(
     encryptionKey: string,
     settings: DatabaseSettings,
     check: CompletenessCheck,
-    useFile: (encryptedPath: string) => void
+    useFile: (encryptedPath: string) => void | Promise<void>
 ): Promise<void> {
     await inPrivateFolder(async folder => {
         const plainPath = path.join(folder, 'decrypted.db');
@@ -94,7 +94,7 @@ export async function encryptDatabase(
         } catch (error) {
             throw new Error(`The database file was left as it was, because the new one failed a check. ${error instanceof Error ? error.message : error}`);
         }
-        useFile(encryptedPath);
+        await useFile(encryptedPath);
     });
 }
 
@@ -163,7 +163,7 @@ export async function finishBeforeClosing<T>(work: Promise<T>): Promise<T> {
 }
 
 /** Provides a folder that only the user can open, and deletes it with everything in it afterwards. */
-async function inPrivateFolder<T>(work: (folder: string) => Promise<T>): Promise<T> {
+export async function inPrivateFolder<T>(work: (folder: string) => Promise<T>): Promise<T> {
     throwIfShuttingDown();
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), `${FOLDER_PREFIX}${process.pid}-`));
     privateFolders.add(folder);
@@ -197,58 +197,110 @@ function throwIfShuttingDown(): void {
     }
 }
 
-/** Runs SQL in the sqlcipher program. The program has ended when this returns or throws, so nothing uses its files any more. */
-function runSqlCipher(databasePath: string, statements: string[], options: string[] = []): Promise<string> {
-    return new Promise((resolve, reject) => {
-        throwIfShuttingDown();
-        const sqlcipher = spawn('sqlcipher', [...options, databasePath], {
-            stdio: ['pipe', 'pipe', 'pipe']
-        });
-        let stdout = '';
-        let stderr = '';
-        let failure: Error | undefined;
+function runSqlCipher(databasePath: string, statements: string[], options?: string[]): Promise<string> {
+    return runSql('sqlcipher', databasePath, statements, options);
+}
 
-        runningPrograms.add(sqlcipher);
-        const timeout = setTimeout(() => {
-            failure = new Error(`SQLCipher command timed out after ${TIMEOUT_MS / 1000} seconds`);
-            sqlcipher.kill();
-        }, TIMEOUT_MS);
+/** A program has ended without an error message, so nobody knows how much of its work it has done. */
+export class ProgramEndedError extends Error {}
+
+/** Runs SQL in the sqlcipher or sqlite3 program and returns what it prints. The program has ended when this returns or throws. */
+export async function runSql(program: string, databasePath: string, statements: string[], options?: string[]): Promise<string> {
+    const sql = startSql(program, databasePath, options);
+    const output = await sql.run(statements);
+    await sql.end();
+    return output;
+}
+
+/** A running sqlcipher or sqlite3 program that has a database open. */
+export interface SqlProgram {
+    /** Returns what the statements print. If one of them fails, the program has ended when this throws, so nothing uses its files any more. */
+    run(statements: string[]): Promise<string>;
+    /** Returns when the program has ended. */
+    end(): Promise<void>;
+}
+
+/** @param program sqlcipher, or the path of sqlite3 */
+export function startSql(program: string, databasePath: string, options: string[] = []): SqlProgram {
+    throwIfShuttingDown();
+    const name = program === 'sqlcipher' ? 'SQLCipher' : 'sqlite3';
+    // The user's own ~/.sqliterc is not meant for this. It could turn on WAL mode, for example. But SQLCipher may need
+    // it: some databases of old versions only open with a setting from there.
+    const settings = program === 'sqlcipher' ? [] : ['-init', os.devNull];
+    const running = spawn(program, [...settings, ...options, databasePath], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+    });
+    let stdout = '';
+    let stderr = '';
+    let failure: Error | undefined;
+    let onOutput: () => void = () => undefined;
+
+    runningPrograms.add(running);
+    const timeout = setTimeout(() => {
+        failure = new ProgramEndedError(`${name} command timed out after ${TIMEOUT_MS / 1000} seconds`);
+        running.kill();
+    }, TIMEOUT_MS);
+
+    const ended = new Promise<void>((resolve, reject) => {
         const end = () => {
             clearTimeout(timeout);
-            runningPrograms.delete(sqlcipher);
+            runningPrograms.delete(running);
         };
-
-        sqlcipher.stdout.setEncoding('utf8').on('data', data => {
-            stdout += data;
-        });
-        sqlcipher.stderr.setEncoding('utf8').on('data', data => {
-            stderr += data;
-        });
-
-        sqlcipher.on('error', (error: NodeJS.ErrnoException) => {
-            failure ??= error.code === 'ENOENT'
+        running.on('error', (error: NodeJS.ErrnoException) => {
+            failure ??= error.code === 'ENOENT' && program === 'sqlcipher'
                 ? new Error('SQLCipher not found. Please install SQLCipher to decrypt encrypted databases.')
-                : new Error(`Failed to run sqlcipher: ${error.message}`);
-            if (sqlcipher.pid === undefined) {
+                : new Error(`Failed to run ${program}: ${error.message}`);
+            if (running.pid === undefined) {
                 end();
                 reject(failure);
             }
         });
-        sqlcipher.on('close', (code, signal) => {
+        running.on('close', (code, signal) => {
             end();
             if (!failure && code === 0) {
-                resolve(stdout);
+                resolve();
             } else {
-                reject(failure ?? new Error(`SQLCipher exited with code ${code ?? signal}: ${stderr || stdout}`));
+                const reason = `${name} exited with code ${code ?? signal}: ${stderr || stdout}`;
+                reject(failure ?? (signal || !stderr ? new ProgramEndedError(reason) : new Error(reason)));
             }
         });
-
-        // If the program ends before it has read everything, 'close' has the reason.
-        sqlcipher.stdin.on('error', () => undefined);
-        // The key goes through stdin, because arguments are visible in the list of processes. The settings in
-        // front undo what the user's own ~/.sqliterc may have changed about the output.
-        sqlcipher.stdin.end(['.bail on', '.echo off', '.headers off', '.mode list', ...statements, '.quit', ''].join('\n'));
     });
+    // Whoever is waiting for the program gets the error.
+    ended.catch(() => undefined);
+
+    running.stdout.setEncoding('utf8').on('data', data => {
+        stdout += data;
+        onOutput();
+    });
+    running.stderr.setEncoding('utf8').on('data', data => {
+        stderr += data;
+    });
+    // If the program ends before it has read everything, 'close' has the reason.
+    running.stdin.on('error', () => undefined);
+    // The statements go through stdin, because arguments are visible in the list of processes, and one of them has the
+    // key. A string for all of them could get too long: they can contain every page of a large database.
+    const send = (statements: string[]) => statements.forEach(statement => running.stdin.write(`${statement}\n`));
+    // These settings undo what the user's own ~/.sqliterc may have changed about the output.
+    send(['.bail on', '.echo off', '.headers off', '.mode list', '.output stdout']);
+
+    return {
+        run: statements => new Promise((resolve, reject) => {
+            stdout = '';
+            onOutput = () => {
+                const end = stdout.search(/^end of output$/m);
+                if (end >= 0) {
+                    resolve(stdout.slice(0, end));
+                }
+            };
+            ended.then(() => reject(new ProgramEndedError(`${name} has ended.`)), reject);
+            send([...statements, `SELECT 'end of output';`]);
+        }),
+        end() {
+            running.stdin.end('.quit\n');
+            return ended;
+        }
+    };
 }
 
 function parseSettings(output: string): DatabaseSettings {
@@ -262,6 +314,6 @@ function parseSettings(output: string): DatabaseSettings {
     };
 }
 
-function quoteText(text: string): string {
+export function quoteText(text: string): string {
     return `'${text.replace(/'/g, "''")}'`;
 }

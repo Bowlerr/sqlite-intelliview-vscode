@@ -1,4 +1,4 @@
-import type { RowIdentity } from './databaseService';
+import type { RowIdentity, RowValues } from './databaseService';
 import { isSerializedIntegerIdentityValue } from './integerIdentity';
 
 export type WalCheckpointModeSetting = 'full' | 'passive' | 'off';
@@ -56,6 +56,8 @@ export interface UpdateCellDataMessage {
     newValue: unknown;
     /** What the page shows in the cell. Nothing is saved if the database holds something else by now. */
     expectedValue?: unknown;
+    /** What the user knows about the whole row. It is compared if the row is only found by a number from SQLite. */
+    expectedRow?: RowValues;
     key?: string;
 }
 
@@ -69,6 +71,8 @@ export interface OpenCellEdit extends Omit<UpdateCellDataMessage, 'type' | 'requ
 export interface OpenCellsMessage {
     type: 'openCellsChanged';
     edits: OpenCellEdit[];
+    /** The ids of the requests to save that the page has no answer to yet. One of them can already be refused. */
+    pendingRequests: string[];
 }
 
 export interface DeleteRowMessage {
@@ -83,6 +87,8 @@ export interface DeleteRowsMessage {
     tableName: string;
     requestId: string;
     rowIdentities: RowIdentity[];
+    /** What the page shows in these rows. */
+    expectedRows?: unknown[][];
     key?: string;
 }
 
@@ -222,6 +228,15 @@ function isSQLiteValue(value: unknown): boolean {
     );
 }
 
+function isRow(value: unknown): value is unknown[] {
+    return Array.isArray(value) && value.every(isSQLiteValue);
+}
+
+function isRowValues(value: unknown): value is RowValues {
+    return Array.isArray(value) && value.every(entry =>
+        Array.isArray(entry) && entry.length === 2 && isString(entry[0]) && isSQLiteValue(entry[1]));
+}
+
 function isRowIdentity(value: unknown): value is RowIdentity {
     if (!isRecord(value) || (value.kind !== 'primaryKey' && value.kind !== 'rowid') || !Array.isArray(value.parts)) {
         return false;
@@ -357,6 +372,7 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 isString(value.columnName) &&
                 hasDefinedProperty(value, 'newValue') &&
                 (value.expectedValue === undefined || isSQLiteValue(value.expectedValue)) &&
+                (value.expectedRow === undefined || isRowValues(value.expectedRow)) &&
                 isOptionalString(value.key)
             );
         case 'openCellsChanged':
@@ -364,7 +380,7 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 isRecord(edit) &&
                 isOptionalString(edit.error) &&
                 isWebviewToExtensionMessage({ ...edit, type: 'updateCellData', requestId: '' })
-            );
+            ) && Array.isArray(value.pendingRequests) && value.pendingRequests.every(isString);
         case 'deleteRow':
             return isString(value.tableName) && hasDefinedProperty(value, 'rowId') && isOptionalString(value.key);
         case 'deleteRows':
@@ -372,7 +388,9 @@ export function isWebviewToExtensionMessage(value: unknown): value is WebviewToE
                 isString(value.tableName) && value.tableName.length > 0 &&
                 isString(value.requestId) && value.requestId.length > 0 &&
                 Array.isArray(value.rowIdentities) && value.rowIdentities.length > 0 &&
-                value.rowIdentities.every(isRowIdentity) && isOptionalString(value.key)
+                value.rowIdentities.every(isRowIdentity) && isOptionalString(value.key) &&
+                (value.expectedRows === undefined || (Array.isArray(value.expectedRows) &&
+                    value.expectedRows.length === value.rowIdentities.length && value.expectedRows.every(isRow)))
             );
         case 'downloadBlob':
             return (

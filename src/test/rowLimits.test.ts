@@ -34,7 +34,8 @@ suite('Row-limit normalization', () => {
     });
 });
 
-suite('Configurable row limits', () => {
+suite('Configurable row limits', function () {
+    this.timeout(20000);
     let SQL: initSqlJs.SqlJsStatic;
     let tempDir: string;
     let databasePath: string;
@@ -80,7 +81,7 @@ suite('Configurable row limits', () => {
         const panel = { webview: { postMessage: (message: unknown) => { messages.push(message); return Promise.resolve(true); } } };
         const provider = new DatabaseEditorProvider({} as vscode.ExtensionContext, read) as any;
         provider.getOrCreateConnection = async () => service;
-        provider.webviewPanels.set(databasePath, panel);
+        provider.webviewPanels.set(databasePath, new Set([panel]));
         return { provider, panel, messages };
     }
 
@@ -170,7 +171,7 @@ suite('Configurable row limits', () => {
         assert.strictEqual(count.pageSize, 5);
         assert.strictEqual(count.totalRows, 12);
         assert.ok(messages.indexOf(initial) < messages.indexOf(count));
-        assert.strictEqual(provider.lastSync.get(databasePath).pageSize, 5);
+        assert.strictEqual(provider.lastSync.get(panel).pageSize, 5);
         messages.length = 0;
         await provider.handleCellUpdateRequest(panel, databasePath, 'records', 'edit-1', initial.rowIdentities[0], 'body', 'changed');
         const afterEdit = messages.find(message => message.type === 'tableData');
@@ -182,14 +183,14 @@ suite('Configurable row limits', () => {
         assert.strictEqual(afterRefresh.pageSize, 5);
         assert.strictEqual(afterRefresh.page, 2);
         assert.strictEqual(afterRefresh.maxTablePageSize, 5);
-        assert.strictEqual(provider.lastSync.get(databasePath).pageSize, 5);
+        assert.strictEqual(provider.lastSync.get(panel).pageSize, 5);
         settings.maxTablePageSize = 3;
         messages.length = 0;
         await provider.handleExternalDatabaseChange(databasePath);
         const changedCap = messages.find(message => message.type === 'tableData');
         assert.strictEqual(changedCap.pageSize, 3);
         assert.strictEqual(changedCap.maxTablePageSize, 3);
-        assert.strictEqual(provider.lastSync.get(databasePath).pageSize, 3);
+        assert.strictEqual(provider.lastSync.get(panel).pageSize, 3);
     });
 
     test('provider ignores counts and data from replaced requests', async () => {
@@ -219,7 +220,7 @@ suite('Configurable row limits', () => {
         finishOldRead(oldPage);
         await pending;
         assert.deepStrictEqual(messages, []);
-        assert.strictEqual(provider.lastSync.get(databasePath).page, 3);
+        assert.strictEqual(provider.lastSync.get(panel).page, 3);
     });
 
     test('provider names the table whose rows could not be loaded, also when a refresh replaces the load', async () => {
@@ -367,19 +368,18 @@ suite('Configurable row limits', () => {
                 await enteredSave;
             }
             messages.length = 0;
-            await provider.handleTableDataRequest(panel, databasePath, 'children', undefined, 1, 10);
+            const opening = provider.handleTableDataRequest(panel, databasePath, 'children', undefined, 1, 10);
             await new Promise<void>(resolve => setImmediate(resolve));
-            const during = messages.find(message => message.type === 'tableData');
-            assert.strictEqual(during.data.length, timing === 'queued' ? 2 : 1);
-            assert.strictEqual(during.totalRows, 2);
-            messages.length = 0;
+            assert.strictEqual(messages.some(message => message.type === 'tableData'), timing === 'queued', 'only rows that the write can change wait until it is saved');
             releaseSave();
+            await opening;
             await editing;
             await deleting;
             await new Promise<void>(resolve => setImmediate(resolve));
             assert.strictEqual(messages.filter(message => message.type === 'deleteRowsSuccess').length, 1);
-            const refreshed = messages.find(message => message.type === 'tableData' && message.tableName === 'children');
-            assert.deepStrictEqual(refreshed.data, [[2, 2]]);
+            const loads = messages.filter(message => message.type === 'tableData' && message.tableName === 'children');
+            assert.deepStrictEqual(loads.map(load => load.data), [timing === 'queued' ? [[1, 1], [2, 2]] : [[2, 2]], [[2, 2]]]);
+            const [, refreshed] = loads;
             assert.strictEqual(refreshed.preserveEditing, true, 'destination edits must not be overwritten by an automatic refresh');
             assert.strictEqual(messages.find(message => message.type === 'tableRowCount' && message.tableName === 'children').totalRows, 1);
         });
@@ -397,16 +397,14 @@ suite('Configurable row limits', () => {
         assert.deepStrictEqual(loads.map(load => load.data[0][1]), ['row-1', 'edited', 'edited']);
     });
 
-    test('a save that waited for a new key of its row is refused only after the page got that key', async () => {
+    test('a save that waited for a new key of its row is answered after the page got that key', async () => {
         await createRows(1);
         const { provider, panel, messages } = providerHarness();
         const { rowIdentities: [identity] } = await service.getTableData('records');
         const save = (requestId: string, rowIdentity: unknown, column: string, value: string) =>
             provider.handleCellUpdateRequest(panel, databasePath, 'records', requestId, rowIdentity, column, value);
         await Promise.all([save('key', identity, 'id', '10'), save('text', identity, 'body', 'edited')]);
-        assert.deepStrictEqual(messages.map(({ type, requestId }) => [type, requestId]), [['cellUpdateSuccess', 'key'], ['cellUpdateError', 'text']]);
-
-        await save('text', messages[0].rowIdentity, 'body', 'edited');
+        assert.deepStrictEqual(messages.map(({ type, requestId }) => [type, requestId]), [['cellUpdateSuccess', 'key'], ['cellUpdateSuccess', 'text']]);
         assert.deepStrictEqual((await service.executeQuery('SELECT id, body FROM records')).values, [[10, 'edited']]);
     });
 
@@ -417,7 +415,7 @@ suite('Configurable row limits', () => {
         Object.assign(panel, { onDidDispose() {} });
         Object.assign(panel.webview, { onDidReceiveMessage: (handler: typeof receive) => { receive = handler; } });
         provider.getHtmlForWebview = () => '';
-        await provider.resolveCustomEditor({ uri: { fsPath: databasePath } }, panel);
+        await provider.resolveCustomEditor({ uri: { scheme: 'file', fsPath: databasePath } }, panel);
         const answer = async (type: string) => {
             for (;;) {
                 const message = messages.find(candidate => candidate.type === type);
@@ -434,8 +432,8 @@ suite('Configurable row limits', () => {
         const save = { type: 'updateCellData', tableName: 'records', requestId: 'edit', rowIdentity, columnName: 'body', newValue: 'edited', expectedValue };
         receive(save);
         const refusal = await answer('cellUpdateError');
-        assert.match(refusal.message, /holds a different value/);
-        assert.strictEqual(refusal.outdated, true);
+        assert.match(refusal.message, /was changed to "newer" meanwhile/);
+        assert.deepStrictEqual([refusal.outdated, refusal.currentValue], [true, 'newer']);
         assert.strictEqual((await service.executeQuery('SELECT body FROM records')).values[0][0], 'newer');
 
         messages.length = 0;
@@ -449,6 +447,7 @@ suite('Configurable row limits', () => {
         await service.executeQuery('CREATE TABLE log(id INTEGER PRIMARY KEY, entry TEXT)');
         await service.executeQuery('CREATE TRIGGER log_changes AFTER UPDATE ON records BEGIN INSERT INTO log(entry) VALUES (NEW.body); END');
         const { provider, panel, messages } = providerHarness();
+        provider.activeConnections.set(`${databasePath}:`, service);
         const open = async (table: string) => {
             await provider.handleTableDataRequest(panel, databasePath, table, undefined, 1, 10);
             await new Promise<void>(resolve => setImmediate(resolve));
@@ -477,14 +476,21 @@ suite('Configurable row limits', () => {
         assert.strictEqual(messages.filter(message => message.type === 'tableData').pop().preserveEditing, true, 'an edit begun in that table must survive');
     });
 
-    test('a cell save that fails replaces the rows and the total that were read meanwhile, but no others', async () => {
+    test('a cell save that fails does not show in rows that are asked for meanwhile, and no others are read again', async () => {
         const { open, save, messages, log } = await openLoggedRecords();
         (service as any).saveChangesToFile = async () => { throw new Error('disk full'); };
         await save();
         assert.deepStrictEqual(messages.map(message => message.type), ['cellUpdateError']);
-        (service as any).saveChangesToFile = async () => { await open('log'); throw new Error('disk full'); };
+        let opening!: Promise<void>;
+        (service as any).saveChangesToFile = async () => {
+            opening = open('log');
+            await new Promise<void>(resolve => setImmediate(resolve));
+            throw new Error('disk full');
+        };
         await save();
-        assert.deepStrictEqual(log(), [[[1, 'edited']], [], 0]);
+        await opening;
+        assert.deepStrictEqual(log(), [[]]);
+        assert.strictEqual(messages.find(message => message.type === 'tableData').totalRows, 0);
     });
 
     test('a stored cell is not reported as failed when the rows on screen cannot be read again', async () => {

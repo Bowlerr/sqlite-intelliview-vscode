@@ -11,7 +11,7 @@ import { activate, deactivate } from '../extension';
 import { getSqlite3CliInfo } from '../walUtils';
 import { isUnencryptedDatabase } from '../isUnencryptedDatabase';
 import { DatabaseSettings, decryptDatabase, encryptDatabase, finishSqlCipherWork, startSqlCipherWork } from '../sqlcipher';
-import { SqlCipherProgram, waitUntil } from './sqlcipherProgram';
+import { canReplacePages, SqlCipherProgram, waitUntil } from './sqlcipherProgram';
 
 const KEY = `it's a "key"`;
 const QUOTED_KEY = `'it''s a "key"'`;
@@ -25,6 +25,8 @@ const SETTINGS: DatabaseSettings = {
 const sqlcipher = findProgram('sqlcipher');
 // SQLCipher 3, which some Linux systems still install, can't.
 const canKeepSalt = !sqlcipher || !/^3\./m.test(spawnSync(sqlcipher, { input: 'PRAGMA cipher_version;\n', encoding: 'utf8' }).stdout);
+/** One run encrypts the content, one checks it, and one locks the file. SQLCipher 3 has to lock it again to overwrite it. */
+const RUNS_TO_SAVE = sqlcipher && !canReplacePages(sqlcipher) ? 4 : 3;
 
 suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, function () {
     this.timeout(100000);
@@ -165,6 +167,24 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         });
     }
 
+    for (const [fault, work, message] of [
+        ['deletes', (file: string) => fs.rmSync(file), /new content is empty|ENOENT/],
+        ['empties', (file: string) => fs.truncateSync(file), /new content is empty/]
+    ] as const) {
+        test(`keeps the file when something ${fault} the new one after it has been checked`, async () => {
+            await service.openDatabase(databasePath, KEY);
+            const pause = program.pause('before', 4);
+            const refused = assert.rejects(rename('Zoe'), message);
+            await pause.reached();
+            const [privateFolder] = fs.readdirSync(tempDir);
+            work(path.join(tempDir, privateFolder, 'encrypted.db'));
+            pause.end();
+            await refused;
+            assert.ok(fs.readFileSync(databasePath).equals(template));
+            assertNothingLeft();
+        });
+    }
+
     test('keeps everything else in the file when a cell is edited', async () => {
         await service.openDatabase(databasePath, KEY);
         await rename('Zoe');
@@ -231,6 +251,14 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             assert.strictEqual(service.isEncrypted, laterContent === template);
             assert.strictEqual(checkpoints, 2);
         }
+    });
+
+    test('leaves a database unencrypted that another program has decrypted just before an edit', async () => {
+        await service.openDatabase(databasePath, KEY);
+        fs.writeFileSync(databasePath, await createPlainDatabase(`INSERT INTO people(name) VALUES ('Dan');`));
+        await rename('Zoe');
+        assert.strictEqual(fs.readFileSync(databasePath).toString('latin1', 0, 15), 'SQLite format 3');
+        assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo', 'Dan']);
     });
 
     test('leaves no decrypted copy while a database is open, nor after another one has been opened', async () => {
@@ -455,8 +483,20 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             return { provider, shownMessages, user, connect: commands['sqlite-intelliview-vscode.connectWithKey'] };
         }
 
+        /** The address of an older version of the database, which is encrypted. The path in it is that of the file. */
+        function olderVersion() {
+            const nothing = () => ({ dispose: () => undefined }) as never;
+            const versions = vscode.workspace.registerFileSystemProvider('older-encrypted', {
+                readFile: async () => template,
+                onDidChangeFile: nothing, watch: nothing, stat: nothing, readDirectory: nothing,
+                createDirectory: nothing, writeFile: nothing, delete: nothing, rename: nothing
+            });
+            undoReplacements.push(() => versions.dispose());
+            return { scheme: 'older-encrypted', fsPath: databasePath, toString: () => `older-encrypted:${databasePath}?ref=HEAD` };
+        }
+
         /** Opens an editor as VS Code does, with a page that collects the messages it gets. */
-        async function openEditor(provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any) {
+        async function openEditor(provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any, uri: object = { scheme: 'file', fsPath: databasePath }) {
             await new Promise(resolve => setImmediate(resolve)); // an editor that was closed before is completely gone then
             const messages: any[] = [];
             const listeners = { message: (_: unknown) => { }, close: () => { }, fileEvent: () => { } };
@@ -479,7 +519,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
                 },
                 onDidDispose: (listener: () => void) => { listeners.close = listener; }
             };
-            const document = await provider.openCustomDocument({ fsPath: databasePath });
+            const document = await provider.openCustomDocument(uri);
             await provider.resolveCustomEditor(document, panel);
             const received = (type: string) => messages.filter(message => message.type === type);
 
@@ -489,6 +529,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
                 send: (message: object) => listeners.message({ key: KEY, ...message }),
                 /** The page leaves out the key here. */
                 query: (query: string) => listeners.message({ type: 'executeQuery', query }),
+                connect: () => provider.connectOpenEditor({ scheme: 'file', fsPath: databasePath }, KEY),
                 showPeople: () => listeners.message({ type: 'getTableData', tableName: 'people', key: KEY, page: 1, pageSize: 10 }),
                 rename: (newName: string) => listeners.message({
                     type: 'updateCellData', tableName: 'people', requestId: newName, key: KEY,
@@ -562,7 +603,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             // What the closed editor had asked for must not end this connection.
             editor.query('SELECT 1');
             await editor.waitFor('queryResult');
-            assert.strictEqual(program.runs, 5);
+            assert.strictEqual(program.runs, 3 + RUNS_TO_SAVE);
             editor.close();
         });
 
@@ -660,6 +701,44 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             editor.close();
         });
 
+        test('says nothing about a file if a key is sent for an older version of it', async () => {
+            fs.writeFileSync(databasePath, await createPlainDatabase());
+            const editor = await openEditor();
+            editor.send({ type: 'requestDatabaseInfo', key: '' });
+            await editor.waitFor('databaseInfo');
+            const older = await openEditor(editor.provider, olderVersion());
+            older.send({ type: 'requestDatabaseInfo' });
+            await older.waitFor('databaseInfo');
+            editor.send({ type: 'getTableData', tableName: 'people', key: '', page: 1, pageSize: 10 });
+            await editor.waitFor('tableData');
+            assert.deepStrictEqual(shownWarnings, []);
+            older.close();
+            editor.close();
+        });
+
+        for (const [what, changeFile] of Object.entries({
+            'is gone': async () => fs.rmSync(databasePath),
+            'has another key': async () => {
+                await encryptDatabase(await createPlainDatabase(), 'another key', SETTINGS,
+                    { queries: [], results: [] }, encryptedPath => fs.copyFileSync(encryptedPath, databasePath));
+            }
+        })) {
+            test(`connects an older version of a file that ${what}`, async () => {
+                const { provider, connect, shownMessages } = activateExtension();
+                const uri = olderVersion();
+                replace(vscode.window, { showOpenDialog: async () => [uri] });
+                await changeFile();
+                const older = await openEditor(provider, uri);
+                await connect();
+                assert.deepStrictEqual(shownErrors, []);
+                assert.strictEqual(shownMessages.pop(), 'Connected to encrypted database successfully!');
+                older.showPeople();
+                await older.waitFor('tableData');
+                assert.deepStrictEqual(older.shownNames(), ['Ann']);
+                older.close();
+            });
+        }
+
         test('says nothing about encryption if something else than a database is replaced by one', async () => {
             fs.writeFileSync(databasePath, 'version https://git-lfs.github.com/spec/v1\n');
             const editor = await openEditor();
@@ -711,7 +790,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
                 if (newContent) {
                     fs.writeFileSync(databasePath, newContent);
                 }
-                const check = editor.provider.checkForChanges(databasePath, KEY);
+                const check = editor.provider.checkForChanges({ scheme: 'file', fsPath: databasePath }, KEY);
                 pause.end();
                 await check;
                 editor.showPeople();
@@ -895,14 +974,14 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
                 await finishSqlCipherWork(50000);
                 startSqlCipherWork();
                 assert.strictEqual(dbService.db, null, 'nobody would ever close this database');
-                assert.strictEqual(program.runs, isReloaded ? 4 : 3);
+                assert.strictEqual(program.runs, (isReloaded ? 2 : 1) + RUNS_TO_SAVE);
                 assert.deepStrictEqual(await namesInFile(), ['Zoe', 'Ben', 'Cleo']);
                 editor.provider.closeConnection(databasePath);
             });
         }
 
         /**
-         * An editor whose database is being read again, because another program has changed it. An edit is waiting
+         * An editor whose database is being read again, because the user has asked for it. An edit is waiting
          * for that, and there is text in an open cell of the same row, which the edit gives another key.
          */
         async function editWhileReading({ key = KEY as string | undefined, isSaving = false } = {}) {
@@ -917,11 +996,11 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
                 editor.send({ type: 'updateCellData', requestId: '1', ...ben, rowIdentity: rowIdentities[0], columnName: 'name', newValue: 'Zoe' });
                 await pause.reached();
             }
-            void editor.provider.handleExternalDatabaseChange(databasePath);
+            editor.send({ type: 'reloadDatabase' });
             await pause.reached();
             const [{ dbService }] = editor.provider.openings.values();
             editor.send({ type: 'updateCellData', requestId: '2', ...ben, columnName: 'id', expectedValue: 2, newValue: '7' });
-            editor.send({ type: 'openCellsChanged', edits: [{ ...ben, columnName: 'name', expectedValue: 'Ben', newValue: 'Bob' }] });
+            editor.send({ type: 'openCellsChanged', edits: [{ ...ben, columnName: 'name', expectedValue: 'Ben', newValue: 'Bob' }], pendingRequests: ['2'] });
             return { ...editor, pause, dbService, rowIdentities };
         }
         const NUMBERED_NAME = `id || ' ' || name`;
@@ -936,8 +1015,8 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
                     await finishSqlCipherWork(50000);
                     startSqlCipherWork();
                     assert.deepStrictEqual(shownErrors, []);
-                    // It is read twice, and there are two runs for each change. Another connection would overwrite the changes of this one.
-                    assert.strictEqual(program.runs, isSaving ? 10 : 8);
+                    // It is read twice. Another connection for the last changes would read it once more.
+                    assert.strictEqual(program.runs, 2 + (isSaving ? 4 : 3) * RUNS_TO_SAVE);
                     assert.deepStrictEqual(await namesInFile(NUMBERED_NAME), [isSaving ? '1 Zoe' : '1 Ann', '7 Bob']);
                     assert.strictEqual(editor.dbService.db, null);
                     assert.strictEqual(editor.provider.activeConnections.size, 0);
@@ -976,14 +1055,14 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
                 await editor.waitFor('tableData');
                 const rowIdentity = editor.received('tableData')[0].rowIdentities[1];
                 const pause = program.pause('before', 2);
-                void editor.provider.handleExternalDatabaseChange(databasePath);
+                editor.send({ type: 'reloadDatabase' });
                 await pause.reached();
                 editor.send({ tableName: 'people', requestId: '1', rowIdentity, rowIdentities: [rowIdentity], ...change });
                 editor.close();
                 pause.end();
                 await finishSqlCipherWork(50000);
                 startSqlCipherWork();
-                assert.strictEqual(program.runs, 4);
+                assert.strictEqual(program.runs, 2 + RUNS_TO_SAVE);
                 assert.deepStrictEqual(await namesInFile(), names);
                 assert.deepStrictEqual(shownErrors, []);
             });
@@ -1011,7 +1090,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
                 const answers = next.received('databaseInfo').length;
                 next.send({ type: 'requestDatabaseInfo', pageLoaded: true });
                 editor.pause.end();
-                await next.waitFor('databaseInfo', answers + 1);
+                await next.waitFor('databaseInfo', answers + (next === editor ? 2 : 1)); // one more is for the page before
                 const count = next.received('tableData').length;
                 next.send({ type: 'getTableData', tableName: 'people', page: 1, pageSize: 10 });
                 await next.waitFor('tableData', count + 1);
@@ -1058,7 +1137,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         const typeName = (editor: any, name: string) => editor.send({
             type: 'openCellsChanged', edits: [{
                 tableName: 'people', rowIdentity: editor.received('tableData')[0].rowIdentities[0], columnName: 'name', newValue: name, key: KEY
-            }]
+            }], pendingRequests: []
         });
 
         test('saves the text of an open cell when VS Code is closing', async () => {
@@ -1105,7 +1184,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             editor.fileEvent();
             await new Promise(resolve => setTimeout(resolve, 50));
             assert.deepStrictEqual(editor.received('externalDatabaseChanged'), []);
-            assert.strictEqual(program.runs, 3);
+            assert.strictEqual(program.runs, 1 + RUNS_TO_SAVE);
             editor.close();
         });
 
@@ -1119,6 +1198,21 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
             await editor.waitFor('tableData', 2);
             assert.deepStrictEqual(editor.shownNames(), ['Ann', 'Zoe']);
             assert.strictEqual(editor.received('externalDatabaseChanged').length, 1);
+            editor.close();
+        });
+
+        test('needs a key that was entered as a command only once', async () => {
+            const editor = await openEditor();
+            await editor.connect();
+            // The page does not know it.
+            editor.send({ type: 'getTableData', tableName: 'people', key: undefined, page: 1, pageSize: 10 });
+            await editor.waitFor('tableData');
+            await service.openDatabase(databasePath, KEY);
+            await rename('Zoe');
+            editor.fileEvent();
+            await editor.waitFor('tableData', 2);
+            assert.deepStrictEqual(editor.shownNames(), ['Ann', 'Zoe']);
+            assert.deepStrictEqual(editor.received('error'), []);
             editor.close();
         });
 

@@ -150,6 +150,7 @@ test('batch deletion sends complete typed identities once and refreshes the orig
   win.deleteSelectedRows(wrapper);
   assert.equal(messages.length, 1);
   assert.deepEqual(messages[0].rowIdentities, ids);
+  assert.deepEqual(messages[0].expectedRows, [[1, 'one'], [2, 'two']], 'the extension compares them with the current rows');
   assert.equal(messages[0].type, 'deleteRows');
   assert.equal(wrapper.querySelector('.row-select-checkbox').disabled, true);
   win.startCellEditing(wrapper.querySelector('.data-cell'));
@@ -291,6 +292,17 @@ test('read-only tables cannot delete and real delta messages invalidate destruct
   wrapper.dataset.editable = 'false';
   win.deleteSelectedRows(wrapper);
   assert.equal(messages.length, 1);
+});
+
+test('rows that were on their way during a deletion do not stay on screen, but wait while a cell is open', t => {
+  const { win, wrapper, messages } = fixture(t);
+  const redrawn = wrapper.cloneNode(true);
+  win.toggleRowSelection(wrapper, 0);
+  win.deleteSelectedRows(wrapper);
+  confirm(win);
+  wrapper.replaceWith(redrawn);
+  win.handleRowsDeletionResult({ ...messages[0], changes: 1 }, true);
+  assert.deepEqual(messages.slice(1).map(({ type, tableName, preserveEditing }) => [type, tableName, preserveEditing]), [['getTableData', 'people', true]]);
 });
 
 test('late response to a detached table cannot refresh or mutate a different table', t => {

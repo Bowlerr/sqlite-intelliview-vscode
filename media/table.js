@@ -881,47 +881,6 @@ function renderTableCellHtml(
     fkColumn = fkInfo.referencedColumn;
   }
 
-  let cellContentHtml = "";
-  if (cell === null || cell === undefined) {
-    cellContentHtml =
-      '<div class="cell-content" data-original-value="" data-original-is-null="true"><em>NULL</em></div>';
-  } else if (isBlob && blobBytes) {
-    const sizeText = formatBytes(blobBytes.length);
-    const mime = detectImageMime(blobBytes);
-    const isImage = !!mime;
-    const canThumb = isImage && blobBytes.length <= BLOB_THUMB_MAX_BYTES;
-    const thumbHtml = canThumb
-      ? `<img class="blob-thumb" alt="Image blob preview" src="data:${mime};base64,${uint8ToBase64(
-          blobBytes
-        )}" />`
-      : `<span class="blob-icon" aria-hidden="true">${
-          isImage ? "🖼️" : "🧩"
-        }</span>`;
-    const label = `${isImage ? "Image" : "BLOB"} ${sizeText}`;
-    cellContentHtml = `<div class="cell-content cell-content-blob" data-original-value="" data-blob="true" data-blob-size="${
-      blobBytes.length
-    }"${
-      mime ? ` data-blob-mime="${escapeHtmlFast(mime)}"` : ""
-    }>${thumbHtml}<span class="blob-label">${escapeHtmlFast(
-      label
-    )}</span></div>`;
-  } else {
-    const raw = encodeCellText(cell);
-    const original =
-      raw.length > CELL_ORIGINAL_LIMIT
-        ? raw.slice(0, CELL_ORIGINAL_LIMIT)
-        : raw;
-    const display =
-      raw.length > CELL_RENDER_LIMIT
-        ? raw.slice(0, CELL_RENDER_LIMIT) + "…"
-        : raw;
-    const truncatedAttr =
-      raw.length > CELL_ORIGINAL_LIMIT ? ' data-original-truncated="true"' : "";
-    cellContentHtml = `<div class="cell-content" data-original-value="${escapeHtmlFast(
-      original
-    )}" data-original-encoding="escaped" data-original-is-null="false"${truncatedAttr}>${escapeHtmlFast(display)}</div>`;
-  }
-
   const cellEditable = isEditable && !isBlob;
   const ariaValue =
     isBlob && blobBytes
@@ -948,7 +907,7 @@ function renderTableCellHtml(
                 aria-label="Row ${globalIndex + 1}, Column ${
     cellIndex + 1
   }: ${escapeHtmlFast(ariaValue)}${isForeignKey ? " (Foreign Key)" : ""}">
-              ${cellContentHtml}
+              ${renderCellContentHtml(cell)}
               ${
                 // Safari gives a pressed button the focus only if it has a tabindex. Otherwise the
                 // focus goes from the text to the cell around the button, and the text is saved.
@@ -962,6 +921,45 @@ function renderTableCellHtml(
               }
             </td>
           `;
+}
+
+/** What a cell shows: its text with escaped control characters, NULL, or the size and perhaps a picture of a BLOB. */
+function renderCellContentHtml(value) {
+  if (value === null || value === undefined) {
+    return '<div class="cell-content" data-original-value="" data-original-is-null="true"><em>NULL</em></div>';
+  }
+  const blobBytes = normalizeBlobValue(value);
+  if (blobBytes) {
+    const sizeText = formatBytes(blobBytes.length);
+    const mime = detectImageMime(blobBytes);
+    const isImage = !!mime;
+    const canThumb = isImage && blobBytes.length <= BLOB_THUMB_MAX_BYTES;
+    const thumbHtml = canThumb
+      ? `<img class="blob-thumb" alt="Image blob preview" src="data:${mime};base64,${uint8ToBase64(
+          blobBytes
+        )}" />`
+      : `<span class="blob-icon" aria-hidden="true">${
+          isImage ? "🖼️" : "🧩"
+        }</span>`;
+    const label = `${isImage ? "Image" : "BLOB"} ${sizeText}`;
+    return `<div class="cell-content cell-content-blob" data-original-value="" data-blob="true" data-blob-size="${
+      blobBytes.length
+    }"${
+      mime ? ` data-blob-mime="${escapeHtmlFast(mime)}"` : ""
+    }>${thumbHtml}<span class="blob-label">${escapeHtmlFast(
+      label
+    )}</span></div>`;
+  }
+  const raw = encodeCellText(value);
+  const original =
+    raw.length > CELL_ORIGINAL_LIMIT ? raw.slice(0, CELL_ORIGINAL_LIMIT) : raw;
+  const display =
+    raw.length > CELL_RENDER_LIMIT ? raw.slice(0, CELL_RENDER_LIMIT) + "…" : raw;
+  const truncatedAttr =
+    raw.length > CELL_ORIGINAL_LIMIT ? ' data-original-truncated="true"' : "";
+  return `<div class="cell-content" data-original-value="${escapeHtmlFast(
+    original
+  )}" data-original-encoding="escaped" data-original-is-null="false"${truncatedAttr}>${escapeHtmlFast(display)}</div>`;
 }
 
 /**
@@ -2393,10 +2391,13 @@ function askToFinishEditing(wrapper, message) {
     open.find((candidate) => candidate.closest("tr").style.display !== "none");
   if (typeof showError === "function") showError(open.length && !input ? `${message} The search hides the open cell.` : message);
   if (!input) return;
-  // If Escape is the first key pressed after this, it closes the message and not also the cell.
-  window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && document.querySelector(".notification")) event.preventDefault();
-  }, { capture: true, once: true });
+  const cell = /** @type {any} */ (input.closest(".data-cell"));
+  if (!cell.hasAttribute("data-outdated") || !cell.__question.shown?.isConnected) {
+    // If Escape is the first key pressed after this, it closes the message and not also the cell. But a question on screen says that it does.
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && document.querySelector(".notification")) event.preventDefault();
+    }, { capture: true, once: true });
+  }
   // Reloading a large database can end while the user is typing in another cell, in the search box or elsewhere in VS Code.
   if (document.hasFocus() && !focused.matches('input:not([type="checkbox"])')) input.focus({ preventScroll: true });
   showOpenCell(input);
@@ -2542,6 +2543,18 @@ function isSameValue(a, b) {
   return true;
 }
 
+/** What stands for a BLOB or a long text when rows are compared. The one in src/databaseService.ts has to give the same. */
+function shortenValue(value) {
+  if (!ArrayBuffer.isView(value) && !(typeof value === "string" && value.length > 100)) return value;
+  let [first, second] = [1, 1];
+  for (let index = 0; index < value.length; index++) {
+    const unit = typeof value === "string" ? value.charCodeAt(index) : value[index];
+    first = Math.imul(first ^ unit, 0x01000193);
+    second = Math.imul(second ^ unit, 0x5bd1e995);
+  }
+  return `${typeof value} ${value.length} ${first} ${second}`;
+}
+
 /** Select the rows that were selected in the table that this one replaces, unless they have changed. */
 function keepRowSelection(wrapper, replacedWrapper) {
   const selection = getSelectionStore(replacedWrapper);
@@ -2549,7 +2562,7 @@ function keepRowSelection(wrapper, replacedWrapper) {
   const now = getTableSnapshot(wrapper);
   if (!selection.size || !before?.rowIdentities || !now?.rowIdentities) return;
   // The rows of a view have no identity. They can only be exported, so one that shows the same in the same place will do.
-  const keyOf = (snapshot, index) => JSON.stringify(snapshot.rowIdentities[index] ?? snapshot.startIndex + index);
+  const keyOf = (snapshot, index) => JSON.stringify(snapshot.rowIdentities[index]?.parts ?? snapshot.startIndex + index);
   const selectedRows = new Map(Array.from(selection, index => index - before.startIndex)
     .map(index => [keyOf(before, index), before.pageData[index]]));
   now.rowIdentities.forEach((_, index) => {
@@ -2695,6 +2708,7 @@ function confirmRowDeletion(wrapper, indices) {
     window.vscode.postMessage({
       type: "deleteRows", tableName: wrapper.dataset.table,
       rowIdentities: JSON.parse(fingerprint), requestId, key: state.encryptionKey || "",
+      expectedRows: indices.map(index => snapshot.pageData[index - snapshot.startIndex]),
     });
   };
   if (typeof showEnhancedConfirmDialog === "function") {
@@ -2723,7 +2737,9 @@ function handleRowsDeletionResult(message, success) {
     const stash = getTableSnapshot(wrapper);
     if (stash) stash.identitiesInvalid = true;
     if (typeof showSuccess === "function") showSuccess(`Deleted ${message.changes} row${message.changes === 1 ? "" : "s"}.`);
-    requestTableSnapshot(wrapper, message.totalRows);
+    // Rows that were on their way before the deletion can have replaced the table meanwhile. In the new one, a cell can be open.
+    requestTableSnapshot(wrapper.isConnected ? wrapper : Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
+      .find(candidate => candidate.dataset.table === message.tableName), message.totalRows, !wrapper.isConnected);
   } else {
     updateSelectedUI(wrapper);
     if (typeof showError === "function") showError(message.message || "Could not delete rows.");
