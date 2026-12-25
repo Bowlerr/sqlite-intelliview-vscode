@@ -2209,6 +2209,20 @@ for (const [what, act] of Object.entries({
     assert.equal(page.tables.long[5], 'refused no more');
   });
 
+  test(`${what} changes nothing about the question of a cell: Escape keeps the newer value, as it says`, async t => {
+    const page = await openDatabase(t);
+    page.extension.pageSize = 100;
+    page.openFromSidebar('long');
+    await page.drawnTwice();
+    await page.doubleClick(5);
+    page.type('typed here');
+    page.tables.long[5] = 'changed elsewhere';
+    await page.press('Enter');
+    act(page);
+    await page.answer('Escape');
+    assert.deepEqual([page.editors(), page.tables.long[5]], [[], 'changed elsewhere']);
+  });
+
   test(`${what} right after typing does not stop the text from being saved`, async t => {
     const page = await openDatabase(t);
     page.extension.pageSize = 100;

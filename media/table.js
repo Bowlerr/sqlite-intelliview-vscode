@@ -2391,10 +2391,13 @@ function askToFinishEditing(wrapper, message) {
     open.find((candidate) => candidate.closest("tr").style.display !== "none");
   if (typeof showError === "function") showError(open.length && !input ? `${message} The search hides the open cell.` : message);
   if (!input) return;
-  // If Escape is the first key pressed after this, it closes the message and not also the cell.
-  window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && document.querySelector(".notification")) event.preventDefault();
-  }, { capture: true, once: true });
+  const cell = /** @type {any} */ (input.closest(".data-cell"));
+  if (!cell.hasAttribute("data-outdated") || !cell.__question.shown?.isConnected) {
+    // If Escape is the first key pressed after this, it closes the message and not also the cell. But a question on screen says that it does.
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && document.querySelector(".notification")) event.preventDefault();
+    }, { capture: true, once: true });
+  }
   // Reloading a large database can end while the user is typing in another cell, in the search box or elsewhere in VS Code.
   if (document.hasFocus() && !focused.matches('input:not([type="checkbox"])')) input.focus({ preventScroll: true });
   showOpenCell(input);
