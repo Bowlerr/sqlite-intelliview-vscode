@@ -533,10 +533,15 @@ suite('Stable cell editing', function () {
             type: (newValue: string, details = {}, pendingRequests?: string[]) => report([{ ...edit, newValue, ...details }], pendingRequests),
             typeKeyAndName: (newKey: string, name: string) => report([{ ...key, newValue: newKey }, { ...edit, newValue: name }]),
             cancel: () => report([]),
-            async save(newValue: string, details = {}) {
+            /** The first of the two messages that the page sends for a save */
+            sendText(newValue: string, details = {}) {
                 receive({ type: 'updateCellData', requestId: 'edit', ...edit, ...details, newValue });
+                return nextEvent();
+            },
+            async save(newValue: string, details = {}) {
+                const saving = editor.sendText(newValue, details);
                 report([], ['edit']); // the page does not count it as open any more
-                await nextEvent();
+                await saving;
             },
             saveKey: (newValue: string) => editor.save(newValue, key),
             /** What VS Code does. It takes no notice of anything that is still running. */
@@ -586,6 +591,13 @@ suite('Stable cell editing', function () {
             'text in an open cell is saved': { act: ({ type }) => { type('ty'); type('typed'); }, name: 'typed' },
             'text that was cancelled is not saved': { act: ({ type, cancel }) => { type('typed'); cancel(); } },
             'text that the page has sent to be saved is saved once': { act: ({ type, save }) => { type('typed'); return save('typed'); }, name: 'typed' },
+            'it is also saved only once if the page could not say any more that its cell is not open': {
+                act: ({ type, sendText }) => { type('typed'); return sendText('typed'); }, name: 'typed'
+            },
+            'refused text is reported only once then': {
+                act: async ({ type, sendText, finish }) => { type('much too long for this table'); await sendText('much too long for this table'); await finish(); },
+                says: [notSaved('CHECK constraint failed: length(name)<20')]
+            },
             'refused text does not stop another from being saved, and is reported': { act: ({ typeKeyAndName }) => typeKeyAndName('no number', 'typed'), name: 'typed', says: [notSaved('datatype mismatch')] },
             'each text that the database refuses is reported': {
                 act: ({ typeKeyAndName }) => typeKeyAndName('no number', 'much too long for this table'),

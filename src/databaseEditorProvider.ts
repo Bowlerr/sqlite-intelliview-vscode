@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import { isDeepStrictEqual } from 'util';
 import { hasChangedSince } from './databaseFileState';
 import { announceEdit, DatabaseService, forgetHistory, OutdatedCellError, OutdatedRowError, RowIdentity, RowValues } from './databaseService';
 import { DatabaseWatcher } from './databaseWatcher';
@@ -306,6 +307,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     return;
                 }
                 case 'updateCellData':
+                    this.forgetOpenCell(webviewPanel, e);
                     this.handleCellUpdateRequest(webviewPanel, databasePath, e.tableName, e.requestId, e.rowIdentity, e.columnName, e.newValue, e.key, e.expectedValue, e.expectedRow);
                     return;
                 case 'deleteRow':
@@ -886,6 +888,15 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         this.openCells.delete(webviewPanel);
         if (openCells) {
             await this.saveEditsOfClosedPage(webviewPanel, openCells.databasePath, openCells.edits);
+        }
+    }
+
+    /** A cell that is being saved is not open any more. The page says so in its next message, but its editor can be closed before that. */
+    private forgetOpenCell(webviewPanel: vscode.WebviewPanel, { tableName, rowIdentity, columnName }: Pick<OpenCellEdit, 'tableName' | 'rowIdentity' | 'columnName'>): void {
+        const openCells = this.openCells.get(webviewPanel);
+        if (openCells) {
+            openCells.edits = openCells.edits.filter(edit =>
+                !isDeepStrictEqual([edit.tableName, edit.rowIdentity, edit.columnName], [tableName, rowIdentity, columnName]));
         }
     }
 
