@@ -809,6 +809,32 @@ suite('Changes by another program', function () {
         });
     }
 
+    test('if something else in a row that was saved again is different, the user is asked', async () => {
+        const program = start();
+        await program.run("CREATE TABLE settings(key TEXT PRIMARY KEY, value, saved_at); INSERT INTO settings VALUES ('theme','dark',1),('language','en',1)");
+        await service.openDatabase(databasePath);
+        const settings = await service.getTableData('settings'), [theme, language] = [shownRow(settings, 0), shownRow(settings, 1)];
+        await program.run("INSERT OR REPLACE INTO settings VALUES ('theme','light',1),('language','en',2)");
+        await assert.rejects(service.updateCellData('settings', theme.identity, 'value', 'blue', 'dark', theme.row), { message: 'This cell was changed to "light" meanwhile. Nothing was saved.' });
+        let refusal: OutdatedCellError | undefined;
+        await assert.rejects(service.updateCellData('settings', language.identity, 'value', 'de', 'en', language.row), (error: OutdatedCellError) => {
+            refusal = error;
+            return error.message === anotherRow('"saved_at" is now 2');
+        });
+        await service.updateCellData('settings', refusal!.identity, 'value', 'de', 'en', refusal!.row);
+        assert.strictEqual(await program.run('SELECT * FROM settings'), 'theme|light|1 language|de|2');
+    });
+
+    test('but not if another program has exchanged the keys of two rows', async () => {
+        const program = start();
+        await program.run("CREATE TABLE people(code TEXT PRIMARY KEY, name, note); INSERT INTO people VALUES ('a','Ann',NULL),('b','Ben',NULL)");
+        await service.openDatabase(databasePath);
+        const { identity, row } = shownRow(await service.getTableData('people'), 0);
+        await program.run("UPDATE people SET code = NULL WHERE name = 'Ann'; UPDATE people SET code = 'a' WHERE name = 'Ben'; UPDATE people SET code = 'b' WHERE name = 'Ann'");
+        await assert.rejects(service.updateCellData('people', identity, 'note', 'about Ann', null, row), { message: anotherRow('"code" is now "b"') });
+        assert.strictEqual(await program.run('SELECT * FROM people'), 'b|Ann| a|Ben|');
+    });
+
     test('a key that was typed here does not lead to its new row from an older one', async () => {
         const program = start();
         await program.run("CREATE TABLE settings(key TEXT PRIMARY KEY, value); INSERT INTO settings VALUES ('theme','dark'),('language','en')");

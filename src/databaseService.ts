@@ -159,6 +159,13 @@ interface OwnChange {
 }
 const nameRow = (tableName: string, { parts }: RowIdentity): string => JSON.stringify([tableName, parts]);
 
+/** Where a row is after everything that was done to it here */
+interface FollowedRow {
+    identity: RowIdentity;
+    /** Columns in which something was replaced that the page had not shown. A key among them does not tell any more that it is the same row. */
+    unseen: Set<string>;
+}
+
 /** What an edit has left in the row that it has changed */
 interface EditedRow {
     result: CellUpdateResult;
@@ -1155,9 +1162,8 @@ export class DatabaseService {
     /**
      * Follow a row through all changes here since the page got it.
      * @param shownRow What the user knows about it. This is brought up to date.
-     * @returns Where the row is now, and the columns in which something was replaced that the page had not shown
      */
-    private followRow(tableName: string, identity: RowIdentity, shownRow: Map<string, unknown>, page?: object): { identity: RowIdentity; unseen: Set<string> } {
+    private followRow(tableName: string, identity: RowIdentity, shownRow: Map<string, unknown>, page?: object): FollowedRow {
         const unseen = new Set<string>();
         let row: string | undefined = nameRow(tableName, identity);
         for (const change of this.history.filter(({ revision }) => revision > identity.revision!)) {
@@ -1187,19 +1193,32 @@ export class DatabaseService {
      * If a table with rowids also has a real key, that finds the row, because the rowid can be another one by now: programs save
      * a row again with INSERT OR REPLACE, or fill the whole table anew. But once a key was typed here, it can be that of another row.
      */
-    private findByKey(tableName: string, { columns, nullableKey = [] }: TableIdentityDefinition, identity: RowIdentity, shownRow: Map<string, unknown>): RowIdentity {
+    private findByKey(tableName: string, { columns, nullableKey = [] }: TableIdentityDefinition, { identity, unseen }: FollowedRow, shownRow: Map<string, unknown>, columnName: string): RowIdentity {
         const key = nullableKey.map(column => (shownRow.get(column) ?? null) as SQLiteValue);
         const wasTyped = this.history.some(({ revision, values }) => revision > identity.revision! && nullableKey.some(column => values.has(column)));
         if (!key.length || key.includes(null) || wasTyped || identity.revision! >= this.revision) {
             return identity;
         }
         const statement = this.db.prepare(`SELECT ${this.quoteIdentifier(columns[0])} FROM ${this.quoteIdentifier(tableName)} WHERE ${this.identityWhereClause(nullableKey)}`);
+        let found = identity;
         try {
             statement.bind(this.identityParameters(key));
-            return statement.step() ? { ...identity, parts: [{ column: columns[0], value: this.serializeIdentityValue(this.readStatementRow(statement, true)[0]) }] } : identity;
+            if (statement.step()) {
+                found = { ...identity, parts: [{ column: columns[0], value: this.serializeIdentityValue(this.readStatementRow(statement, true)[0]) }] };
+            }
         } finally {
             statement.free();
         }
+        const isAsShown = (row: RowIdentity) => {
+            const values = this.readShownRow(tableName, row)?.values;
+            return !!values && [...shownRow].every(([column, value]) => column === columnName || nullableKey.includes(column) || isSame(values.get(column), value));
+        };
+        if (nameRow(tableName, found) === nameRow(tableName, identity) || isAsShown(found)) {
+            return found;
+        }
+        // If something else is different too, the key alone proves nothing. Another program can also have exchanged the keys of two rows.
+        nullableKey.forEach(column => unseen.add(column));
+        return isAsShown(identity) ? identity : found;
     }
 
     /**
@@ -1270,7 +1289,7 @@ export class DatabaseService {
         }
 
         const shownRow = new Map(expectedRow), followed = this.followRow(tableName, identity, shownRow, page);
-        identity = this.findByKey(tableName, definition, followed.identity, shownRow);
+        identity = this.findByKey(tableName, definition, followed, shownRow, columnName);
         // An attempt that is not in the file now was not saved. If the next one is, its own revision counts, because the page can
         // get rows in between.
         const saved = unconfirmed.splice(0).find(edit => this.isSaved(edit, tableName, identity));
