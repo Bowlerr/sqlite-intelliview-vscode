@@ -544,13 +544,13 @@ export class DatabaseService {
         if (!this.db || !this.currentDatabasePath) {
             throw new Error('Database not opened');
         }
-        const state = readDatabaseFileState(this.currentDatabasePath);
+        const state = readDatabaseFileState(this.currentDatabasePath, true);
         const current = new DatabaseService(this.readRowLimit);
         try {
             await current.readDatabase(this.currentDatabasePath, this.currentEncryptionKey ?? undefined);
         } catch (error) {
             // If another program was writing just then, only a part of its change has been read.
-            throw readDatabaseFileState(this.currentDatabasePath) === state ? asFileChangedError(error) : new FileChangedError();
+            throw readDatabaseFileState(this.currentDatabasePath, true) === state ? asFileChangedError(error) : new FileChangedError();
         }
         if (!this.db) {
             current.closeDatabase();
@@ -686,7 +686,7 @@ export class DatabaseService {
             throwIfClosed();
             // Taken before reading, so that a change made while reading counts as new. In the middle
             // of a transaction, the file can hold a part of its changes, so it has to be read again.
-            this.lastFileState = isPartlyChanged(databasePath) ? undefined : readDatabaseFileState(databasePath);
+            this.lastFileState = isPartlyChanged(databasePath) ? undefined : readDatabaseFileState(databasePath, true);
 
             if (neededKey() !== encryptionKey) {
                 // The file was replaced meanwhile. The new one may have a -wal file of its own, which needs the other program.

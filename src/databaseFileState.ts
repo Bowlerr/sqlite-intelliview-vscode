@@ -5,16 +5,17 @@ import { followLink, getWalFilePaths } from './walUtils';
 /**
  * Describes what a database holds on disk: its main file, and the changes that wait in its -wal file.
  * Two results are the same as long as nobody has written to the database in between.
+ * @param isOnlyForDisplay Whether the times of a file may tell that nobody has touched it. Before something is written, its content has to.
  */
-export function readDatabaseFileState(databasePath: string): string | undefined {
-    const main = describeFile(databasePath);
+export function readDatabaseFileState(databasePath: string, isOnlyForDisplay = false): string | undefined {
+    const main = describeFile(databasePath, isOnlyForDisplay);
     const wal = describeWal(databasePath);
     return main === undefined || wal === undefined ? main : `${main} ${wal}`;
 }
 
-/** Whether a database holds something else than when its state was read. */
+/** Whether a database holds something else than when its state was read, so that what is on screen is out of date. */
 export function hasChangedSince(fileState: string | undefined, databasePath: string): boolean {
-    const current = readDatabaseFileState(databasePath);
+    const current = readDatabaseFileState(databasePath, true);
     return current !== fileState && (current === undefined || current !== describeMainFile(fileState));
 }
 
@@ -85,17 +86,36 @@ function describeWal(databasePath: string): string | undefined {
     return wal?.startsWith('0:') ? undefined : wal;
 }
 
-function describeFile(filePath: string): string | undefined {
+/**
+ * What was in files that nobody had touched for a while when they were read, by path. A database can be very large, its files change
+ * often, and VS Code stands still while one is read.
+ */
+const knownContents = new Map<string, { version: string; hash: string }>();
+
+function describeFile(filePath: string, trustsTimes = false): string | undefined {
     let file: number | undefined;
     try {
+        const now = BigInt(Date.now()) * 1_000_000n;
         file = fs.openSync(filePath, 'r');
-        const { size, mtimeNs } = fs.fstatSync(file, { bigint: true });
+        const { ino, size, mtimeNs, ctimeNs } = fs.fstatSync(file, { bigint: true });
         // Some disks keep times in steps of up to two seconds. SQLite counts the changes of an ordinary
         // database in its header, but not in WAL mode, and the header of an encrypted database can't be read.
         const header = Buffer.alloc(100);
         fs.readSync(file, header, 0, header.length, 0);
         const countsChanges = header.toString('latin1', 0, 15) === 'SQLite format 3' && header[18] === 1;
-        return `${size}:${mtimeNs}:${countsChanges ? header.toString('base64') : hashContent(file)}`;
+        if (countsChanges) {
+            return `${size}:${mtimeNs}:${header.toString('base64')}`;
+        }
+        const version = `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+        const known = trustsTimes ? knownContents.get(filePath) : undefined;
+        const hash = known?.version === version ? known.hash : hashContent(file);
+        knownContents.delete(filePath);
+        // Another change within the same step of the clock would leave the times as they are.
+        const step = [mtimeNs, ctimeNs].some(time => time % 1_000_000_000n !== 0n) ? 100_000_000n : 3_000_000_000n;
+        if (now - mtimeNs > step && now - ctimeNs > step) {
+            knownContents.set(filePath, { version, hash });
+        }
+        return `${size}:${mtimeNs}:${hash}`;
     } catch {
         return undefined;
     } finally {

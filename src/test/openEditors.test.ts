@@ -474,6 +474,71 @@ suite('Several editors of one database', function () {
         await editor.showTable('visits');
     });
 
+    suite('a database in WAL mode, which can be very large', () => {
+        // Replacing a function here replaces it for the extension too.
+        const originalFs = require('fs') as typeof fs;
+        const { readSync } = originalFs;
+        let editor: Editor;
+        let size: number;
+
+        setup(async () => {
+            const content = change('CREATE TABLE pictures(content); INSERT INTO pictures VALUES (zeroblob(3000000))');
+            // SQLite does not count the changes of such a database in its header.
+            fs.writeFileSync(databasePath, content.fill(2, 18, 20));
+            size = content.length;
+            editor = await open(file());
+        });
+
+        teardown(() => { originalFs.readSync = readSync; });
+
+        /** Returns how often this reads the whole file. VS Code can do nothing else meanwhile. */
+        async function countReadings(work: () => unknown): Promise<number> {
+            await new Promise(resolve => setTimeout(resolve, 300)); // VS Code reports a change only after a while.
+            let bytes = 0;
+            originalFs.readSync = (...parameters: any[]) => {
+                const length = (readSync as (...parameters: any[]) => number)(...parameters);
+                bytes += length;
+                return length;
+            };
+            await work();
+            originalFs.readSync = readSync;
+            return Math.round(bytes / size);
+        }
+
+        test('is not read again whenever something has only touched it', async () => {
+            // A program that merely reads creates two files beside the database, and deletes them again.
+            const readings = await countReadings(() => { for (let event = 0; event < 10; event++) { reportChange(); } });
+            assert.ok(readings <= 1, `The file was read ${readings} times, although nothing has changed`);
+        });
+
+        test('is not read over and over for one change', async () => {
+            change("UPDATE people SET name = 'changed' WHERE id = 1");
+            const readings = await countReadings(async () => {
+                reportChange();
+                assert.deepStrictEqual(names(await editor.answer('tableData')), ['changed', 'two']);
+            });
+            assert.ok(readings <= 2, `The file was read ${readings} times for one change`);
+        });
+
+        test('is compared as a whole before it is written, whatever its times say', async () => {
+            const rows = await editor.showTable('people');
+            await countReadings(reportChange);
+            const content = fs.readFileSync(databasePath), { mtimeNs, ctimeNs } = fs.statSync(databasePath, { bigint: true });
+            Buffer.from('TWO').copy(content, content.indexOf('two'));
+            fs.writeFileSync(databasePath, content);
+            // The clock of a network drive can stand still for a while, for example.
+            const { fstatSync } = originalFs;
+            Object.assign(originalFs, { fstatSync: (file: number, options: object) => Object.assign(fstatSync(file, options as { bigint: true }), { mtimeNs, ctimeNs }) });
+            try {
+                editor.send(editOfFirst(rows, 'mine'));
+                await editor.answer('cellUpdateSuccess');
+            } finally {
+                Object.assign(originalFs, { fstatSync });
+            }
+            assert.deepStrictEqual(readNames(), ['mine', 'TWO']);
+        });
+    });
+
     test('changes that arrive while the file is read again are read together', async () => {
         const editor = await open(file());
         const connection = provider.findConnection(databasePath);
