@@ -789,6 +789,35 @@ suite('Changes by another program', function () {
         assert.strictEqual(await program.run('SELECT * FROM people'), 'AB|theirs|11 |theirs|12');
     });
 
+    test('but not by a key that the user has typed over that of another row', async () => {
+        const program = start();
+        await program.run("CREATE TABLE people(code TEXT PRIMARY KEY, name, note); INSERT INTO people VALUES ('a','Ann',NULL),('c','Cat',NULL)");
+        await service.openDatabase(databasePath);
+        const { identity, row } = shownRow(await service.getTableData('people'), 1);
+        await program.run("DELETE FROM people WHERE code = 'c'; INSERT INTO people VALUES ('d','Dan',NULL)");
+        let refusal: OutdatedCellError | undefined;
+        await assert.rejects(service.updateCellData('people', identity, 'code', 'c2', 'c', row), (error: OutdatedCellError) => {
+            refusal = error;
+            return error.message === anotherRow('"name" is now "Dan", and this cell holds "d"');
+        });
+        await service.updateCellData('people', refusal!.identity, 'code', 'c2', refusal!.value, refusal!.row);
+        await assert.rejects(service.updateCellData('people', identity, 'note', 'allergic to nuts', null, row), { message: anotherRow('"name" is now "Dan"') });
+        assert.strictEqual(await program.run('SELECT * FROM people'), 'a|Ann| c2|Dan|');
+    });
+
+    test('a row is found by an older spelling of its key and by the current one, if both are the same for SQLite', async () => {
+        const program = start();
+        await program.run("CREATE TABLE codes(code TEXT PRIMARY KEY NOT NULL COLLATE NOCASE, name, note); INSERT INTO codes VALUES ('fr','French',NULL)");
+        await service.openDatabase(databasePath);
+        const older = shownRow(await service.getTableData('codes'), 0);
+        await program.run("UPDATE codes SET code = 'FR'");
+        await service.readOutsideChanges();
+        const current = shownRow(await service.getTableData('codes'), 0);
+        await service.updateCellData('codes', older.identity, 'note', 'typed', null, older.row);
+        await service.updateCellData('codes', current.identity, 'name', 'typed too', 'French', current.row);
+        assert.strictEqual(await program.run('SELECT * FROM codes'), 'FR|typed too|typed');
+    });
+
     for (const [when, onceAtThatMoment] of Object.entries<(newPath: string) => void>({
         'right before a save': newPath => {
             const takeInOutsideChanges = (service as any).takeInOutsideChanges.bind(service);

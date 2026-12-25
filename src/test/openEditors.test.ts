@@ -144,9 +144,9 @@ suite('Several editors of one database', function () {
     }
 
     const names = (message: Message) => message.data.map((row: unknown[]) => row[1]);
-    const editOfFirst = (rows: Message, newValue: string) => ({
-        type: 'updateCellData', tableName: 'people', requestId: newValue, rowIdentity: rows.rowIdentities[0], columnName: 'name',
-        newValue, expectedValue: rows.data[0][1]
+    const editOfFirst = (rows: Message, newValue: string, columnName = 'name') => ({
+        type: 'updateCellData', tableName: rows.tableName, requestId: newValue, rowIdentity: rows.rowIdentities[0], columnName, newValue,
+        expectedValue: rows.data[0][rows.columns.indexOf(columnName)], expectedRow: rows.columns.map((name: string, index: number) => [name, rows.data[0][index]])
     });
 
     test('an editor still shows changes by another program after a diff of the file was closed', async () => {
@@ -309,17 +309,40 @@ suite('Several editors of one database', function () {
         change("CREATE TABLE tasks(id INTEGER PRIMARY KEY, title, status); INSERT INTO tasks VALUES (1,'Write report','todo')");
         const [first, second] = [await open(file(), 'tasks'), await open(file(), 'tasks')];
         const rows = await second.showTable('tasks');
-        const save = (editor: Editor, column: number, newValue: string) => {
-            editor.send({
-                type: 'updateCellData', tableName: 'tasks', requestId: newValue, rowIdentity: rows.rowIdentities[0], columnName: rows.columns[column], newValue,
-                expectedValue: rows.data[0][column], expectedRow: rows.columns.map((name: string, index: number) => [name, rows.data[0][index]])
-            });
-            return editor.answer('cellUpdateSuccess');
-        };
-        await save(first, 1, 'Send report');
+        first.send(editOfFirst(rows, 'Send report', 'title'));
+        await first.answer('cellUpdateSuccess');
         change('INSERT INTO visits VALUES (7)');
-        await save(second, 2, 'done');
+        second.send(editOfFirst(rows, 'done', 'status'));
+        await second.answer('cellUpdateSuccess');
         assert.deepStrictEqual((await first.answer('tableData', ({ data }) => data[0][2] === 'done')).data, [[1, 'Send report', 'done']]);
+    });
+
+    test('but it does not hide from the other one that another row has taken its place', async () => {
+        change("CREATE TABLE tasks(id INTEGER PRIMARY KEY, title, status); INSERT INTO tasks VALUES (1,'Write report','todo')");
+        const [first, second] = [await open(file(), 'tasks'), await open(file(), 'tasks')];
+        const oldRows = await second.showTable('tasks');
+        change("DELETE FROM tasks; INSERT INTO tasks(title, status) VALUES ('Pay rent','todo')");
+        reportChange();
+        first.send(editOfFirst(await first.answer('tableData'), 'Pay the rent', 'title'));
+        await first.answer('cellUpdateSuccess');
+        second.send(editOfFirst(oldRows, 'done', 'status'));
+        assert.strictEqual((await second.answer('cellUpdateError')).message,
+            'This row was changed meanwhile, or another row has taken its place: its "title" is now "Pay the rent". Nothing was saved.');
+    });
+
+    test('an open cell is saved when its editor is closed, although the user has replaced a newer value beside it', async () => {
+        change("CREATE TABLE tasks(id INTEGER PRIMARY KEY, title, status); INSERT INTO tasks VALUES (1,'Write report','todo')");
+        const editor = await open(file(), 'tasks');
+        const rows = await editor.showTable('tasks'), edit = editOfFirst(rows, 'Send report', 'title');
+        editor.send({ type: 'openCellsChanged', edits: [editOfFirst(rows, 'done', 'status')] });
+        change("UPDATE tasks SET title = 'Write the report'");
+        editor.send(edit);
+        const { rowIdentity, row, currentValue } = await editor.answer('cellUpdateError');
+        editor.send({ ...edit, rowIdentity, expectedRow: row, expectedValue: currentValue });
+        await editor.answer('cellUpdateSuccess');
+        editor.send({ type: 'openCellsChanged', edits: [editOfFirst(rows, 'done', 'status')] });
+        editor.close();
+        assert.deepStrictEqual((await (await open(file(), 'visits')).showTable('tasks')).data, [[1, 'Send report', 'done']]);
     });
 
     test('a refused deletion says so without an introduction, and shows the current rows', async () => {

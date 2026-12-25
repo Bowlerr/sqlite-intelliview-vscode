@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { hasChangedSince } from './databaseFileState';
-import { announceEdit, DatabaseService, OutdatedCellError, OutdatedRowError, RowIdentity, RowValues } from './databaseService';
+import { announceEdit, DatabaseService, forgetHistory, OutdatedCellError, OutdatedRowError, RowIdentity, RowValues } from './databaseService';
 import { DatabaseWatcher } from './databaseWatcher';
 import { isUnencryptedDatabase } from './isUnencryptedDatabase';
 import { plainText } from './plainText';
@@ -196,6 +196,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             uri,
             dispose: () => {
                 this.closeConnection(databasePath);
+                void forgetHistory(databasePath);
                 if (isFile) {
                     this.databaseWatcher.removeWatcher(databasePath);
                 }
@@ -881,18 +882,18 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         const openCells = this.openCells.get(webviewPanel);
         this.openCells.delete(webviewPanel);
         if (openCells) {
-            await this.saveEditsOfClosedPage(openCells.databasePath, openCells.edits);
+            await this.saveEditsOfClosedPage(webviewPanel, openCells.databasePath, openCells.edits);
         }
     }
 
-    private async saveEditsOfClosedPage(databasePath: string, edits: OpenCellEdit[]): Promise<void> {
+    private async saveEditsOfClosedPage(webviewPanel: vscode.WebviewPanel, databasePath: string, edits: OpenCellEdit[]): Promise<void> {
         edits.filter(edit => edit.error).forEach(edit => this.reportUnsavedChange(databasePath, new Error(edit.error)));
         const validEdits = edits.filter(edit => !edit.error);
         if (!validEdits.length) {
             return;
         }
         const save = (dbService: DatabaseService) => Promise.all(validEdits.map(edit =>
-            dbService.updateCellData(edit.tableName, edit.rowIdentity, edit.columnName, edit.newValue, edit.expectedValue, edit.expectedRow)
+            dbService.updateCellData(edit.tableName, edit.rowIdentity, edit.columnName, edit.newValue, edit.expectedValue, edit.expectedRow, webviewPanel)
                 .catch(error => this.reportUnsavedChange(databasePath, error))
         ));
         try {
@@ -922,7 +923,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         try {
             dbService = await this.getConnectionForEdits(databasePath, key);
             revision = dbService.revision;
-            const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue, expectedValue, expectedRow);
+            const updateResult = await dbService.updateCellData(tableName, rowIdentity, columnName, newValue, expectedValue, expectedRow, webviewPanel);
 
             // Send success response
             if (!this.closedPanels.has(webviewPanel)) {
@@ -944,7 +945,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             if (this.closedPanels.has(webviewPanel)) {
                 if (!dbService) {
                     // After a reload, closing the editor can end the opening that this edit was waiting for.
-                    await this.saveEditsOfClosedPage(databasePath, [{ tableName, rowIdentity, columnName, newValue, expectedValue, expectedRow, key: knownKey }]);
+                    await this.saveEditsOfClosedPage(webviewPanel, databasePath, [{ tableName, rowIdentity, columnName, newValue, expectedValue, expectedRow, key: knownKey }]);
                     return;
                 }
                 this.reportUnsavedChange(databasePath, error);

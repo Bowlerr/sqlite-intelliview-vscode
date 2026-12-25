@@ -152,6 +152,8 @@ interface OwnChange {
     newRow?: string;
     /** The edited cell */
     column?: string;
+    /** Where it was edited */
+    page?: WeakRef<object>;
     /** What that cell holds before and after that, and the others that a trigger has changed. */
     values: Map<string, [before: unknown, after: unknown]>;
 }
@@ -219,6 +221,12 @@ interface FileHistory {
 
 /** By path */
 const histories = new Map<string, FileHistory>();
+
+/** Nobody needs to know what has happened to a file once no page shows it any more. The edits of the last page come first. */
+export async function forgetHistory(databasePath: string): Promise<void> {
+    await unfinishedEdits.get(databasePath);
+    histories.delete(databasePath);
+}
 
 export class DatabaseService {
     private db: any = null;
@@ -1110,10 +1118,11 @@ export class DatabaseService {
     /**
      * @param expectedValue What the user sees in the cell. Nothing is saved if the database holds something else by now.
      * @param expectedRow What the user knew about the whole row when it got its identity. It is compared if the row is only found by a number from SQLite.
+     * @param page Where the user has typed this
      */
-    async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown, expectedRow?: RowValues): Promise<CellUpdateResult> {
+    async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown, expectedRow?: RowValues, page?: object): Promise<CellUpdateResult> {
         const unconfirmed: EditedRow[] = [];
-        return this.editCurrentFile(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue, expectedRow, unconfirmed));
+        return this.editCurrentFile(() => this.updateCellDataSerialized(tableName, identity, columnName, newValue, expectedValue, expectedRow, page, unconfirmed));
     }
 
     /** A whole row as the page gets it, if there is such a row. */
@@ -1144,18 +1153,23 @@ export class DatabaseService {
     /**
      * Follow a row through all changes here since the page got it.
      * @param shownRow What the user knows about it. This is brought up to date.
-     * @returns Where the row is now
+     * @returns Where the row is now, and the columns in which something was replaced that the page had not shown
      */
-    private followRow(tableName: string, identity: RowIdentity, shownRow: Map<string, unknown>): RowIdentity {
+    private followRow(tableName: string, identity: RowIdentity, shownRow: Map<string, unknown>, page?: object): { identity: RowIdentity; unseen: Set<string> } {
+        const unseen = new Set<string>();
         let row: string | undefined = nameRow(tableName, identity);
         for (const change of this.history.changes.filter(({ revision }) => revision > identity.revision!)) {
             if (change.row === row) {
                 row = change.newRow;
                 for (const [column, [before, after]] of change.values) {
-                    // The user knows what was typed, whatever it has replaced.
-                    if (column === change.column || isSame(shownRow.get(column), before)) {
-                        shownRow.set(column, after);
+                    if (!isSame(shownRow.get(column), before)) {
+                        unseen.add(column);
+                        // The user only knows what was typed in this page itself.
+                        if (column !== change.column || change.page?.deref() !== page) {
+                            continue;
+                        }
                     }
+                    shownRow.set(column, after);
                 }
             } else if (change.newRow === row) {
                 row = undefined; // Another row could only get its key because it was gone.
@@ -1164,7 +1178,7 @@ export class DatabaseService {
                 throw new OutdatedRowError(NO_SUCH_ROW);
             }
         }
-        return { ...identity, parts: JSON.parse(row)[1] };
+        return { identity: { ...identity, parts: JSON.parse(row)[1] }, unseen };
     }
 
     /**
@@ -1172,7 +1186,7 @@ export class DatabaseService {
      * @param shownRow What the user knows about the whole row. It has only the columns that are to be compared.
      */
     private findObjection({ kind, isNumbered, nullableKey }: TableIdentityDefinition, identity: RowIdentity, { values, largeIntegers }: ShownRow,
-        columnName: string, shownValue: unknown, shownRow: Map<string, unknown>): Error | undefined {
+        columnName: string, shownValue: unknown, shownRow: Map<string, unknown>, unseen: Set<string>): Error | undefined {
         const isShown = (column: string) => isSame(values.get(column), column === columnName ? shownValue : shownRow.get(column));
         const describe = (column: string) => describeValue(values.get(column)!, largeIntegers.has(column));
         const refuse = (reason: string, changedColumns: string[], mayBeOtherRow: boolean) => new OutdatedCellError(
@@ -1181,11 +1195,12 @@ export class DatabaseService {
 
         // Once the file was read again, the number can belong to another row, for example a new one with the same title. Only the user
         // may know if anything else in the row is different. A rowid means even less: VACUUM can give all of them to other
-        // rows, and so does every reading of an encrypted file. But a table with rowids can also have a real key.
+        // rows, and so does every reading of an encrypted file. But a table with rowids can also have a real key. It says nothing
+        // if the user has typed it over another one.
         if (isNumbered && !(identity.revision! >= this.revision)) {
             const changed = [...new Set([...shownRow.keys(), columnName])].filter(column => !isShown(column));
             const others = changed.filter(column => column !== columnName);
-            const hasSameKey = !!nullableKey?.length && nullableKey.every(column => values.get(column) !== null && isShown(column));
+            const hasSameKey = !!nullableKey?.length && nullableKey.every(column => values.get(column) !== null && isShown(column) && !unseen.has(column));
             if (!hasSameKey && (kind === 'rowid' ? changed : others).length > 0) {
                 const telling = others.find(column => isWord(values.get(column))) ?? others[0] ?? columnName;
                 const news = values.has(telling) ? `is now ${describe(telling)}` : 'no longer exists';
@@ -1206,7 +1221,7 @@ export class DatabaseService {
         return !!row && isAsLeft(row) && (!oldRow || isAsLeft(oldRow));
     }
 
-    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue: unknown, expectedRow: RowValues | undefined, unconfirmed: EditedRow[]): Promise<CellUpdateResult> {
+    private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue: unknown, expectedRow: RowValues | undefined, page: object | undefined, unconfirmed: EditedRow[]): Promise<CellUpdateResult> {
         if (!this.db) {
             throw new Error('Database not opened');
         }
@@ -1233,8 +1248,8 @@ export class DatabaseService {
             throw new Error('The selected row identity is incomplete or no longer matches the table schema. Refresh the table and try again.');
         }
 
-        const shownRow = new Map(expectedRow);
-        identity = this.followRow(tableName, identity, shownRow);
+        const shownRow = new Map(expectedRow), followed = this.followRow(tableName, identity, shownRow, page);
+        identity = followed.identity;
         const saved = unconfirmed.find(edit => this.isSaved(edit, tableName, identity));
         if (saved) {
             this.history.changes.push(saved.change);
@@ -1242,7 +1257,7 @@ export class DatabaseService {
         }
         const before = this.readShownRow(tableName, identity);
         if (expectedValue !== undefined) {
-            const objection = before ? this.findObjection(definition, identity, before, columnName, expectedValue, shownRow) : new OutdatedRowError(NO_SUCH_ROW);
+            const objection = before ? this.findObjection(definition, identity, before, columnName, expectedValue, shownRow, followed.unseen) : new OutdatedRowError(NO_SUCH_ROW);
             if (objection) {
                 throw objection;
             }
@@ -1303,14 +1318,17 @@ export class DatabaseService {
             const isLargeInteger = typeof storedRow[0] === 'bigint' && !Number.isSafeInteger(Number(storedRow[0]));
             const { values } = this.readShownRow(tableName, nextIdentity)!;
             const changedValues = [...values].filter(([column, value]) => column === columnName || !isSame(value, before!.values.get(column)));
+            const newRow = nameRow(tableName, nextIdentity);
             edited = {
                 result: { changes, identity: nextIdentity, value: storedValue, isLargeInteger },
                 values,
                 change: {
                     revision: revisions,
-                    row: nameRow(tableName, identity),
-                    newRow: nameRow(tableName, nextIdentity),
+                    // The page can know a key by another spelling, like "abc" for "ABC" with COLLATE NOCASE.
+                    row: definition.columns.includes(columnName) ? nameRow(tableName, identity) : newRow,
+                    newRow,
                     column: columnName,
+                    page: page && new WeakRef(page),
                     values: new Map(changedValues.map(([column, value]) => [column, [shortenValue(before!.values.get(column)), shortenValue(value)]]))
                 }
             };

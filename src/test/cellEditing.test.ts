@@ -518,7 +518,7 @@ suite('Stable cell editing', function () {
         const key = { ...edit, columnName: 'id', expectedValue: 1 };
         const nextEvent = () => new Promise(resolve => setImmediate(resolve)); // VS Code reports one thing at a time
         const editor = {
-            provider, receive,
+            provider, receive, rowIdentity: rowIdentity!,
             /** Resolves when everything is done that was asked for. */
             finish: () => Promise.all(running),
             type: (newValue: string, details = {}) => receive({ type: 'openCellsChanged', edits: [{ ...edit, newValue, ...details }] }),
@@ -643,6 +643,20 @@ suite('Stable cell editing', function () {
         editor.type('typed', row);
         await editor.close();
         assert.deepStrictEqual(readRows('SELECT * FROM records'), [{ id: 7, name: 'typed' }]);
+    });
+
+    test('what was changed in a file is forgotten once its last editor is closed', async () => {
+        const editor = await openEditor();
+        const saveInOldRow = async () => {
+            const next = new DatabaseService();
+            await next.openDatabase(databasePath);
+            return next.updateCellData('records', editor.rowIdentity, 'name', 'typed', 'short').finally(() => next.closeDatabase());
+        };
+        await editor.saveKey('7');
+        await editor.finish();
+        await saveInOldRow();
+        await editor.close();
+        await assert.rejects(saveInOldRow(), /No row was updated/);
     });
 
     test('an edit that was waiting for the database to be read again is saved when its editor is closed', async () => {
