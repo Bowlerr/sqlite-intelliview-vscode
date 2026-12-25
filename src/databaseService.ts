@@ -520,7 +520,7 @@ export class DatabaseService {
         return sqlite3 ? lockDatabase(sqlite3.command, databasePath, null, forOverwriting).catch(error => {
             // On some drives, programs can't share memory. In WAL mode they need it, unless one has the file for itself.
             if (/disk I\/O error/.test(String(error)) && !forOverwriting) {
-                return lockDatabase(sqlite3.command, databasePath, null, true);
+                return lockDatabase(sqlite3.command, databasePath, null, true).catch(() => { throw error; });
             }
             throw error;
         }).catch(error => {

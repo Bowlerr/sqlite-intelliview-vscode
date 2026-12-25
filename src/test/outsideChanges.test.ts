@@ -1091,7 +1091,7 @@ suite('Changes by another program', function () {
     }
 
     test('an error of the disk is reported as such, and edits work again once it is gone', async function () {
-        if (process.platform === 'win32') {
+        if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
             this.skip(); // The program is a shell script.
         }
         const program = start();
