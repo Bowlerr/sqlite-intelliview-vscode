@@ -794,6 +794,32 @@ suite('Changes by another program', function () {
         assert.strictEqual(await program.run('SELECT * FROM people'), 'AB|theirs|11 |theirs|12');
     });
 
+    for (const [what, statements] of Object.entries({
+        'saved all rows again': "INSERT OR REPLACE INTO settings VALUES ('theme','dark'),('language','en'),('size','12')",
+        'filled the table again in another order': "DELETE FROM settings; INSERT INTO settings VALUES ('size','12'),('theme','dark'),('language','en')"
+    })) {
+        test(`also if another program has ${what}, which gives them other rowids`, async () => {
+            const program = start();
+            await program.run("CREATE TABLE settings(key TEXT PRIMARY KEY, value); INSERT INTO settings VALUES ('theme','dark'),('language','en'),('size','12')");
+            await service.openDatabase(databasePath);
+            const { identity, row } = shownRow(await service.getTableData('settings'), 1);
+            await program.run(statements);
+            await service.updateCellData('settings', identity, 'value', 'de', 'en', row);
+            assert.strictEqual(await program.run('SELECT * FROM settings ORDER BY key'), 'language|de size|12 theme|dark');
+        });
+    }
+
+    test('a key that was typed here does not lead to its new row from an older one', async () => {
+        const program = start();
+        await program.run("CREATE TABLE settings(key TEXT PRIMARY KEY, value); INSERT INTO settings VALUES ('theme','dark'),('language','en')");
+        await service.openDatabase(databasePath);
+        const settings = await service.getTableData('settings'), [theme, language] = [shownRow(settings, 0), shownRow(settings, 1)];
+        await program.run("DELETE FROM settings WHERE key = 'theme'");
+        await service.updateCellData('settings', language.identity, 'key', 'theme', 'language', language.row);
+        await assert.rejects(service.updateCellData('settings', theme.identity, 'value', 'light', 'dark', theme.row), OutdatedRowError);
+        assert.strictEqual(await program.run('SELECT * FROM settings'), 'theme|en');
+    });
+
     test('but not by a key that the user has typed over that of another row', async () => {
         const program = start();
         await program.run("CREATE TABLE people(code TEXT PRIMARY KEY, name, note); INSERT INTO people VALUES ('a','Ann',NULL),('c','Cat',NULL)");

@@ -1173,6 +1173,25 @@ export class DatabaseService {
     }
 
     /**
+     * If a table with rowids also has a real key, that finds the row, because the rowid can be another one by now: programs save
+     * a row again with INSERT OR REPLACE, or fill the whole table anew. But once a key was typed here, it can be that of another row.
+     */
+    private findByKey(tableName: string, { columns, nullableKey = [] }: TableIdentityDefinition, identity: RowIdentity, shownRow: Map<string, unknown>): RowIdentity {
+        const key = nullableKey.map(column => (shownRow.get(column) ?? null) as SQLiteValue);
+        const wasTyped = this.history.some(({ revision, values }) => revision > identity.revision! && nullableKey.some(column => values.has(column)));
+        if (!key.length || key.includes(null) || wasTyped || identity.revision! >= this.revision) {
+            return identity;
+        }
+        const statement = this.db.prepare(`SELECT ${this.quoteIdentifier(columns[0])} FROM ${this.quoteIdentifier(tableName)} WHERE ${this.identityWhereClause(nullableKey)}`);
+        try {
+            statement.bind(this.identityParameters(key));
+            return statement.step() ? { ...identity, parts: [{ column: columns[0], value: this.serializeIdentityValue(this.readStatementRow(statement, true)[0]) }] } : identity;
+        } finally {
+            statement.free();
+        }
+    }
+
+    /**
      * What speaks against an edit, if the database holds something else than the user sees.
      * @param shownRow What the user knows about the whole row. It has only the columns that are to be compared.
      */
@@ -1240,7 +1259,7 @@ export class DatabaseService {
         }
 
         const shownRow = new Map(expectedRow), followed = this.followRow(tableName, identity, shownRow, page);
-        identity = followed.identity;
+        identity = this.findByKey(tableName, definition, followed.identity, shownRow);
         // An attempt that is not in the file now was not saved. If the next one is, its own revision counts, because the page can
         // get rows in between.
         const saved = unconfirmed.splice(0).find(edit => this.isSaved(edit, tableName, identity));
