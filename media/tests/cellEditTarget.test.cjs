@@ -1601,6 +1601,11 @@ for (const [what, { change, text }] of Object.entries({
 
 const knownTexts = page => page.extension.knownTexts();
 
+test('a page says at once that it is new, before the extension could take its open cells for those of the page before it', async t => {
+  const page = await openDatabase(t);
+  assert.deepEqual(page.extension.askedForTables, [true]);
+});
+
 test('the extension does not count a cell as open while it is being saved, or it would save it twice', async t => {
   const page = await openDatabase(t);
   page.openFromSidebar('first');

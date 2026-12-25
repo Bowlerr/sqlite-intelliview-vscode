@@ -572,12 +572,11 @@
      * Load initial data
      */
     function loadInitialData() {
-      // Try initial connection without key first
-      setTimeout(() => {
-        if (typeof tryInitialConnection !== "undefined") {
-          tryInitialConnection();
-        }
-      }, 100);
+      // Try initial connection without key first. This has to be the first message of a page: until it arrives, the
+      // extension takes what a page says about open cells for a report of the page before it.
+      if (typeof tryInitialConnection !== "undefined") {
+        tryInitialConnection();
+      }
     }
 
     // Initialize when DOM is ready
