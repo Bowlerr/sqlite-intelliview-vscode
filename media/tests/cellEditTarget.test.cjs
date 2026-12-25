@@ -58,20 +58,26 @@ async function openDatabase(t, moreTables = {}) {
     pageSize: 1000,
     /** What the database changes by itself when a name is saved. */
     trigger: () => {},
-    /** How often the file was read. Until it is read again, a number belongs to the same row. */
+    /** Counts readings of the file and edits. Until it is read again, a number belongs to the same row. */
     revision: 1,
+    /** When the file was last read */
+    lastReading: 1,
     /** Another program changes a name. */
     changeFile(tableName, id, name) {
       tables[tableName][id] = name;
-      extension.revision++;
+      extension.readAgain();
       load(tableName, true, lastLoaded.page);
     },
     /** Another program deletes a row, and its number goes to a new one. */
     replaceRow(tableName, id, title, name = tables[tableName][id]) {
       tables[tableName][id] = name;
       extension.titles[`${tableName} ${id}`] = title;
-      extension.revision++;
+      extension.readAgain();
     },
+    /** Another program has changed something in the file. */
+    readAgain() { extension.lastReading = ++extension.revision; },
+    /** What it knows of the texts in open cells, by the current keys of their rows. */
+    knownTexts: () => Array.from(extension.openCells, ({ tableName, rowIdentity, columnName, newValue }) => [follow(tableName, rowIdentity), columnName, newValue]),
     titles: {},
     /** What it knows of the texts in open cells. It saves them if the editor is closed. src/test/cellEditing.test.ts checks how. */
     openCells: [],
@@ -97,6 +103,18 @@ async function openDatabase(t, moreTables = {}) {
   const columns = ['id', 'name', 'title'];
   const rowOf = (tableName, id) => [['id', id], ['name', tables[tableName][id]], ['title', extension.titles[`${tableName} ${id}`] ?? null]];
 
+  /** The page knows a row as it was when it was read. Like followRow in src/databaseService.ts, this follows it through all edits since. */
+  const ownChanges = [];
+  const follow = (tableName, { parts, revision }, shown = new Map()) => {
+    let id = parts[0].value;
+    for (const change of ownChanges.filter(change => change.revision > revision && change.tableName === tableName)) {
+      if (change.before.get('id') !== id) continue;
+      id = change.after.get('id');
+      for (const [column, value] of change.after) if (column === change.column || shown.get(column) === change.before.get(column)) shown.set(column, value);
+    }
+    return id;
+  };
+
   // Answers like DatabaseEditorProvider: a save reloads the last table asked for.
   let lastLoaded;
   const load = (tableName, preserveEditing = false, number = 1) => {
@@ -108,33 +126,40 @@ async function openDatabase(t, moreTables = {}) {
       rowIdentities: ids.map(value => ({ revision: extension.revision, kind: 'primaryKey', parts: [{ column: 'id', value }] })),
       page: number, pageSize, totalRows: all.length, totalRowsKnown: true, editable: true, deletable: true, preserveEditing });
   };
-  const save = ({ tableName, requestId, rowIdentity: { kind, parts, revision }, columnName, newValue, expectedValue, expectedRow }) => {
+  /** The page hears of it a moment later. So until it reports its open cells again, the extension keeps the text by itself. */
+  const refuseEdit = ({ tableName, requestId, rowIdentity, columnName, newValue }, message, details) => {
+    extension.openCells = [...extension.openCells, { tableName, rowIdentity, columnName, newValue, error: message }];
+    send({ type: 'cellUpdateError', success: false, tableName, requestId, message, ...details });
+  };
+  const save = edit => {
+    const { tableName, requestId, rowIdentity, columnName, newValue, expectedValue, expectedRow } = edit;
     saves.push(tableName);
-    const rows = tables[tableName], isKey = columnName === 'id', id = parts[0].value, value = isKey ? Number(newValue) : newValue;
+    const shown = new Map(expectedRow), id = follow(tableName, rowIdentity, shown), getIdentity = value => ({ ...rowIdentity, revision: extension.revision, parts: [{ column: 'id', value }] });
+    const rows = tables[tableName], isKey = columnName === 'id', value = isKey ? Number(newValue) : newValue;
     const refused = !rows ? `Table ${tableName} no longer exists.` : typeof rows === 'string' ? rows : !(id in rows) ? 'No row was updated.'
       : isKey && value in rows ? 'UNIQUE constraint failed: id' : extension.refuses;
-    if (refused) return send({ type: 'cellUpdateError', success: false, tableName, requestId, message: refused, outdated: false });
+    if (refused) return refuseEdit(edit, refused, { outdated: false });
     const row = new Map(rowOf(tableName, id)), currentValue = row.get(columnName);
-    const refuse = (message, mayBeOtherRow) => {
-      send({ type: 'cellUpdateError', success: false, tableName, requestId, message, outdated: true, currentValue, currentValueIsLargeInteger: false,
-        rowIdentity: { kind, parts, revision: extension.revision }, row: [...row], mayBeOtherRow });
+    const refuse = (message, changedColumns, mayBeOtherRow) => {
+      refuseEdit(edit, message, { outdated: true, currentValue, currentValueIsLargeInteger: false, rowIdentity: getIdentity(id),
+        row: Array.from(row, ([column, value]) => [column, win.shortenValue(value)]), changedColumns, mayBeOtherRow });
       load(lastLoaded.tableName, true, lastLoaded.page);
     };
     // Like findObjection in src/databaseService.ts.
-    const shown = new Map(expectedRow);
-    const changed = columns.filter(column => column !== columnName && shown.has(column) && shown.get(column) !== row.get(column));
-    if (changed.length && revision !== extension.revision) {
+    const changed = columns.filter(column => column !== columnName && shown.has(column) && shown.get(column) !== win.shortenValue(row.get(column)));
+    if (changed.length && rowIdentity.revision < extension.lastReading) {
       const telling = changed.find(column => typeof row.get(column) === 'string') ?? changed[0];
-      return refuse(anotherRow(telling, row.get(telling), expectedValue === currentValue ? '' : currentValue), true);
+      return refuse(anotherRow(telling, row.get(telling), expectedValue === currentValue ? '' : currentValue), changed, true);
     }
-    if (expectedValue !== currentValue) return refuse(newerValue(currentValue), false);
+    if (expectedValue !== currentValue) return refuse(newerValue(currentValue), [columnName], false);
+    const before = new Map(row);
     row.set(columnName, value);
     delete rows[id];
     rows[row.get('id')] = row.get('name');
     extension.titles[`${tableName} ${row.get('id')}`] = row.get('title');
     extension.trigger(rows);
-    send({ type: 'cellUpdateSuccess', success: true, tableName, requestId, columnName, newValue: value, row: rowOf(tableName, row.get('id')),
-      rowIdentity: { kind, parts: [{ column: 'id', value: row.get('id') }], revision: extension.revision } });
+    ownChanges.push({ tableName, revision: ++extension.revision, column: columnName, before, after: new Map(rowOf(tableName, row.get('id'))) });
+    send({ type: 'cellUpdateSuccess', success: true, tableName, requestId, columnName, newValue: value, rowIdentity: getIdentity(row.get('id')) });
     load(lastLoaded.tableName, true, lastLoaded.page);
   };
   win.debug = { debug() {}, info() {}, warn() {}, error() {} };
@@ -877,6 +902,31 @@ for (const [what, { title, asked, isAnswered, next }] of Object.entries({
   });
 }
 
+test('however often a row was replaced, answers in one of its cells do not count for the next one', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  // While this cell is open, the table keeps the old rows.
+  await page.doubleClick(2);
+  page.type('not an \\escape');
+  await page.press('Enter');
+  await page.doubleClick(1);
+  page.type('typed here');
+  for (const title of ['Pay rent', 'Water the plants', 'Water the plants']) {
+    page.extension.replaceRow('first', 1, title);
+    await page.answer();
+  }
+  assert.deepEqual(page.tables.first, { 1: 'typed here', 2: 'first 2' });
+  await page.doubleClick(1, 0, 'id');
+  page.type('7');
+  for (const title of ['Water the plants', 'Feed the cat']) {
+    page.extension.replaceRow('first', 1, title);
+    await page.answer();
+  }
+  assert.deepEqual(page.messages().filter(message => !/Invalid escape/.test(message)), [rowQuestion('title', 'Pay rent'), rowQuestion('title', 'Water the plants'),
+    'Cell updated successfully', rowQuestion('title', 'Water the plants'), rowQuestion('title', 'Feed the cat')]);
+  assert.deepEqual(page.tables.first, { 1: 'typed here', 2: 'first 2' });
+});
+
 for (const order of [['name', 'id', 'title'], ['title', 'id', 'name'], ['id', 'title', 'name']]) {
   test(`each cell of a row that may be another one needs one answer, in the order ${order.join(', ')}`, async t => {
     const page = await openDatabase(t);
@@ -907,7 +957,7 @@ test('what a trigger changes in a row is no reason to ask about its next cell', 
   await page.doubleClick(1, 0, 'id');
   page.type('7');
   await sleep(LEFT_CELL_SAVED);
-  page.extension.revision++; // Another program has changed something else in the file.
+  page.extension.readAgain(); // Another program has changed something else in the file.
   await page.press('Enter');
   assert.deepEqual([page.tables.first, page.editors()], [{ 2: 'first 2', 7: 'typed here' }, []]);
   assert.deepEqual(page.messages(), ['Cell updated successfully', 'Cell updated successfully']);
@@ -916,7 +966,7 @@ test('what a trigger changes in a row is no reason to ask about its next cell', 
 test('nor is text in another cell of the row that is saved at the same time', async t => {
   const page = await openDatabase(t);
   page.openFromSidebar('first');
-  page.extension.revision++; // Another program has changed something else in the file.
+  page.extension.readAgain(); // Another program has changed something else in the file.
   page.extension.waiting = [];
   for (const column of ['name', 'title']) {
     await page.doubleClick(1, 0, column);
@@ -940,7 +990,7 @@ test('nor is what the user saves in another cell while the question about this o
   await page.doubleClick(1, 0, 'id');
   page.type('7');
   await page.press('Enter');
-  page.extension.revision++; // Another program has changed something else in the file.
+  page.extension.readAgain(); // Another program has changed something else in the file.
   page.click(1);
   await page.answer();
   assert.deepEqual([page.tables.first, page.editors()], [{ 2: 'first 2', 7: 'typed here' }, []]);
@@ -1008,6 +1058,58 @@ test('only what has changed again after a question about it is left out, and tha
   assert.equal(page.tables.first[1], 'typed here');
 });
 
+test('two columns that another program changes in turn cannot prevent an edit either', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1, 0, 'id');
+  page.type('7');
+  for (const [title, name] of [[null, 'name 1'], ['title 1'], ['title 1', 'name 2'], ['title 2'], ['title 3', 'name 3']]) {
+    page.extension.replaceRow('first', 1, title, name);
+    await page.answer();
+  }
+  assert.deepEqual(page.messages(), [rowQuestion('name', 'name 1'), rowQuestion('title', 'title 1'), rowQuestion('name', 'name 2'), rowQuestion('title', 'title 2'),
+    'Cell updated successfully']);
+  assert.deepEqual(page.tables.first, { 2: 'first 2', 7: 'name 3' });
+});
+
+test('what the user changes in the row while a question is open does not count as a question about that column', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1, 0, 'id');
+  page.type('7');
+  page.extension.replaceRow('first', 1, null, 'one name');
+  await page.answer();
+  await page.doubleClick(1, 0, 'title');
+  page.type('typed as title');
+  await page.answer();
+  await page.answer();
+  assert.equal(page.extension.titles['first 1'], 'typed as title');
+  page.click(1, 'id');
+  page.goToText();
+  for (const title of ['Pay rent', 'Water the plants', 'Feed the cat']) {
+    page.extension.replaceRow('first', 1, title);
+    await page.answer();
+  }
+  assert.deepEqual(page.messages(), [rowQuestion('name', 'one name'), rowQuestion('name', 'one name'), 'Cell updated successfully',
+    rowQuestion('title', 'Pay rent'), rowQuestion('title', 'Water the plants'), 'Cell updated successfully']);
+});
+
+test('the answer to a question about a row still counts if the database refuses the text for another reason', async t => {
+  const page = await openDatabase(t);
+  page.openFromSidebar('first');
+  await page.doubleClick(1);
+  page.type('typed here');
+  page.extension.replaceRow('first', 1, 'Pay rent');
+  await page.press('Enter');
+  page.extension.refuses = REFUSAL;
+  await page.answer();
+  page.extension.refuses = null;
+  page.type(', then corrected');
+  await page.press('Enter');
+  assert.deepEqual(page.messages(), [rowQuestion('title', 'Pay rent'), `Failed to update cell: ${REFUSAL}`, 'Cell updated successfully']);
+  assert.equal(page.tables.first[1], 'typed here, then corrected');
+});
+
 test('after a newer value, the question about the row is not asked again', async t => {
   const page = await openDatabase(t);
   page.openFromSidebar('first');
@@ -1022,25 +1124,29 @@ test('after a newer value, the question about the row is not asked again', async
   assert.deepEqual([page.tables.first[1], page.messages().length], ['typed here', 3]);
 });
 
-test('Escape takes back the question about a row, so the next text typed there is asked about again', async t => {
-  const page = await openDatabase(t);
-  page.openFromSidebar('first');
-  page.extension.replaceRow('first', 1, 'Pay rent');
-  await page.doubleClick(1);
-  page.type('typed here');
-  await page.press('Enter');
-  // The rows are only read again when this cell is closed, too.
-  await page.doubleClick(2);
-  page.type('not an \\escape');
-  await page.press('Enter');
-  page.click(1);
-  await page.press('Escape');
-  await page.doubleClick(1);
-  page.type('typed again');
-  await page.press('Enter');
-  await sleep(PRESS_OVER);
-  assert.deepEqual([page.tables.first, page.editors()], [{ 1: 'first 1', 2: 'first 2' }, [[1, 'typed again'], [2, 'not an \\escape']]]);
-});
+for (const [key, name] of [['Escape', 'first 1'], ['Enter', 'typed here']]) {
+  test(`once ${key} has answered the question about a row, the next text typed there is asked about again`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar('first');
+    page.extension.replaceRow('first', 1, 'Pay rent');
+    await page.doubleClick(1);
+    page.type('typed here');
+    await page.press('Enter');
+    // The rows are only read again when this cell is closed, too.
+    await page.doubleClick(2);
+    page.type('not an \\escape');
+    await page.press('Enter');
+    page.click(1);
+    page.goToText();
+    await page.answer(key);
+    await page.doubleClick(1);
+    page.type('typed again');
+    await page.press('Enter');
+    await sleep(PRESS_OVER);
+    assert.deepEqual([page.tables.first, page.editors()], [{ 1: name, 2: 'first 2' }, [[1, 'typed again'], [2, 'not an \\escape']]]);
+    assert.equal(page.messages().at(-1), rowQuestion('title', 'Pay rent'));
+  });
+}
 
 test('once Escape has shown the newer value, it can be replaced without a question, even while another cell is open', async t => {
   const page = await openDatabase(t);
@@ -1306,7 +1412,7 @@ test('the extension knows that text in an open cell waits for an answer, so it i
   assert.deepEqual(errors(), []);
 });
 
-test('the extension can also tell whether the row of an open cell is still the same one, but does not get long values with every letter', async t => {
+test('the extension can also tell whether the row of an open cell is still the same one, but gets long values only in short with every letter', async t => {
   const page = await openDatabase(t);
   const titles = [null, 'short', 'x'.repeat(1001), page.blob(65, 66), page.blob(...Array(1001).fill(65))];
   titles.forEach((title, index) => page.extension.replaceRow('first', index + 1, title, 'name'));
@@ -1316,7 +1422,8 @@ test('the extension can also tell whether the row of an open cell is still the s
     page.type('typed');
     const [{ rowIdentity, expectedRow }] = page.extension.openCells;
     assert.equal(rowIdentity.revision, page.extension.revision);
-    assert.deepEqual(Array.from(expectedRow, entry => [...entry]), [['id', index + 1], ['name', 'name'], ...(title?.length > 1000 ? [] : [['title', title]])]);
+    assert.deepEqual(Array.from(expectedRow, entry => [...entry]), [['id', index + 1], ['name', 'name'], ['title', page.window.shortenValue(title)]]);
+    assert.ok(!(expectedRow[2][1]?.length > 100));
     await page.press('Escape');
   }
 });
@@ -1482,7 +1589,7 @@ for (const [what, { change, text }] of Object.entries({
   });
 }
 
-const knownTexts = page => Array.from(page.extension.openCells, ({ rowIdentity, columnName, newValue }) => [rowIdentity.parts[0].value, columnName, newValue]);
+const knownTexts = page => page.extension.knownTexts();
 
 test('the extension does not count a cell as open while it is being saved, or it would save it twice', async t => {
   const page = await openDatabase(t);
@@ -1494,6 +1601,14 @@ test('the extension does not count a cell as open while it is being saved, or it
   await page.press('Enter');
   page.extension.answer('openCellsChanged');
   assert.deepEqual(knownTexts(page), []);
+});
+
+test('text that a page before this one has sent is reported when it is refused, but not once more when the editor is closed', async t => {
+  const page = await openDatabase(t);
+  page.extension.refuses = REFUSAL;
+  const rowIdentity = { revision: 1, kind: 'primaryKey', parts: [{ column: 'id', value: 1 }] };
+  page.window.vscode.postMessage({ type: 'updateCellData', tableName: 'first', requestId: 'sent before', rowIdentity, columnName: 'name', newValue: 'typed' });
+  assert.deepEqual([page.messages(), knownTexts(page)], [[`Failed to update cell: ${REFUSAL}`], []]);
 });
 
 test('the extension still knows refused text while other text is typed in another cell', async t => {

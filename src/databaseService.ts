@@ -69,11 +69,11 @@ export interface RowIdentityPart {
 export interface RowIdentity {
     kind: 'primaryKey' | 'rowid';
     parts: RowIdentityPart[];
-    /** Only for a number that SQLite can give to another row, once another program has changed the file: DatabaseService.revision. */
+    /** When the row had this key. An edit can have changed it since. Or another row can have got it, if it is a number from SQLite. */
     revision?: number;
 }
 
-/** The values of a row as the page gets them, by column. */
+/** The values of a row as the page gets them, by column. Long ones are shortened. */
 export type RowValues = [column: string, value: unknown][];
 
 export interface EditableTableData extends QueryResult {
@@ -98,14 +98,31 @@ function describeValue(value: SQLiteValue, isLargeInteger = false): string {
         : String(value);
 }
 
+/** What stands for a BLOB or a long text when rows are compared. The one in media/table.js has to give the same. */
+export function shortenValue(value: unknown): unknown {
+    if (!(value instanceof Uint8Array) && !(typeof value === 'string' && value.length > 100)) {
+        return value;
+    }
+    let [first, second] = [1, 1];
+    for (let index = 0; index < value.length; index++) {
+        const unit = typeof value === 'string' ? value.charCodeAt(index) : value[index];
+        first = Math.imul(first ^ unit, 0x01000193);
+        second = Math.imul(second ^ unit, 0x5bd1e995);
+    }
+    return `${typeof value} ${value.length} ${first} ${second}`;
+}
+
+/** The page got its values as JSON, which knows no infinity and no negative zero. */
+const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(shortenValue(a)) === JSON.stringify(shortenValue(b));
+
 /** The cell no longer holds the value that the page shows, or its row may be another one. */
 export class OutdatedCellError extends Error {
     /**
-     * @param identity With this, the user can save all the same, but only in the row that the message is about.
-     * @param row What that row holds, if it is only found by a number from SQLite
+     * @param identity With this and the row, the user can save all the same, but only in the row that the message is about.
+     * @param changedColumns What is different from what the user knows
      */
     constructor(reason: string, readonly value: SQLiteValue, readonly isLargeInteger: boolean, readonly identity: RowIdentity,
-        readonly row?: RowValues, readonly mayBeOtherRow = false) {
+        readonly row: RowValues, readonly changedColumns: string[], readonly mayBeOtherRow: boolean) {
         super(`${reason} Nothing was saved.`);
     }
 }
@@ -119,8 +136,6 @@ export interface CellUpdateResult {
     identity: RowIdentity;
     value: SQLiteValue;
     isLargeInteger: boolean;
-    /** The whole row, if it is only found by a number from SQLite. A trigger can have changed other cells as well. */
-    row?: RowValues;
 }
 
 interface ShownRow {
@@ -129,10 +144,24 @@ interface ShownRow {
     largeIntegers: Set<string>;
 }
 
+/** What was done to a row here. The page can still know it as it was before. */
+interface OwnChange {
+    revision: number;
+    /** Table and key of the row before and after that. A deleted row has no new ones. */
+    row: string;
+    newRow?: string;
+    /** The edited cell */
+    column?: string;
+    /** What that cell holds before and after that, and the others that a trigger has changed. */
+    values: Map<string, [before: unknown, after: unknown]>;
+}
+const nameRow = (tableName: string, { parts }: RowIdentity): string => JSON.stringify([tableName, parts]);
+
 /** What an edit has left in the row that it has changed */
 interface EditedRow {
     result: CellUpdateResult;
     values: Map<string, SQLiteValue>;
+    change: OwnChange;
 }
 
 /** A text with two letters in a row tells the user more about a row than a number, a date or a version does. */
@@ -177,8 +206,19 @@ export function announceEdit(databasePath: string, edit: Promise<unknown>): void
     unfinishedEdits.set(databasePath, end);
 }
 
-/** Counts how often a database file was read. */
-let readings = 0;
+/** Counts the readings of files and the edits, to tell which came first. */
+let revisions = 0;
+
+/** What has happened to a file here. A page can still show rows from before that, even if the database was closed and opened again. */
+interface FileHistory {
+    /** All edits and deletions */
+    changes: OwnChange[];
+    /** Tables whose rows were only found by a number that SQLite can give to another row, whenever that was */
+    numberedTables: Set<string>;
+}
+
+/** By path */
+const histories = new Map<string, FileHistory>();
 
 export class DatabaseService {
     private db: any = null;
@@ -191,15 +231,12 @@ export class DatabaseService {
     /** Keeps other programs out during an edit, unless the database is encrypted or there is no sqlite3 program. */
     private lock: DatabaseLock | undefined;
     private canLock = true;
-    /** Tells what was read from the file before another program changed it from what was read afterwards. */
+    /** When the file was last read. What the page got before that can have been changed by another program. */
     revision = 0;
     /** Counts how often the database was closed, so that an opening notices when it has been overtaken. */
     private closings = 0;
     private editQueue: Promise<void> = Promise.resolve();
-    /** Where rows are whose key was changed here, by their earlier keys. An edit that was asked for before that still names such a key. */
-    private changedKeys: Map<string, string> = new Map();
-    /** Rows of an earlier reading that an edit has found to be the same in this one. What the edit has changed is no reason to refuse the next. */
-    private confirmedRows: Set<string> = new Set();
+    private history!: FileHistory;
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
     /** @param readOnlyReason Why nothing can be edited or deleted, if that is so for the whole database. */
@@ -510,8 +547,6 @@ export class DatabaseService {
         this.encryptedFileSettings = current.encryptedFileSettings;
         this.lastFileState = current.lastFileState;
         this.revision = current.revision;
-        this.changedKeys.clear();
-        this.confirmedRows.clear();
     }
 
     /** Close the database once the edits that were already asked for are saved. */
@@ -673,7 +708,9 @@ export class DatabaseService {
             this.currentDatabasePath = databasePath;
             this.currentEncryptionKey = encryptionKey || null;
             this.encryptedFileSettings = encryptedFileSettings;
-            this.revision = ++readings;
+            this.revision = ++revisions;
+            this.history = histories.get(databasePath) ?? { changes: [], numberedTables: new Set() };
+            histories.set(databasePath, this.history);
             
             // Test the database by running a simple query
             try {
@@ -928,7 +965,7 @@ export class DatabaseService {
                 definition: {
                     kind: 'primaryKey',
                     columns: primaryKeyColumns.map(column => column.name),
-                    isNumbered: primaryKeyIsRowidAlias && !this.usesNumbersOnce(tableName)
+                    isNumbered: primaryKeyIsRowidAlias && (this.history.numberedTables.has(tableName) || !this.usesNumbersOnce(tableName, primaryKeyColumns[0].name))
                 },
                 deleteError
             };
@@ -961,10 +998,14 @@ export class DatabaseService {
         };
     }
 
-    /** With AUTOINCREMENT, SQLite remembers the last number of a table and never gives it to another row. */
-    private usesNumbersOnce(tableName: string): boolean {
+    /**
+     * With AUTOINCREMENT, SQLite remembers the highest number that it has given to a row of the table, and new rows get higher ones.
+     * But it does not remember one that an UPDATE has set.
+     */
+    private usesNumbersOnce(tableName: string, keyColumn: string): boolean {
+        const highest = `SELECT ifnull(max(${this.quoteIdentifier(keyColumn)}), 0) FROM ${this.quoteIdentifier(tableName)}`;
         return this.readNumber(`SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_sequence'`) > 0 &&
-            this.readNumber(`SELECT count(*) FROM sqlite_sequence WHERE name = ${quoteText(tableName)}`) > 0;
+            this.readNumber(`SELECT count(*) FROM sqlite_sequence WHERE name = ${quoteText(tableName)} AND seq >= (${highest})`) > 0;
     }
 
     private async getTableDataWithIdentities(tableName: string, limit: number, offset: number): Promise<EditableTableData> {
@@ -974,6 +1015,7 @@ export class DatabaseService {
 
         const editability = await this.getTableEditability(tableName);
         const definition = editability.definition;
+        const revision = this.currentRevision;
         const hiddenIdentity = definition?.kind === 'rowid';
         const identitySelection = hiddenIdentity
             ? `${this.quoteIdentifier(definition.columns[0])} AS ${this.quoteIdentifier('__intelliview_row_identity__')}, `
@@ -1000,6 +1042,10 @@ export class DatabaseService {
             columns = columns.slice(1);
         }
 
+        if (definition?.isNumbered && rawRows.length > 0) {
+            this.history.numberedTables.add(tableName);
+        }
+
         const values = rawRows;
         const rowIdentities: Array<RowIdentity | null> = identityRows.map(row => {
             if (!definition) {
@@ -1009,12 +1055,12 @@ export class DatabaseService {
                 return {
                     kind: 'rowid',
                     parts: [{ column: definition.columns[0], value: this.serializeIdentityValue(row[0]) }],
-                    revision: this.revision
+                    revision
                 };
             }
 
             return {
-                ...(definition.isNumbered ? { revision: this.revision } : {}),
+                revision,
                 kind: 'primaryKey',
                 parts: definition.columns.map(column => {
                     const columnIndex = columns.indexOf(column);
@@ -1061,16 +1107,9 @@ export class DatabaseService {
         throw new Error('The edited value is not a supported SQLite value.');
     }
 
-    /** The page got its values as JSON, which knows no infinity and no negative zero. */
-    private isShownAs(stored: SQLiteValue, shown: unknown): boolean {
-        return stored instanceof Uint8Array && shown instanceof Uint8Array
-            ? Buffer.compare(stored, shown) === 0
-            : JSON.stringify(stored) === JSON.stringify(shown);
-    }
-
     /**
      * @param expectedValue What the user sees in the cell. Nothing is saved if the database holds something else by now.
-     * @param expectedRow What the user knows about the whole row. It is compared if the row is only found by a number from SQLite.
+     * @param expectedRow What the user knew about the whole row when it got its identity. It is compared if the row is only found by a number from SQLite.
      */
     async updateCellData(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue?: unknown, expectedRow?: RowValues): Promise<CellUpdateResult> {
         const unconfirmed: EditedRow[] = [];
@@ -1097,63 +1136,74 @@ export class DatabaseService {
         }
     }
 
+    /** What the page gets now is newer than all changes until then. */
+    private get currentRevision(): number {
+        return Math.max(this.revision, this.history.changes.at(-1)?.revision ?? 0);
+    }
+
+    /**
+     * Follow a row through all changes here since the page got it.
+     * @param shownRow What the user knows about it. This is brought up to date.
+     * @returns Where the row is now
+     */
+    private followRow(tableName: string, identity: RowIdentity, shownRow: Map<string, unknown>): RowIdentity {
+        let row: string | undefined = nameRow(tableName, identity);
+        for (const change of this.history.changes.filter(({ revision }) => revision > identity.revision!)) {
+            if (change.row === row) {
+                row = change.newRow;
+                for (const [column, [before, after]] of change.values) {
+                    // The user knows what was typed, whatever it has replaced.
+                    if (column === change.column || isSame(shownRow.get(column), before)) {
+                        shownRow.set(column, after);
+                    }
+                }
+            } else if (change.newRow === row) {
+                row = undefined; // Another row could only get its key because it was gone.
+            }
+            if (!row) {
+                throw new OutdatedRowError(NO_SUCH_ROW);
+            }
+        }
+        return { ...identity, parts: JSON.parse(row)[1] };
+    }
+
     /**
      * What speaks against an edit, if the database holds something else than the user sees.
-     * @param shownRow What the user knows about the whole row. Columns can be missing.
+     * @param shownRow What the user knows about the whole row. It has only the columns that are to be compared.
      */
-    private findObjection(tableName: string, definition: TableIdentityDefinition, identity: RowIdentity, columnName: string, shownValue: unknown, shownRow: RowValues = []): Error | undefined {
-        const current = this.readShownRow(tableName, identity);
-        if (!current) {
-            return new OutdatedRowError(NO_SUCH_ROW);
-        }
-        const { values, largeIntegers } = current;
-        const shown = new Map(shownRow).set(columnName, shownValue);
-        const isShown = (column: string) => this.isShownAs(values.get(column)!, shown.get(column));
+    private findObjection({ kind, isNumbered, nullableKey }: TableIdentityDefinition, identity: RowIdentity, { values, largeIntegers }: ShownRow,
+        columnName: string, shownValue: unknown, shownRow: Map<string, unknown>): Error | undefined {
+        const isShown = (column: string) => isSame(values.get(column), column === columnName ? shownValue : shownRow.get(column));
         const describe = (column: string) => describeValue(values.get(column)!, largeIntegers.has(column));
-        const refuse = (reason: string, mayBeOtherRow = false) => new OutdatedCellError(reason, values.get(columnName)!, largeIntegers.has(columnName),
-            { ...identity, ...(definition.isNumbered ? { revision: this.revision } : {}) }, definition.isNumbered ? [...values] : undefined, mayBeOtherRow);
+        const refuse = (reason: string, changedColumns: string[], mayBeOtherRow: boolean) => new OutdatedCellError(
+            reason, values.get(columnName)!, largeIntegers.has(columnName), { ...identity, revision: this.currentRevision },
+            Array.from(values, ([column, value]) => [column, shortenValue(value)]), changedColumns, mayBeOtherRow);
 
         // Once the file was read again, the number can belong to another row, for example a new one with the same title. Only the user
         // may know if anything else in the row is different. A rowid means even less: VACUUM can give all of them to other
         // rows, and so does every reading of an encrypted file. But a table with rowids can also have a real key.
-        if (definition.isNumbered && identity.revision !== this.revision) {
-            const changed = [...values.keys()].filter(column => shown.has(column) && !isShown(column));
+        if (isNumbered && !(identity.revision! >= this.revision)) {
+            const changed = [...new Set([...shownRow.keys(), columnName])].filter(column => !isShown(column));
             const others = changed.filter(column => column !== columnName);
-            const hasSameKey = !!definition.nullableKey?.length && definition.nullableKey.every(column => values.get(column) !== null && isShown(column));
-            if (!hasSameKey && (definition.kind === 'rowid' ? changed : others).length > 0) {
+            const hasSameKey = !!nullableKey?.length && nullableKey.every(column => values.get(column) !== null && isShown(column));
+            if (!hasSameKey && (kind === 'rowid' ? changed : others).length > 0) {
                 const telling = others.find(column => isWord(values.get(column))) ?? others[0] ?? columnName;
+                const news = values.has(telling) ? `is now ${describe(telling)}` : 'no longer exists';
                 const cell = isShown(columnName) || telling === columnName ? '' : `, and this cell holds ${describe(columnName)}`;
-                return refuse(`This row was changed meanwhile, or another row has taken its place: its "${telling}" is now ${describe(telling)}${cell}.`, true);
+                return refuse(`This row was changed meanwhile, or another row has taken its place: its "${telling}" ${news}${cell}.`, changed, true);
             }
         }
-        return isShown(columnName) ? undefined : refuse(`This cell was changed to ${describe(columnName)} meanwhile.`);
+        return isShown(columnName) ? undefined : refuse(`This cell was changed to ${describe(columnName)} meanwhile.`, [columnName], false);
     }
 
     /** Whether the file has an edit that nobody has confirmed: the row is exactly as the edit has left it, also under a new key. */
     private isSaved({ result, values }: EditedRow, tableName: string, identity: RowIdentity): boolean {
-        const isAsLeft = (row: ShownRow) => [...values].every(([column, value]) => this.isShownAs(row.values.get(column)!, value));
+        const isAsLeft = (row: ShownRow) => [...values].every(([column, value]) => isSame(row.values.get(column), value));
         const row = this.readShownRow(tableName, result.identity);
         // If the key is new, another program can have added a row with it as well. Then the old one is still there. But SQLite
         // also finds the new one by the old key, if the two are the same for it, like "abc" and "ABC" with COLLATE NOCASE.
         const oldRow = this.readShownRow(tableName, identity);
         return !!row && isAsLeft(row) && (!oldRow || isAsLeft(oldRow));
-    }
-
-    /** Call this when a row was changed, with the key that it has now, or when it was deleted. */
-    private noteChangedKey(tableName: string, identity: RowIdentity, newIdentity?: RowIdentity): void {
-        const key = JSON.stringify([tableName, identity.parts]);
-        const newKey = newIdentity && JSON.stringify([tableName, newIdentity.parts]);
-        for (const [earlierKey, currentKey] of this.changedKeys) {
-            if (currentKey === key && newKey) {
-                this.changedKeys.set(earlierKey, newKey);
-            } else if (currentKey === key || currentKey === newKey) {
-                this.changedKeys.delete(earlierKey); // this row is gone, or another one has taken its key
-            }
-        }
-        if (newKey) {
-            this.changedKeys.set(key, newKey);
-            this.changedKeys.delete(newKey);
-        }
     }
 
     private async updateCellDataSerialized(tableName: string, identity: RowIdentity, columnName: string, newValue: unknown, expectedValue: unknown, expectedRow: RowValues | undefined, unconfirmed: EditedRow[]): Promise<CellUpdateResult> {
@@ -1183,26 +1233,19 @@ export class DatabaseService {
             throw new Error('The selected row identity is incomplete or no longer matches the table schema. Refresh the table and try again.');
         }
 
-        const rowOnPage = JSON.stringify([tableName, identity.parts, identity.revision]);
-        if (this.confirmedRows.has(rowOnPage)) {
-            identity = { ...identity, revision: this.revision };
-        }
-        const newKey = this.changedKeys.get(JSON.stringify([tableName, identity.parts]));
-        if (newKey && !this.readShownRow(tableName, identity)) {
-            identity = { ...identity, parts: JSON.parse(newKey)[1] };
-        }
-        const noteSaved = (result: CellUpdateResult) => {
-            this.noteChangedKey(tableName, identity, result.identity);
-            this.confirmedRows.add(rowOnPage);
-            return result;
-        };
+        const shownRow = new Map(expectedRow);
+        identity = this.followRow(tableName, identity, shownRow);
         const saved = unconfirmed.find(edit => this.isSaved(edit, tableName, identity));
         if (saved) {
-            return noteSaved(saved.result);
+            this.history.changes.push(saved.change);
+            return saved.result;
         }
-        const objection = expectedValue !== undefined && this.findObjection(tableName, definition, identity, columnName, expectedValue, expectedRow);
-        if (objection) {
-            throw objection;
+        const before = this.readShownRow(tableName, identity);
+        if (expectedValue !== undefined) {
+            const objection = before ? this.findObjection(definition, identity, before, columnName, expectedValue, shownRow) : new OutdatedRowError(NO_SUCH_ROW);
+            if (objection) {
+                throw objection;
+            }
         }
 
         const processedValue = this.processEditedValue(newValue);
@@ -1235,7 +1278,7 @@ export class DatabaseService {
             }
 
             const nextIdentity: RowIdentity = {
-                ...(definition.isNumbered ? { revision: this.revision } : {}),
+                revision: ++revisions,
                 kind: identity.kind,
                 parts: identity.parts.map(part => ({
                     column: part.column,
@@ -1259,18 +1302,35 @@ export class DatabaseService {
             const storedValue = this.serializeResultRow([storedRow[0]], 0, {})[0];
             const isLargeInteger = typeof storedRow[0] === 'bigint' && !Number.isSafeInteger(Number(storedRow[0]));
             const { values } = this.readShownRow(tableName, nextIdentity)!;
-            const result = { changes, identity: nextIdentity, value: storedValue, isLargeInteger, ...(definition.isNumbered ? { row: [...values] } : {}) };
-            edited = { result, values };
+            const changedValues = [...values].filter(([column, value]) => column === columnName || !isSame(value, before!.values.get(column)));
+            edited = {
+                result: { changes, identity: nextIdentity, value: storedValue, isLargeInteger },
+                values,
+                change: {
+                    revision: revisions,
+                    row: nameRow(tableName, identity),
+                    newRow: nameRow(tableName, nextIdentity),
+                    column: columnName,
+                    values: new Map(changedValues.map(([column, value]) => [column, [shortenValue(before!.values.get(column)), shortenValue(value)]]))
+                }
+            };
 
             this.db.run('COMMIT');
             transactionOpen = false;
             committed = true;
 
             const databaseStateAfterUpdate = this.exportDatabaseState();
+            // The page can get the edited row already while it is being saved.
+            this.history.changes.push(edited.change);
+            if (definition.columns.includes(columnName)) {
+                // Even with AUTOINCREMENT, SQLite can give a number that comes from an edit to another row.
+                this.history.numberedTables.add(tableName);
+            }
             await this.saveChangesToFile(databaseStateAfterUpdate);
             persistenceComplete = true;
-            return noteSaved(result);
+            return edited.result;
         } catch (error) {
+            this.history.changes = this.history.changes.filter(change => change !== edited?.change);
             if (edited && error instanceof FileChangedError && error.mayBeSaved) {
                 unconfirmed.push(edited);
             }
@@ -1438,7 +1498,7 @@ export class DatabaseService {
                     const shownRow = expectedRows?.[index];
                     const currentRow = shownRow && [...this.readShownRow(tableName, identities[index])?.values.values() ?? []];
                     if (!lookupStatement.step() || (shownRow && !(currentRow?.length === shownRow.length &&
-                        currentRow.every((value, column) => this.isShownAs(value, shownRow[column]))))) {
+                        currentRow.every((value, column) => isSame(value, shownRow[column]))))) {
                         throw new OutdatedRowError('A selected row was changed or deleted meanwhile. Nothing was deleted, and the table shows the current rows.');
                     }
                     const storedIdentity = JSON.stringify(this.readStatementRow(lookupStatement, true).map(value => this.serializeIdentityValue(value)));
@@ -1497,7 +1557,7 @@ export class DatabaseService {
                 }
                 throw error;
             }
-            identities.forEach(identity => this.noteChangedKey(tableName, identity));
+            identities.forEach(identity => this.history.changes.push({ revision: ++revisions, row: nameRow(tableName, identity), values: new Map() }));
             return parameters.length;
         });
     }
@@ -1852,7 +1912,5 @@ export class DatabaseService {
         // Clear stored paths and keys
         this.currentDatabasePath = null;
         this.currentEncryptionKey = null;
-        this.changedKeys.clear();
-        this.confirmedRows.clear();
     }
 }

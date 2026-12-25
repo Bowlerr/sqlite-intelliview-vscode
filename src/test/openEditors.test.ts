@@ -294,6 +294,7 @@ suite('Several editors of one database', function () {
         const refusal = await editor.answer('cellUpdateError');
         assert.deepStrictEqual([refusal.outdated, refusal.mayBeOtherRow, refusal.message],
             [true, true, 'This row was changed meanwhile, or another row has taken its place: its "title" is now "Pay rent". Nothing was saved.']);
+        assert.deepStrictEqual(refusal.changedColumns, ['title']);
         const inBetween = await editor.answer('tableData');
         assert.deepStrictEqual(inBetween.data[1], [2, 'Pay rent', 'todo']);
 
@@ -302,6 +303,23 @@ suite('Several editors of one database', function () {
         await editor.answer('cellUpdateSuccess');
         const current = await editor.answer('tableData', message => message !== inBetween);
         assert.deepStrictEqual(current.data[1], [2, 'Pay rent', 'done']);
+    });
+
+    test('what the user has saved in one editor is no reason to ask in another one that still shows the old row', async () => {
+        change("CREATE TABLE tasks(id INTEGER PRIMARY KEY, title, status); INSERT INTO tasks VALUES (1,'Write report','todo')");
+        const [first, second] = [await open(file(), 'tasks'), await open(file(), 'tasks')];
+        const rows = await second.showTable('tasks');
+        const save = (editor: Editor, column: number, newValue: string) => {
+            editor.send({
+                type: 'updateCellData', tableName: 'tasks', requestId: newValue, rowIdentity: rows.rowIdentities[0], columnName: rows.columns[column], newValue,
+                expectedValue: rows.data[0][column], expectedRow: rows.columns.map((name: string, index: number) => [name, rows.data[0][index]])
+            });
+            return editor.answer('cellUpdateSuccess');
+        };
+        await save(first, 1, 'Send report');
+        change('INSERT INTO visits VALUES (7)');
+        await save(second, 2, 'done');
+        assert.deepStrictEqual((await first.answer('tableData', ({ data }) => data[0][2] === 'done')).data, [[1, 'Send report', 'done']]);
     });
 
     test('a refused deletion says so without an introduction, and shows the current rows', async () => {

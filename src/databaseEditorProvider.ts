@@ -935,7 +935,6 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     newValue: updateResult.value,
                     newValueIsLargeInteger: updateResult.isLargeInteger,
                     rowIdentity: updateResult.identity,
-                    row: updateResult.row,
                     changes: updateResult.changes
                 });
             }
@@ -950,16 +949,21 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 }
                 this.reportUnsavedChange(databasePath, error);
             } else {
+                const message = error instanceof Error ? error.message : String(error);
+                // The page reports this text as open again, but the editor can be closed before that.
+                const edits = this.openCells.get(webviewPanel)?.edits ?? [];
+                this.openCells.set(webviewPanel, { databasePath, edits: [...edits, { tableName, rowIdentity, columnName, newValue, error: message }] });
                 this.postWebviewMessage(webviewPanel.webview, {
                     type: 'cellUpdateError',
                     success: false,
-                    message: error instanceof Error ? error.message : String(error),
+                    message,
                     outdated: error instanceof OutdatedCellError || error instanceof OutdatedRowError,
                     ...(error instanceof OutdatedCellError ? {
                         currentValue: error.value,
                         currentValueIsLargeInteger: error.isLargeInteger,
                         rowIdentity: error.identity,
                         row: error.row,
+                        changedColumns: error.changedColumns,
                         mayBeOtherRow: error.mayBeOtherRow
                     } : {}),
                     tableName: tableName,

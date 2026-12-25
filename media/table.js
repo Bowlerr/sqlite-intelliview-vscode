@@ -2540,6 +2540,18 @@ function isSameValue(a, b) {
   return true;
 }
 
+/** What stands for a BLOB or a long text when rows are compared. The one in src/databaseService.ts has to give the same. */
+function shortenValue(value) {
+  if (!ArrayBuffer.isView(value) && !(typeof value === "string" && value.length > 100)) return value;
+  let [first, second] = [1, 1];
+  for (let index = 0; index < value.length; index++) {
+    const unit = typeof value === "string" ? value.charCodeAt(index) : value[index];
+    first = Math.imul(first ^ unit, 0x01000193);
+    second = Math.imul(second ^ unit, 0x5bd1e995);
+  }
+  return `${typeof value} ${value.length} ${first} ${second}`;
+}
+
 /** Select the rows that were selected in the table that this one replaces, unless they have changed. */
 function keepRowSelection(wrapper, replacedWrapper) {
   const selection = getSelectionStore(replacedWrapper);

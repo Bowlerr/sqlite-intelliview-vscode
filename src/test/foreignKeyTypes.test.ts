@@ -86,7 +86,7 @@ suite('Foreign-key storage classes', function () {
             const update = await service.updateCellData('numeric_child', keyEdit.identity, 'parent_id', value);
             assert.deepStrictEqual(update.value, value);
             assert.strictEqual(update.isLargeInteger, false);
-            assert.deepStrictEqual(update.identity, keyEdit.identity);
+            assert.deepStrictEqual(update.identity.parts, keyEdit.identity.parts);
         }
         await service.executeQuery('CREATE TABLE text_child(id TEXT PRIMARY KEY NOT NULL, value TEXT) WITHOUT ROWID');
         await service.executeQuery("INSERT INTO text_child VALUES ('old', 'original')");

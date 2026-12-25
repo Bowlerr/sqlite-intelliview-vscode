@@ -447,9 +447,8 @@ suite('Changes by another program', function () {
 
             // Changes in other rows are no reason to ask again.
             await program.run("INSERT INTO tasks(title) VALUES ('another')");
-            const { identity } = await service.updateCellData('tasks', refusal!.identity, 'status', 'by me', refusal!.value, refusal!.row);
+            await service.updateCellData('tasks', refusal!.identity, 'status', 'by me', refusal!.value, refusal!.row);
             assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), row);
-            assert.strictEqual(identity.revision, service.revision);
 
             // The answer was only about that cell. The others can still show the old row.
             await assert.rejects(service.updateCellData('tasks', shown.identity, 'id', '30', 3, shown.row), OutdatedCellError);
@@ -474,12 +473,16 @@ suite('Changes by another program', function () {
 
     test('a number that SQLite never gives to another row belongs to its row, whatever else changes', async () => {
         const program = start();
-        await program.run(`${TASKS.replace('PRIMARY KEY', 'PRIMARY KEY AUTOINCREMENT')}; CREATE TABLE others(id INTEGER PRIMARY KEY, "autoincrement"); INSERT INTO others VALUES (1, 'one')`);
+        const [createTasks, addTasks] = TASKS.replace('PRIMARY KEY', 'PRIMARY KEY AUTOINCREMENT').split(';');
+        await program.run(`${createTasks}; CREATE TABLE others(id INTEGER PRIMARY KEY, "autoincrement"); INSERT INTO others VALUES (1, 'one')`);
         await service.openDatabase(databasePath);
+        assert.deepStrictEqual((await service.getTableData('tasks')).values, []); // SQLite has no last number for this table yet.
+        await program.run(addTasks);
+        await service.readOutsideChanges();
         const { identity, row } = shownRow(await service.getTableData('tasks'), 2);
-        assert.strictEqual(identity.revision, undefined);
-        assert.notStrictEqual(shownRow(await service.getTableData('others'), 0).identity.revision, undefined);
-        await program.run("UPDATE tasks SET title = 'Pay rent', done_at = 7 WHERE id = 3");
+        const other = shownRow(await service.getTableData('others'), 0);
+        await program.run("UPDATE others SET \"autoincrement\" = 'two'; UPDATE tasks SET title = 'Pay rent', done_at = 7 WHERE id = 3");
+        await assert.rejects(service.updateCellData('others', other.identity, 'id', '5', 1, other.row), { message: anotherRow('"autoincrement" is now "two"') });
         await service.updateCellData('tasks', identity, 'status', 'by me', 'todo', row);
         assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|12:03|Pay rent|me|by me|7');
 
@@ -490,6 +493,56 @@ suite('Changes by another program', function () {
         // If the table is made anew without that, a number means as little as in other tables.
         await program.run(`DROP TABLE tasks; ${TASKS}; UPDATE tasks SET title = 'Buy bread' WHERE id = 3`);
         await assert.rejects(service.updateCellData('tasks', identity, 'status', 'again', 'todo', row), { message: anotherRow('"title" is now "Buy bread"') });
+    });
+
+    for (const [who, renumberTask] of Object.entries({
+        'the user': async () => {
+            const shown = shownRow(await service.getTableData('tasks'), 2);
+            await service.updateCellData('tasks', shown.identity, 'id', '4', 3, shown.row);
+            return shown;
+        },
+        'another program': async (program: Program) => {
+            await program.run('UPDATE tasks SET id = 4 WHERE id = 3');
+            await service.readOutsideChanges();
+            return shownRow(await service.getTableData('tasks'), 2);
+        }
+    })) {
+        test(`but if ${who} has changed the number of a row, SQLite can give the new one to another row`, async () => {
+            const program = start();
+            await program.run(TASKS.replace('PRIMARY KEY', 'PRIMARY KEY AUTOINCREMENT'));
+            await service.openDatabase(databasePath);
+            const { identity, row } = await renumberTask(program);
+            service.closeDatabase();
+            await service.openDatabase(databasePath);
+            await program.run("DELETE FROM tasks WHERE id = 4; INSERT INTO tasks(title, status) VALUES ('Pay rent', 'todo')");
+            await assert.rejects(service.updateCellData('tasks', identity, 'status', 'by me', 'todo', row), { message: anotherRow('"title" is now "Pay rent"') });
+            assert.strictEqual(await program.run('SELECT id, title, status FROM tasks WHERE id > 2'), '4|Pay rent|todo');
+        });
+    }
+
+    test('a row that only differs in a long text or a BLOB is noticed as well, although the page only sends what stands for these', async () => {
+        const page = fs.readFileSync(path.join(__dirname, '..', '..', 'media', 'table.js'), 'utf8');
+        const shortenValue = new Function(`${/^function shortenValue[^]*?^}/m.exec(page)}; return shortenValue;`)();
+        const long = (end: number) => `hex(zeroblob(5000)) || 'ä€😀${end}'`;
+        const program = start();
+        await program.run(`CREATE TABLE pages(id INTEGER PRIMARY KEY, content, note); CREATE TABLE visits(id);
+            INSERT INTO pages(content) VALUES (${long(1)}), (CAST(${long(1)} AS BLOB)), (x'01'), (${long(1)}), (hex(zeroblob(50))), (hex(zeroblob(50)) || '1')`);
+        await service.openDatabase(databasePath);
+        const pages = await service.getTableData('pages');
+        const edit = (index: number, note: string, shownNote: string | null) => {
+            const { identity, row } = shownRow(pages, index);
+            return service.updateCellData('pages', identity, 'note', note, shownNote, row.map(([column, value]) => [column, shortenValue(value)]));
+        };
+        await program.run('INSERT INTO visits VALUES (1)');
+        for (const index of pages.values.keys()) {
+            await edit(index, 'edited', null);
+        }
+        await program.run(`UPDATE pages SET content = ${long(2)} WHERE id = 1; UPDATE pages SET content = CAST(${long(2)} AS BLOB) WHERE id = 2; UPDATE pages SET content = x'02' WHERE id = 3`);
+        for (const [index, now] of ['"0000', 'a BLOB', 'a BLOB'].entries()) {
+            await assert.rejects(edit(index, 'again', 'edited'), (error: OutdatedCellError) => error.message.includes(`its "content" is now ${now}`));
+        }
+        await edit(3, 'again', 'edited');
+        assert.strictEqual(await program.run('SELECT note FROM pages'), 'edited edited edited again edited edited');
     });
 
     test('if it is not known whether an edit was saved, and another program has changed the row as well, the user is asked', async function () {
@@ -556,10 +609,11 @@ suite('Changes by another program', function () {
             if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
                 this.skip();
             }
-            const program = new Program(sqlite3, databasePath);
-            await program.run(`${PEOPLE}; CREATE TRIGGER edited AFTER UPDATE ON people BEGIN INSERT INTO visits VALUES (NULL); END`);
-            await program.close();
+            const creator = new Program(sqlite3, databasePath);
+            await creator.run(`${PEOPLE}; CREATE TRIGGER edited AFTER UPDATE ON people BEGIN INSERT INTO visits VALUES (NULL); END`);
+            await creator.close();
             await service.openDatabase(databasePath);
+            const { identity, row } = shownRow(await service.getTableData('people'), 0);
             const copy = path.join(folder, 'copy.sqlite');
             databaseLock.replacePages = (...pages) => {
                 databaseLock.replacePages = replacePages;
@@ -572,8 +626,12 @@ suite('Changes by another program', function () {
                 fs.copyFileSync(databasePath, copy);
                 fs.renameSync(copy, databasePath);
             };
-            assert.strictEqual((await service.updateCellData('people', person(1), 'name', 'edited', 'one')).value, 'edited');
-            assert.strictEqual(await start().run('SELECT * FROM people; SELECT count(*) FROM visits'), '1|edited 2|two 3|three 1');
+            assert.strictEqual((await service.updateCellData('people', identity, 'name', 'edited', 'one', row)).value, 'edited');
+            const program = start();
+            assert.strictEqual(await program.run('SELECT * FROM people; SELECT count(*) FROM visits'), '1|edited 2|two 3|three 1');
+            // So this is no reason to ask before the next one.
+            await service.updateCellData('people', identity, 'id', '7', 1, row);
+            assert.strictEqual(await program.run('SELECT * FROM people'), '2|two 3|three 7|edited');
         });
     }
     for (const [what, { table, setUp, edit: [columnName, value], changes, refusal }] of Object.entries({
@@ -639,12 +697,9 @@ suite('Changes by another program', function () {
         await service.openDatabase(databasePath);
         const shown = shownRow(await service.getTableData('counters'), 0);
         await program.run('INSERT INTO visits VALUES (1)');
-        const { identity, row } = await service.updateCellData('counters', shown.identity, 'low', '2', 1, shown.row);
-        assert.deepStrictEqual(row, [['id', 1], ['low', 2], ['high', 5], ['edits', 1]]);
-        // The page sends an edit again if the row got another identity while it had to wait.
-        assert.notStrictEqual(identity.revision, shown.identity.revision);
+        await service.updateCellData('counters', shown.identity, 'low', '2', 1, shown.row);
         await program.run('INSERT INTO visits VALUES (2)');
-        await service.updateCellData('counters', identity, 'high', '6', 5, row);
+        await service.updateCellData('counters', shown.identity, 'high', '6', 5, shown.row);
         assert.strictEqual(await program.run('SELECT * FROM counters'), '1|2|6|2');
     });
 
@@ -658,12 +713,38 @@ suite('Changes by another program', function () {
         // When an editor is closed, all of its open cells are saved at once.
         await Promise.all([edit('title', 'Send it'), edit('id', '30'), edit('status', 'by me')]);
         assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id > 2'), '30|12:03|Send it|me|by me|');
+        // The page can still show the old row when the user has reloaded the database.
+        service.closeDatabase();
+        await service.openDatabase(databasePath);
 
-        await program.run("UPDATE tasks SET id = 3, owner = 'you' WHERE id = 30");
-        await assert.rejects(edit('done_at', '7'), { message: anotherRow('"title" is now "Send it"') });
+        await program.run("UPDATE tasks SET title = 'Write the report' WHERE id = 30");
+        let refusal: OutdatedCellError | undefined;
+        await assert.rejects(edit('done_at', '7'), (error: OutdatedCellError) => {
+            refusal = error;
+            return error.message === anotherRow('"title" is now "Write the report"');
+        });
+        await service.updateCellData('tasks', refusal!.identity, 'done_at', '7', null, refusal!.row);
+        assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id > 2'), '30|12:03|Write the report|me|by me|7');
     });
 
-    test('a column that another program adds, removes or puts elsewhere is no reason to ask either', async () => {
+    for (const newer of ['waiting', 'by me']) {
+        test(`a newer value that the user has replaced is no reason to ask before the next edit in its row, here "${newer}" by "by me"`, async () => {
+            const program = start();
+            await program.run(TASKS);
+            await service.openDatabase(databasePath);
+            const { identity, row } = shownRow(await service.getTableData('tasks'), 2);
+            await program.run(`UPDATE tasks SET status = '${newer}' WHERE id = 3`);
+            await assert.rejects(service.updateCellData('tasks', identity, 'status', 'by me', 'todo', row), (error: OutdatedCellError) => {
+                assert.strictEqual(error.message, `This cell was changed to "${newer}" meanwhile. Nothing was saved.`);
+                return !error.mayBeOtherRow;
+            });
+            await service.updateCellData('tasks', identity, 'status', 'by me', newer, row);
+            await service.updateCellData('tasks', identity, 'title', 'Send it', 'Write the report', row);
+            assert.strictEqual(await program.run('SELECT * FROM tasks WHERE id = 3'), '3|12:03|Send it|me|by me|');
+        });
+    }
+
+    test('a column that another program adds or puts elsewhere is no reason to ask either, but one that it removes or renames is', async () => {
         const program = start();
         await program.run('CREATE TABLE sizes(id INTEGER PRIMARY KEY, width, height); INSERT INTO sizes VALUES (1, 10, 20)');
         await service.openDatabase(databasePath);
@@ -672,9 +753,15 @@ suite('Changes by another program', function () {
         await service.updateCellData('sizes', identity, 'width', '11', 10, row);
         await program.run('CREATE TABLE new_sizes(height, id INTEGER PRIMARY KEY, width); INSERT INTO new_sizes SELECT height, id, width FROM sizes; DROP TABLE sizes; ALTER TABLE new_sizes RENAME TO sizes');
         await service.updateCellData('sizes', identity, 'width', '12', 11, row);
-        await program.run('ALTER TABLE sizes DROP COLUMN height');
-        await service.updateCellData('sizes', identity, 'width', '13', 12, row);
-        assert.strictEqual(await program.run('SELECT * FROM sizes'), '1|13');
+        // The rows could also have got other numbers with that.
+        await program.run('ALTER TABLE sizes RENAME COLUMN height TO total_height');
+        let refusal: OutdatedCellError | undefined;
+        await assert.rejects(service.updateCellData('sizes', identity, 'width', '13', 12, row), (error: OutdatedCellError) => {
+            refusal = error;
+            return error.message === anotherRow('"height" no longer exists');
+        });
+        await service.updateCellData('sizes', refusal!.identity, 'width', '13', 12, refusal!.row);
+        assert.strictEqual(await program.run('SELECT * FROM sizes'), '20|1|13');
     });
 
     test('a key that SQLite has not given to the row belongs to it, whatever else changes', async () => {
@@ -682,7 +769,6 @@ suite('Changes by another program', function () {
         await program.run("CREATE TABLE prices(symbol TEXT PRIMARY KEY, price, note) WITHOUT ROWID; INSERT INTO prices VALUES ('A',1,'x'),('B',2,'x')");
         await service.openDatabase(databasePath);
         const { identity, row } = shownRow(await service.getTableData('prices'), 0);
-        assert.strictEqual(identity.revision, undefined);
         await program.run('UPDATE prices SET price = price + 10');
         await service.updateCellData('prices', identity, 'note', 'edited', 'x', row);
         assert.strictEqual(await program.run('SELECT * FROM prices'), 'A|11|edited B|12|x');
