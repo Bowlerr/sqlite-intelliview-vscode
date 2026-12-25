@@ -697,6 +697,25 @@ suite('Stable cell editing', function () {
         assert.deepStrictEqual(readRows('SELECT name FROM records'), [{ name: 'typed' }]);
     });
 
+    // In a remote window, everything that arrives while the extension is busy comes in one go.
+    for (const [what, act, rows] of [
+        ['an edit is saved', (editor: Editor) => editor.save('typed'), [{ name: 'typed' }]],
+        ['a row is deleted', (editor: Editor) => editor.receive({ type: 'deleteRows', tableName: 'records', requestId: 'deletion', rowIdentities: [editor.rowIdentity] }), []]
+    ] as const) {
+        for (const isReloaded of [false, true]) {
+            test(`${what} even if the editor is ${isReloaded ? 'reloaded and ' : ''}closed in the same moment`, async () => {
+                const editor = await openEditor();
+                await editor.provider.getOrCreateConnection(databasePath);
+                void act(editor);
+                if (isReloaded) {
+                    editor.receive({ type: 'reloadDatabase' });
+                }
+                await editor.close();
+                assert.deepStrictEqual(readRows('SELECT name FROM records'), rows);
+            });
+        }
+    }
+
     test('an editor that is closed while its page is loaded anew leaves no connection open', async () => {
         const editor = await openEditor();
         delayReading();

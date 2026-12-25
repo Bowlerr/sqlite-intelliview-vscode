@@ -1466,7 +1466,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             const connection = this.activeConnections.get(connectionKey);
             if (connection) {
                 this.debugLog('Connection', `Closing connection for: ${databasePath}, key: ${normalizedKey ? '[PROVIDED]' : '[EMPTY]'}`);
-                void connection.closeAfterEdits();
+                this.closeAfterEdits(databasePath, connection);
                 this.activeConnections.delete(connectionKey);
             }
         } else {
@@ -1474,7 +1474,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             for (const [connectionKey, connection] of this.activeConnections) {
                 if (connectionKey.startsWith(`${databasePath}:`)) {
                     this.debugLog('Connection', `Closing connection for database path: ${databasePath}`);
-                    void connection.closeAfterEdits();
+                    this.closeAfterEdits(databasePath, connection);
                     keysToDelete.push(connectionKey);
                 }
             }
@@ -1484,11 +1484,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 if (opening.hasEdits && this.getPanels(databasePath).length === 0) {
                     // There will be no newer connection for the edits that wait for this one.
                     opening.isLast = true;
-                    const closed = opening.connection.then(async dbService => {
-                        await new Promise(resolve => setImmediate(resolve)); // the edits are asked for before the next turn begins
-                        await dbService.closeAfterEdits();
-                    });
-                    announceEdit(databasePath, closed);
+                    this.closeAfterEdits(databasePath, opening.connection);
                 } else {
                     // Its result would be out of date, or nobody would ever close it.
                     opening.dbService.closeDatabase();
@@ -1497,6 +1493,15 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
         }
     }
     
+    /** Several messages of a page can arrive in one go. The edits among them ask for their connection before the next turn begins. */
+    private closeAfterEdits(databasePath: string, connection: DatabaseService | Promise<DatabaseService>): void {
+        announceEdit(databasePath, (async () => {
+            const dbService = await connection;
+            await new Promise(resolve => setImmediate(resolve));
+            await dbService.closeAfterEdits();
+        })());
+    }
+
     private closeAllConnections(): void {
         for (const connection of this.activeConnections.values()) {
             void connection.closeAfterEdits();
