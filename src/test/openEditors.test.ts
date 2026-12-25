@@ -180,6 +180,34 @@ suite('Several editors of one database', function () {
         assert.strictEqual(patterns[0], 'copy ?1? ?a,b?.sqlite');
     });
 
+    test('changes by another program are shown if a folder in the path is a symbolic link', async () => {
+        const target = path.join(fs.realpathSync(folder), 'target');
+        fs.mkdirSync(target);
+        fs.symlinkSync(target, path.join(folder, 'link'), 'junction');
+        databasePath = path.join(folder, 'link', 'test.sqlite');
+        change("CREATE TABLE people(id INTEGER PRIMARY KEY, name); INSERT INTO people VALUES (1,'one')");
+        // Inside a workspace, VS Code reports a change only to those who watch the file where it really is.
+        const reports = new Map<string, (uri: { fsPath: string }) => void>();
+        const { createFileSystemWatcher } = vscode.workspace;
+        const nothing = () => undefined;
+        Object.assign(vscode.workspace, {
+            createFileSystemWatcher: ({ baseUri, pattern }: vscode.RelativePattern) => ({
+                onDidChange: (report: (uri: { fsPath: string }) => void) => reports.set(path.join(String(baseUri.fsPath ?? baseUri), pattern), report),
+                onDidCreate: nothing, onDidDelete: nothing, dispose: nothing
+            })
+        });
+        provider.databaseWatcher = new DatabaseWatcher();
+        try {
+            const editor = await open(file());
+            change("UPDATE people SET name = 'changed'");
+            const changed = path.join(target, 'test.sqlite');
+            reports.get(changed)?.({ fsPath: changed });
+            assert.deepStrictEqual(names(await editor.answer('tableData')), ['changed']);
+        } finally {
+            Object.assign(vscode.workspace, { createFileSystemWatcher });
+        }
+    });
+
     test('a key that is entered as a command reaches every editor of that version, and no other', async () => {
         const [older, first, second] = [await open(olderVersion(fs.readFileSync(databasePath))), await open(file()), await open(file())];
         assert.strictEqual(await provider.connectOpenEditor(file(), 'key'), true);

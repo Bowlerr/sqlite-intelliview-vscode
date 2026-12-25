@@ -1,6 +1,16 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import * as path from 'path';
 import { followLink, getWalFilePaths } from './walUtils';
+
+/** Returns where a file really is if a folder in its path is a symbolic link. The file does not have to exist. */
+function followFolderLinks(filePath: string): string {
+    try {
+        return path.join(fs.realpathSync(path.dirname(filePath)), path.basename(filePath));
+    } catch {
+        return filePath;
+    }
+}
 
 /**
  * DatabaseWatcher manages FileSystemWatchers for database files.
@@ -28,8 +38,9 @@ export class DatabaseWatcher {
         // SQLite creates WAL/SHM files on first write, so we need to watch for their creation
         const { walPath, shmPath } = getWalFilePaths(filePath);
 
-        // If the path is a symbolic link, programs change the file that it leads to.
-        const files = new Set([filePath, followLink(filePath), walPath, shmPath]);
+        // If the path is a symbolic link, programs change the file that it leads to. Inside a workspace, VS Code does not follow links to
+        // folders either, and reports a change only for the place where the file really is.
+        const files = new Set([filePath, followLink(filePath), walPath, shmPath].flatMap(file => [file, followFolderLinks(file)]));
         this.watchers.set(filePath, Array.from(files, file => this.watchFile(file, onChange, normalizedDebounceMs, filePath)));
     }
 
