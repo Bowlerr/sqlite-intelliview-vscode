@@ -282,7 +282,7 @@ export function startSql(program: string, databasePath: string, options: string[
     // key. A string for all of them could get too long: they can contain every page of a large database.
     const send = (statements: string[]) => statements.forEach(statement => running.stdin.write(`${statement}\n`));
     // These settings undo what the user's own ~/.sqliterc may have changed about the output.
-    send(['.bail on', '.echo off', '.headers off', '.mode list']);
+    send(['.bail on', '.echo off', '.headers off', '.mode list', '.output stdout']);
 
     return {
         run: statements => new Promise((resolve, reject) => {

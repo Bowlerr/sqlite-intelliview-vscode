@@ -1077,7 +1077,7 @@ suite('Changes by another program', function () {
     });
 
     // SQLCipher reads them, and the statements for both programs are the same.
-    for (const setting of ['.headers on', '.mode box', '.echo on', '.timer on', '.changes on', '.stats on']) {
+    for (const setting of ['.headers on', '.mode box', '.echo on', '.timer on', '.changes on', '.stats on', '.eqp on', '.output /dev/null']) {
         test(`a change right after saving is noticed, even if the program begins with the user's "${setting}"`, async function () {
             if (process.platform === 'win32') {
                 this.skip(); // The program is a shell script.
