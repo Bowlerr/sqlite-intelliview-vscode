@@ -368,19 +368,18 @@ suite('Configurable row limits', function () {
                 await enteredSave;
             }
             messages.length = 0;
-            await provider.handleTableDataRequest(panel, databasePath, 'children', undefined, 1, 10);
+            const opening = provider.handleTableDataRequest(panel, databasePath, 'children', undefined, 1, 10);
             await new Promise<void>(resolve => setImmediate(resolve));
-            const during = messages.find(message => message.type === 'tableData');
-            assert.strictEqual(during.data.length, timing === 'queued' ? 2 : 1);
-            assert.strictEqual(during.totalRows, 2);
-            messages.length = 0;
+            assert.strictEqual(messages.some(message => message.type === 'tableData'), timing === 'queued', 'only rows that the write can change wait until it is saved');
             releaseSave();
+            await opening;
             await editing;
             await deleting;
             await new Promise<void>(resolve => setImmediate(resolve));
             assert.strictEqual(messages.filter(message => message.type === 'deleteRowsSuccess').length, 1);
-            const refreshed = messages.find(message => message.type === 'tableData' && message.tableName === 'children');
-            assert.deepStrictEqual(refreshed.data, [[2, 2]]);
+            const loads = messages.filter(message => message.type === 'tableData' && message.tableName === 'children');
+            assert.deepStrictEqual(loads.map(load => load.data), [timing === 'queued' ? [[1, 1], [2, 2]] : [[2, 2]], [[2, 2]]]);
+            const [, refreshed] = loads;
             assert.strictEqual(refreshed.preserveEditing, true, 'destination edits must not be overwritten by an automatic refresh');
             assert.strictEqual(messages.find(message => message.type === 'tableRowCount' && message.tableName === 'children').totalRows, 1);
         });
@@ -476,14 +475,21 @@ suite('Configurable row limits', function () {
         assert.strictEqual(messages.filter(message => message.type === 'tableData').pop().preserveEditing, true, 'an edit begun in that table must survive');
     });
 
-    test('a cell save that fails replaces the rows and the total that were read meanwhile, but no others', async () => {
+    test('a cell save that fails does not show in rows that are asked for meanwhile, and no others are read again', async () => {
         const { open, save, messages, log } = await openLoggedRecords();
         (service as any).saveChangesToFile = async () => { throw new Error('disk full'); };
         await save();
         assert.deepStrictEqual(messages.map(message => message.type), ['cellUpdateError']);
-        (service as any).saveChangesToFile = async () => { await open('log'); throw new Error('disk full'); };
+        let opening!: Promise<void>;
+        (service as any).saveChangesToFile = async () => {
+            opening = open('log');
+            await new Promise<void>(resolve => setImmediate(resolve));
+            throw new Error('disk full');
+        };
         await save();
-        assert.deepStrictEqual(log(), [[[1, 'edited']], [], 0]);
+        await opening;
+        assert.deepStrictEqual(log(), [[]]);
+        assert.strictEqual(messages.find(message => message.type === 'tableData').totalRows, 0);
     });
 
     test('a stored cell is not reported as failed when the rows on screen cannot be read again', async () => {

@@ -26,7 +26,6 @@ interface TableSyncState {
     page: number;
     pageSize: number;
     key?: string;
-    lastPageData?: any[][];
 }
 
 export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvider {
@@ -848,9 +847,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     maxTablePageSize: result.maxTablePageSize
                 });
             });
-            // cache this page for future diffs ONLY if this is a user-initiated load
             if (setSync) {
-                requestToken.lastPageData = result.values;
                 this.lastSync.set(webviewPanel, requestToken);
                 this.debugLog('getTableDataPaginated', 'lastSync set for', databasePath, {
                     table: tableName,
@@ -916,7 +913,6 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
     }
 
     private async handleCellUpdateRequest(webviewPanel: vscode.WebviewPanel, databasePath: string, tableName: string, requestId: string, rowIdentity: RowIdentity, columnName: string, newValue: unknown, key?: string, expectedValue?: unknown, expectedRow?: RowValues) {
-        const rowsOnScreen = this.lastSync.get(webviewPanel)?.lastPageData;
         const knownKey = this.encryptionKeys.get(databasePath) || key;
         let dbService: DatabaseService | undefined;
         let revision: number | undefined;
@@ -972,8 +968,8 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                     columnName: columnName
                 });
             }
-            // Nothing was saved. Only rows that were read meanwhile can show the change.
-            if (dbService?.revision === revision && rowsOnScreen && this.lastSync.get(webviewPanel)?.lastPageData === rowsOnScreen) {
+            // Nothing was saved, so the rows on screen are only out of date if the file was read again.
+            if (dbService?.revision === revision) {
                 return;
             }
         }
@@ -1204,7 +1200,7 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
             const previousSync = this.lastSync.get(webviewPanel);
             let refreshSync: TableSyncState | undefined;
             if (previousSync) {
-                refreshSync = { ...previousSync, lastPageData: undefined };
+                refreshSync = { ...previousSync };
                 this.lastSync.set(webviewPanel, refreshSync);
             }
             const totalRows = await dbService.getRowCount(tableName).catch(error => {
@@ -1636,17 +1632,11 @@ export class DatabaseEditorProvider implements vscode.CustomReadonlyEditorProvid
                 this.debugLog('DatabaseChange', `Discarding stale refresh state for ${databasePath}`);
                 return;
             }
-            sync.lastPageData = newResult.values;
             sync.page = newResult.page;
             sync.pageSize = newResult.pageSize;
-            this.debugLog('DatabaseChange', 'lastPageData updated in lastSync', {
-                databasePath,
-                rowCount: sync.lastPageData.length
-            });
         } catch (error) {
             this.debugError('DatabaseChange', `Failed to refresh ${databasePath}:`, error);
             if (this.lastSync.get(panel) === sync) {
-                sync.lastPageData = undefined;
                 try {
                     // The refresh may have replaced the first load of this table,
                     // so the page can still be showing the previous one.

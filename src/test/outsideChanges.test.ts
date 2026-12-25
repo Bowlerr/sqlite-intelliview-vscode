@@ -349,6 +349,7 @@ suite('Changes by another program', function () {
                 await program.run('.timeout 5000\nBEGIN; INSERT INTO visits VALUES (1)');
                 const editing = service.updateCellData('people', person(1), 'name', 'edited', 'one');
                 await sleep(300);
+                assert.deepStrictEqual((await service.getTableData('people')).values, SHOWN, 'the page can read rows meanwhile');
                 await program.run('COMMIT');
                 await editing;
                 assert.strictEqual(await read(), '1|edited 2|two 3|three 1 ok');
@@ -688,6 +689,26 @@ suite('Changes by another program', function () {
         };
         const { value } = await service.updateCellData('people', identity, 'code', 'ABC', 'abc');
         assert.deepStrictEqual([value, await program.run('SELECT * FROM people')], ['ABC', 'ABC|one']);
+    });
+
+    test('rows that the page has asked for during a save lead to the edited row, even if the program ended before it could say that it was saved', async function () {
+        if (!canReplacePages(sqlite3)) {
+            this.skip();
+        }
+        const program = start();
+        await program.run(PEOPLE);
+        await service.openDatabase(databasePath);
+        let reading!: Promise<EditableTableData>;
+        beforeSaving(async () => { reading = service.getTableData('people'); });
+        databaseLock.replacePages = (...pages) => {
+            databaseLock.replacePages = replacePages;
+            return [...replacePages(...pages), 'COMMIT;', '.quit'];
+        };
+        await service.updateCellData('people', person(1), 'id', '7', 1);
+        const people = await reading, { identity, row } = shownRow(people, 0);
+        assert.deepStrictEqual(people.values, SHOWN);
+        await service.updateCellData('people', identity, 'name', 'edited', 'one', row);
+        assert.strictEqual(await program.run('SELECT * FROM people'), '2|two 3|three 7|edited');
     });
 
     test('what a trigger changes in the row after an edit is no reason to ask before the next one', async () => {

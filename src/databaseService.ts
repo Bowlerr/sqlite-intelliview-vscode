@@ -244,6 +244,10 @@ export class DatabaseService {
     /** Counts how often the database was closed, so that an opening notices when it has been overtaken. */
     private closings = 0;
     private editQueue: Promise<void> = Promise.resolve();
+    /** An edit that is in memory, but may not be in the file yet. Its save can still fail, or be repeated with another result. */
+    private unsavedEdit: Promise<unknown> | undefined;
+    /** The only table that it has changed, or nothing if a trigger or a foreign key may have changed others too. */
+    private unsavedTable: string | undefined;
     private history!: FileHistory;
     private isDevelopment = process.env.NODE_ENV === 'development' || (typeof process !== 'undefined' && process.env.VSCODE_PID !== undefined);
 
@@ -457,8 +461,9 @@ export class DatabaseService {
             this.lock = this.currentEncryptionKey && attempt < 3 ? undefined : await this.lockFile(this.currentDatabasePath, this.currentEncryptionKey);
             try {
                 await this.takeInOutsideChanges(this.currentDatabasePath);
-                return await edit();
+                return await (this.unsavedEdit = edit());
             } finally {
+                this.unsavedEdit = this.unsavedTable = undefined;
                 await this.lock?.release();
                 this.lock = undefined;
             }
@@ -912,7 +917,7 @@ export class DatabaseService {
         return result.values[0][0] as number;
     }
 
-    private async getTableEditability(tableName: string): Promise<TableEditability> {
+    private getTableEditability(tableName: string): TableEditability {
         if (!this.db) {
             throw new Error('Database not opened');
         }
@@ -1017,11 +1022,18 @@ export class DatabaseService {
     }
 
     private async getTableDataWithIdentities(tableName: string, limit: number, offset: number): Promise<EditableTableData> {
+        // Until a row is in the file, another program can give its key to a row of its own, and the page would take that one
+        // for it. But saving can take seconds, so a table that is still the same does not wait. A view can show any table.
+        const canShowEdit = () => !this.unsavedTable || this.unsavedTable === tableName || !this.getTableEditability(tableName).definition;
+        while (this.unsavedEdit && canShowEdit()) {
+            await this.unsavedEdit.catch(() => undefined);
+        }
+        // Nothing may be awaited from here to the reading, because the next edit could begin meanwhile.
         if (!this.db) {
             throw new Error('Database not opened');
         }
 
-        const editability = await this.getTableEditability(tableName);
+        const editability = this.getTableEditability(tableName);
         const definition = editability.definition;
         const revision = this.currentRevision;
         const hiddenIdentity = definition?.kind === 'rowid';
@@ -1226,7 +1238,7 @@ export class DatabaseService {
             throw new Error('Database not opened');
         }
 
-        const editability = await this.getTableEditability(tableName);
+        const editability = this.getTableEditability(tableName);
         const definition = editability.definition;
         if (!definition) {
             throw new Error(editability.reason || 'This row cannot be identified safely and uniquely.');
@@ -1277,6 +1289,7 @@ export class DatabaseService {
 
         try {
             databaseStateBeforeUpdate = this.exportDatabaseState();
+            const changesBefore = this.readNumber('SELECT total_changes()');
             this.db.run('BEGIN IMMEDIATE TRANSACTION');
             transactionOpen = true;
             stmt = this.db.prepare(updateQuery);
@@ -1290,6 +1303,10 @@ export class DatabaseService {
             }
             if (changes !== 1) {
                 throw new Error(`Critical update failure: expected one changed row but SQLite reported ${changes}. The update was rolled back.`);
+            }
+            // This also counts what triggers and foreign keys have changed.
+            if (this.readNumber('SELECT total_changes()') === changesBefore + 1) {
+                this.unsavedTable = tableName;
             }
 
             const nextIdentity: RowIdentity = {
@@ -1338,17 +1355,15 @@ export class DatabaseService {
             committed = true;
 
             const databaseStateAfterUpdate = this.exportDatabaseState();
-            // The page can get the edited row already while it is being saved.
-            this.history.changes.push(edited.change);
             if (definition.columns.includes(columnName)) {
                 // Even with AUTOINCREMENT, SQLite can give a number that comes from an edit to another row.
                 this.history.numberedTables.add(tableName);
             }
             await this.saveChangesToFile(databaseStateAfterUpdate);
             persistenceComplete = true;
+            this.history.changes.push(edited.change);
             return edited.result;
         } catch (error) {
-            this.history.changes = this.history.changes.filter(change => change !== edited?.change);
             if (edited && error instanceof FileChangedError && error.mayBeSaved) {
                 unconfirmed.push(edited);
             }
@@ -1467,7 +1482,7 @@ export class DatabaseService {
             if (!Array.isArray(identities) || identities.length === 0) {
                 throw new Error('Select at least one row to delete.');
             }
-            const editability = await this.getTableEditability(tableName);
+            const editability = this.getTableEditability(tableName);
             const definition = editability.definition;
             if (!definition) {
                 throw new Error(editability.reason || 'This table has no safe row identity.');

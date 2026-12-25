@@ -40,6 +40,14 @@ suite('Stable cell editing', function () {
         db.close();
     }
 
+    /** What another program does. */
+    function changeFile(sql: string): void {
+        const db = new SQL.Database(fs.readFileSync(databasePath));
+        db.run(sql);
+        fs.writeFileSync(databasePath, db.export());
+        db.close();
+    }
+
     function readRows<T = Record<string, unknown>>(sql: string): T[] {
         const db = new SQL.Database(fs.readFileSync(databasePath));
         const statement = db.prepare(sql);
@@ -636,10 +644,7 @@ suite('Stable cell editing', function () {
         const editor = await openEditor(), row = { expectedRow: [['id', 1], ['name', 'short']] };
         await editor.save('7', { columnName: 'id', expectedValue: 1, ...row });
         await editor.finish();
-        const db = new SQL.Database(fs.readFileSync(databasePath));
-        db.run('CREATE TABLE visits(id)');
-        fs.writeFileSync(databasePath, db.export());
-        db.close();
+        changeFile('CREATE TABLE visits(id)');
         editor.type('typed', row);
         await editor.close();
         assert.deepStrictEqual(readRows('SELECT * FROM records'), [{ id: 7, name: 'typed' }]);
@@ -709,6 +714,31 @@ suite('Stable cell editing', function () {
         await editor.close();
     });
 
+    test('only the tables and views that can show an edit wait until it is saved', async () => {
+        createDatabase(`
+            CREATE TABLE plain (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO plain VALUES (1, 'one'); CREATE VIEW names AS SELECT name FROM plain;
+            CREATE TABLE logged (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO logged VALUES (1, 'one'); CREATE TABLE log (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TRIGGER added AFTER UPDATE ON logged BEGIN INSERT INTO log(name) VALUES (new.name); END;
+        `);
+        await service.openDatabase(databasePath);
+        const saveChangesToFile = (service as any).saveChangesToFile.bind(service);
+        const readDuringEdit = async (tableName: string) => {
+            const read: string[] = [];
+            let atOnce: string[] = [], readings: Promise<unknown>[] = [];
+            (service as any).saveChangesToFile = async (content: Uint8Array) => {
+                readings = ['plain', 'names', 'logged', 'log'].map(name => service.getTableData(name).then(() => read.push(name)));
+                await new Promise(resolve => setImmediate(resolve));
+                atOnce = [...read];
+                await saveChangesToFile(content);
+            };
+            await service.updateCellData(tableName, { kind: 'primaryKey', parts: [{ column: 'id', value: 1 }] }, 'name', 'typed', 'one');
+            await Promise.all(readings);
+            return atOnce;
+        };
+        assert.deepStrictEqual(await readDuringEdit('plain'), ['logged', 'log']);
+        assert.deepStrictEqual(await readDuringEdit('logged'), []);
+    });
+
     suite('an edit that names an earlier key of its row', () => {
         /** When the page got the rows */
         let revision: number | undefined;
@@ -766,20 +796,38 @@ suite('Stable cell editing', function () {
             assert.deepStrictEqual(readRows('SELECT * FROM codes ORDER BY code'), [{ code: 'a', name: 'two' }, { code: 'c', name: 'typed' }]);
         });
 
-        test('is saved in the row that the page got under that key while it was being saved', async () => {
-            const saveChangesToFile = (service as any).saveChangesToFile.bind(service);
-            let read: Promise<EditableTableData>;
-            (service as any).saveChangesToFile = async (content: Uint8Array) => {
-                read = service.getTableData('records');
-                await read;
-                await saveChangesToFile(content);
-            };
-            await changeKey(1, 7);
-            const { rowIdentities: [, identity] } = await read!;
-            assert.deepStrictEqual(identity!.parts, withKey(7).parts);
-            await service.updateCellData('records', identity!, 'name', 'typed', 'one');
-            assert.deepStrictEqual(names(), { 2: 'two', 7: 'typed' });
-        });
+        for (const [what, { meanwhile = () => { }, refusal, rows = [[1, 'one'], [2, 'two']], result }] of Object.entries<{
+            meanwhile?: () => void; refusal?: RegExp; rows?: unknown[][]; result: Record<number, string>;
+        }>({
+            'was being saved': { rows: [[2, 'two'], [7, 'one']], result: { 2: 'two', 7: 'typed' } },
+            'could not be saved': {
+                meanwhile: () => { throw new Error('disk full'); }, refusal: /disk full/, result: { 1: 'typed', 2: 'two' }
+            },
+            'had to be saved again, because another program has added a row': {
+                meanwhile: () => changeFile("INSERT INTO records VALUES (3, 'three')"), result: { 2: 'two', 3: 'three', 7: 'typed' }
+            },
+            'was refused, because another program has added a row with it': {
+                meanwhile: () => changeFile("INSERT INTO records VALUES (7, 'one')"), refusal: /UNIQUE/, result: { 1: 'typed', 2: 'two', 7: 'one' }
+            }
+        })) {
+            test(`is saved in that row if the page has asked for the rows while a new key ${what}`, async () => {
+                const saveChangesToFile = (service as any).saveChangesToFile.bind(service);
+                let reading!: Promise<EditableTableData>;
+                (service as any).saveChangesToFile = async (content: Uint8Array) => {
+                    (service as any).saveChangesToFile = saveChangesToFile;
+                    reading = service.getTableData('records');
+                    const early = await Promise.race([reading, new Promise(resolve => setImmediate(resolve))]);
+                    assert.strictEqual(early, undefined, 'the page has got rows that are not in the file yet');
+                    meanwhile();
+                    await saveChangesToFile(content);
+                };
+                await (refusal ? assert.rejects(changeKey(1, 7), refusal) : changeKey(1, 7));
+                const data = await reading;
+                assert.deepStrictEqual(data.values, rows);
+                await service.updateCellData('records', identityFor(data, 'name', 'one'), 'name', 'typed', 'one');
+                assert.deepStrictEqual(names(), result);
+            });
+        }
 
         test('is saved in that row if a new key for it could not be saved', async () => {
             const saveChangesToFile = (service as any).saveChangesToFile.bind(service);
