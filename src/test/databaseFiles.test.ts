@@ -324,6 +324,34 @@ suite('Database files', () => {
         }
     });
 
+    for (const isOnlyForDisplay of [false, true]) {
+        test(`a change is noticed even if it comes while a large file is being compared${isOnlyForDisplay ? ', also on screen' : ''}`, () => {
+            fs.writeFileSync(databasePath, 'encrypted content '.repeat(200_000));
+            // Some systems count time in steps of several milliseconds.
+            fs.utimesSync(databasePath, 1, 1);
+            const state = readDatabaseFileState(databasePath, isOnlyForDisplay);
+            // Another program writes to a part that has been read already.
+            let reads = 0;
+            const restore = replaceFunction('readSync', original => (...parameters) => {
+                if (++reads === 3) {
+                    const file = fs.openSync(databasePath, 'r+');
+                    fs.writeSync(file, 'ENCRYPTED', 0);
+                    fs.closeSync(file);
+                }
+                return original(...parameters);
+            });
+            let during: string | undefined;
+            try {
+                during = readDatabaseFileState(databasePath, false);
+            } finally {
+                restore();
+            }
+            assert.ok(reads > 3);
+            assert.notStrictEqual(during, state);
+            assert.notStrictEqual(during, readDatabaseFileState(databasePath, isOnlyForDisplay));
+        });
+    }
+
     for (const [kind, header, isNoticed] of [
         ['a database in WAL mode', 'SQLite format 3\0\x10\0\x02\x02', true],
         ['an encrypted database', 'random characters', true],
@@ -402,7 +430,7 @@ function readKeptCopy(message: string): string {
 }
 
 /** Puts another function in the place of one in Node's `fs`, and returns a way to undo that. */
-function replaceFunction(name: 'closeSync' | 'writeSync' | 'fsyncSync' | 'fstatSync', create: (original: any) => (...parameters: any[]) => unknown): () => void {
+function replaceFunction(name: 'closeSync' | 'readSync' | 'writeSync' | 'fsyncSync' | 'fstatSync', create: (original: any) => (...parameters: any[]) => unknown): () => void {
     const originalFs = require('fs') as any;
     const original = originalFs[name];
     originalFs[name] = create(original);

@@ -22,6 +22,7 @@ const { replacePages, copyPages } = databaseLock;
 const originalFs = require('fs') as typeof fs;
 const { fstatSync, fsyncSync, readFileSync } = originalFs;
 const { PATH = '' } = process.env;
+const usualSetTimeout = setTimeout;
 
 // With the pages in between, the last table gets another place in the file when SQLCipher writes it anew.
 const PEOPLE = `CREATE TABLE people(id INTEGER PRIMARY KEY, name); INSERT INTO people VALUES (1,'one'),(2,'two'),(3,'three');
@@ -118,6 +119,7 @@ suite('Changes by another program', function () {
 
     teardown(async () => {
         process.env.PATH = PATH;
+        Object.assign(globalThis, { setTimeout: usualSetTimeout });
         Object.assign(walUtils, { getSqlite3CliInfo });
         Object.assign(databaseLock, { replacePages, copyPages });
         Object.assign(sqlcipher, { decryptDatabase });
@@ -581,7 +583,8 @@ suite('Changes by another program', function () {
         beforeSaving(async () => { await program.run('BEGIN; SELECT count(*) FROM tasks'); });
         const editing = service.updateCellData('tasks', identity, 'status', 'by me', 'todo', row);
         await sleep(500);
-        await program.run('.timeout 5000\nCOMMIT');
+        // Then the file is read again before the next attempt.
+        await program.run('.timeout 5000\nCOMMIT; UPDATE tasks SET done_at = 9 WHERE id = 1');
         assert.strictEqual((await editing).value, 'todo');
         assert.strictEqual(await program.run('SELECT * FROM edits'), 'by me');
     });
@@ -593,7 +596,7 @@ suite('Changes by another program', function () {
         const newPath = path.join(folder, 'new.sqlite');
         for (const file of [databasePath, newPath]) {
             const program = new Program(sqlite3, file);
-            await program.run(UNSEEN_EDITS);
+            await program.run(`${UNSEEN_EDITS}; UPDATE tasks SET done_at = ${file === newPath ? 9 : 8} WHERE id = 1`);
             await program.close();
         }
         await service.openDatabase(databasePath);
@@ -1142,7 +1145,8 @@ suite('Changes by another program', function () {
                 this.skip(); // The program is a shell script.
             }
             const refusing = path.join(folder, 'sqlite3');
-            fs.writeFileSync(refusing, `#!/bin/sh\necho "Runtime error near line 7: ${message}" >&2\nexit 1\n`, { mode: 0o755 });
+            const starts = path.join(folder, 'starts');
+            fs.writeFileSync(refusing, `#!/bin/sh\necho x >> '${starts}'\necho "Runtime error near line 7: ${message}" >&2\nexit 1\n`, { mode: 0o755 });
             const program = start();
             await program.run(PEOPLE);
             await service.openDatabase(databasePath);
@@ -1150,8 +1154,10 @@ suite('Changes by another program', function () {
             const files = fs.readdirSync(folder);
             walUtils.getSqlite3CliInfo = async () => ({ command: refusing, source: 'system' });
             await service.updateCellData('people', person(1), 'name', 'edited', 'one');
-            walUtils.getSqlite3CliInfo = async () => assert.fail('It was tried again although it can not work');
+            fs.rmSync(starts);
             await service.updateCellData('people', person(1), 'name', 'edited again', 'edited');
+            assert.strictEqual(fs.readFileSync(starts, 'utf8'), 'x\n', 'It should only be looked at once whether files can be locked now');
+            fs.rmSync(starts);
             assert.deepStrictEqual(fs.readdirSync(folder), files);
             assert.strictEqual(await program.run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited again 2|two 3|three 1 ok');
         });
@@ -1194,11 +1200,13 @@ suite('Changes by another program', function () {
         await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}`);
         await service.openDatabase(databasePath);
         const edit = () => service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        // SQLite first has to bring this into the main file. If that fails, it must not look as if the drive could not lock files.
+        await program.run('INSERT INTO visits VALUES (1)');
         limitFileSize(0);
         await assert.rejects(edit, /disk I\/O error/);
         walUtils.getSqlite3CliInfo = getSqlite3CliInfo;
         await edit();
-        assert.strictEqual(await program.run('SELECT * FROM people'), '1|edited 2|two 3|three');
+        assert.strictEqual(await program.run('SELECT * FROM people; SELECT count(*) FROM visits'), '1|edited 2|two 3|three 1');
     });
 
     test('a database in WAL mode can be edited on a drive where programs can not share memory', async function () {
@@ -1240,6 +1248,58 @@ suite('Changes by another program', function () {
             await start().run('INSERT INTO visits VALUES (2)');
         });
     }
+
+    for (const [error, change] of [
+        // Where memory can't be shared, SQLite can only use a database in WAL mode if it wants to have it for itself.
+        ['disk I/O error', (line: string) => {
+            const seen = globalThis as { isAlone?: boolean };
+            seen.isAlone ||= /EXCLUSIVE/.test(line);
+            if (seen.isAlone || !/wal_checkpoint/.test(line)) {
+                return line;
+            }
+            console.error('disk I/O error (10)');
+            return 'stop;';
+        }],
+        // On a Mac, SQLite uses other locks for network drives, and does not even try to share memory there.
+        ['unable to open database file', (line: string) => line]
+    ] as const) {
+        test(`what a program saves is kept if it has a database in WAL mode open on the other side of such a drive (${error})`, async function () {
+            if (process.platform === 'win32') {
+                this.skip(); // The program is a script.
+            }
+            const program = start();
+            await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}; INSERT INTO visits VALUES (1); PRAGMA wal_checkpoint(TRUNCATE)`);
+            await service.openDatabase(databasePath);
+            // The program and this sqlite3 don't see each other's locks.
+            standInFor('sqlite3', change, [], ['-vfs', 'unix-none']);
+            await assert.rejects(service.updateCellData('people', person(1), 'name', 'edited', 'one'), /may have this database open[^]*Close that program, or delete that file/);
+            await program.run('INSERT INTO visits VALUES (2)');
+            await program.kill();
+            assert.strictEqual(await start().run('SELECT count(*) FROM visits; PRAGMA integrity_check'), '2 ok');
+        });
+    }
+
+    test('an edit does not open the -shm file, because that would end the locks of other extensions on it', async function () {
+        if (!canReplacePages(sqlite3)) {
+            this.skip();
+        }
+        // On a Mac and on Linux, a process loses all its locks on a file when it closes that file once. Extensions run in one process. Without its
+        // lock, SQLite takes the other extension for gone and deletes the -wal file, to which that one goes on writing.
+        const program = start();
+        await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}`);
+        const { openSync } = originalFs;
+        const opened = new Set<string>();
+        Object.assign(originalFs, { openSync: (file: string, ...options: [string]) => { opened.add(path.basename(file)); return openSync(file, ...options); } });
+        try {
+            await service.openDatabase(databasePath);
+            await program.run('INSERT INTO visits VALUES (1)');
+            await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+            await service.readOutsideChanges();
+        } finally {
+            Object.assign(originalFs, { openSync });
+        }
+        assert.deepStrictEqual(['test.sqlite', 'test.sqlite-wal', 'test.sqlite-shm'].map(name => opened.has(name)), [true, true, false]);
+    });
 
     /** Without a sqlite3 program, the extension overwrites the file itself. From then on, this many attempts to flush it to its drive fail. */
     function failWhenFlushing(count: number): void {
@@ -1345,6 +1405,166 @@ suite('Changes by another program', function () {
         fs.rmSync(path.dirname(copy), { recursive: true });
     });
 
+    /** Linux mounts drives of Samba servers like that: a program's own lock for reading is in the way of the last one, which it needs to write. */
+    const refuseLastLock = (line: string) => /^(COMMIT|BEGIN EXCLUSIVE)/.test(line) ? 'SELECT * FROM "database is locked (5)";' : line;
+
+    for (const key of [undefined, 'secret']) {
+        const name = key ? 'sqlcipher' : 'sqlite3';
+
+        test(`${key ? 'an encrypted' : 'a'} database can be edited on a drive where files can only be locked against writers`, async function () {
+            if (process.platform === 'win32' || (key && spawnSync('sqlcipher', ['-version']).error)) {
+                this.skip(); // The program is a script.
+            }
+            const program = start(key);
+            await program.run(PEOPLE);
+            await program.close();
+            await service.openDatabase(databasePath, key);
+            standInFor(name, refuseLastLock);
+            await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+            await service.deleteRows('people', [person(2)], [[2, 'two']]);
+            assert.deepStrictEqual(fs.readdirSync(folder), ['bin', 'test.sqlite']);
+            assert.strictEqual(await start(key).run('SELECT * FROM people; PRAGMA integrity_check'), '1|edited 3|three ok');
+        });
+
+        test(`${key ? 'an encrypted' : 'a'} database is not overwritten on such a drive while another program is in a transaction`, async function () {
+            if (process.platform === 'win32' || (key && spawnSync('sqlcipher', ['-version']).error)) {
+                this.skip(); // The program is a script.
+            }
+            const program = start(key);
+            await program.run(PEOPLE);
+            await service.openDatabase(databasePath, key);
+            standInFor(name, refuseLastLock);
+            // It has not written anything yet, so there is no -journal file. But it goes on with what it has read.
+            await program.run('BEGIN IMMEDIATE; SELECT count(*) FROM pages');
+            const edit = () => service.updateCellData('people', person(1), 'name', 'x'.repeat(30000), 'one');
+            await assert.rejects(edit(), BUSY);
+            await program.run('INSERT INTO visits VALUES (1); INSERT INTO pages VALUES (hex(zeroblob(9000))); COMMIT');
+            await edit();
+            assert.strictEqual(await start(key).run('SELECT id, length(name) FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|30000 2|3 3|5 1 ok');
+        });
+    }
+
+    test('a database is not overwritten if its lock is lost at the last moment, for example because VS Code is closing', async function () {
+        if (process.platform === 'win32') {
+            this.skip(); // The program is a script.
+        }
+        const program = start();
+        await program.run(PEOPLE);
+        await service.openDatabase(databasePath);
+        standInFor('sqlite3', refuseLastLock);
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        beforeSaving(async () => {
+            await finishSqlCipherWork(0);
+            await program.run('BEGIN IMMEDIATE; SELECT count(*) FROM pages');
+        });
+        try {
+            await assert.rejects(service.updateCellData('people', person(2), 'name', 'x'.repeat(30000), 'two'), /VS Code is closing/);
+        } finally {
+            startSqlCipherWork();
+        }
+        await program.run('INSERT INTO visits VALUES (1); INSERT INTO pages VALUES (hex(zeroblob(9000))); COMMIT');
+        assert.strictEqual(await start().run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 1 ok');
+    });
+
+    test('a change is not lost if the lock is gone, and it comes while the file is read for a save', async function () {
+        if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
+            this.skip(); // The program is a script.
+        }
+        await start().run(PEOPLE);
+        await service.openDatabase(databasePath);
+        // This one locks nothing, as if a network drive had been connected again meanwhile.
+        standInFor('sqlite3', (line: string) => line, [], ['-vfs', 'unix-none']);
+        beforeSaving(async () => {
+            Object.assign(originalFs, {
+                readFileSync: (file: string, ...options: []) => {
+                    if (file === databasePath) {
+                        Object.assign(originalFs, { readFileSync });
+                        spawnSync(sqlite3, [databasePath, 'INSERT INTO visits VALUES (1)']);
+                    }
+                    return readFileSync(file, ...options);
+                }
+            });
+        });
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        assert.strictEqual(await start().run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 1 ok');
+    });
+
+    test('files are locked again as soon as a drive can do that, for example after a network drive was gone for a moment', async function () {
+        if (process.platform === 'win32') {
+            this.skip(); // The program is a script.
+        }
+        const program = start();
+        await program.run(PEOPLE);
+        await service.openDatabase(databasePath);
+        const gone = path.join(folder, 'gone');
+        fs.writeFileSync(gone, '');
+        standInFor('sqlite3', (line, [goneFile]) => /^BEGIN/.test(line) && (require('fs') as typeof fs).existsSync(goneFile) ? 'SELECT * FROM "database is locked (5)";' : line, [gone]);
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        fs.rmSync(gone);
+        await program.run('BEGIN IMMEDIATE; SELECT count(*) FROM pages');
+        await assert.rejects(service.updateCellData('people', person(2), 'name', 'x'.repeat(30000), 'two'), BUSY);
+        await program.run('INSERT INTO visits VALUES (1); COMMIT');
+        assert.strictEqual(await start().run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 1 ok');
+    });
+
+    for (const [drive, usually] of [['one that can lock files', (line: string) => line], ['one that can only lock files against writers', refuseLastLock]] as const) {
+        test(`a drive that refuses every lock for a moment is not taken for one without locks if it is ${drive}`, async function () {
+            if (process.platform === 'win32') {
+                this.skip(); // The program is a script.
+            }
+            const program = start();
+            await program.run(PEOPLE);
+            await service.openDatabase(databasePath);
+            standInFor('sqlite3', usually);
+            await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+            // It has not written anything yet, so nothing but its lock tells about it.
+            await program.run('BEGIN IMMEDIATE; SELECT count(*) FROM pages');
+            fs.rmSync(path.join(folder, 'bin'), { recursive: true });
+            standInFor('sqlite3', (line: string) => /^BEGIN/.test(line) ? 'SELECT * FROM "disk I/O error (10)";' : line);
+            await assert.rejects(service.updateCellData('people', person(2), 'name', 'x'.repeat(30000), 'two'), /disk I\/O error/);
+            await program.run('INSERT INTO visits VALUES (1); INSERT INTO pages VALUES (hex(zeroblob(9000))); COMMIT');
+            assert.strictEqual(await start().run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 1 ok');
+        });
+    }
+
+    test('without any locks, an edit waits a moment for a program that has a database in WAL mode open', async function () {
+        if (process.platform === 'win32') {
+            this.skip(); // The program is a script.
+        }
+        const program = start();
+        await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}`);
+        await service.openDatabase(databasePath);
+        standInFor('sqlite3', (line: string) => /^BEGIN/.test(line) ? 'SELECT * FROM "database is locked (5)";' : line);
+        const edit = service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        // The extension first tries for two seconds whether it can lock the file.
+        while ((service as any).lockSupport !== 'none') {
+            await sleep(5);
+        }
+        await sleep(300);
+        await program.close();
+        await edit;
+        assert.strictEqual(await start().run('SELECT * FROM people; PRAGMA integrity_check'), '1|edited 2|two 3|three ok');
+    });
+
+    test('a database in WAL mode can be edited on such a drive as anywhere else, also after another program was in the way once', async function () {
+        if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
+            this.skip(); // The program is a script.
+        }
+        const program = start(), reader = start();
+        await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}`);
+        await service.openDatabase(databasePath);
+        standInFor('sqlite3', (line: string) => /^BEGIN EXCLUSIVE/.test(line) ? 'SELECT * FROM "database is locked (5)";' : line);
+        await program.run('BEGIN IMMEDIATE; INSERT INTO visits VALUES (1)');
+        const edit = () => service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        await assert.rejects(edit(), BUSY);
+        await program.run('COMMIT; PRAGMA wal_checkpoint(TRUNCATE)');
+        await reader.run('BEGIN; SELECT count(*) FROM visits');
+        await edit();
+        // A program that was already reading goes on with what was there when it began.
+        assert.strictEqual(await reader.run('SELECT * FROM people; COMMIT'), '1|one 2|two 3|three');
+        assert.strictEqual(await program.run('INSERT INTO visits VALUES (2); SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 2 ok');
+    });
+
     test('a change that another program makes in WAL mode right after an edit is not taken for a part of it', async function () {
         if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
             this.skip(); // The program is a script.
@@ -1379,6 +1599,172 @@ suite('Changes by another program', function () {
         await reader.run('COMMIT');
         await service.readOutsideChanges();
         assert.deepStrictEqual((await service.getTableData('visits')).values, [[1]]);
+    });
+
+    const LARGE = 'INSERT INTO pages VALUES (hex(zeroblob(2500000)))'; // five megabytes
+
+    /** SQLite has 30 seconds for each answer, and more for a large file. From now on, these 30 seconds are shorter. */
+    function shortenTime(ms: number): void {
+        Object.assign(globalThis, { setTimeout: (work: () => void, limit: number) => usualSetTimeout(work, limit >= 30000 ? limit - 30000 + ms : limit) });
+    }
+
+    /** A statement that keeps a program busy, for a few minutes at most */
+    const countTo = (last: number) => `WITH RECURSIVE steps(step) AS (SELECT 1 UNION ALL SELECT step + 1 FROM steps WHERE step < ${last}) SELECT count(*) FROM steps;`;
+
+    for (const key of [undefined, 'secret']) {
+        test(`an edit and what the query editor has changed are saved even if writing them takes long, as on a slow drive${key ? ' (encrypted)' : ''}`, async function () {
+            if (key ? !canReplacePages('sqlcipher') : !canAddPages(sqlite3)) {
+                this.skip();
+            }
+            const program = start(key);
+            await program.run(PEOPLE);
+            await service.openDatabase(databasePath, key);
+            await service.executeUserQuery(LARGE);
+            await service.executeUserQuery('INSERT INTO visits VALUES (99)');
+            databaseLock.replacePages = (...pages) => [...replacePages(...pages), countTo(25_000_000)];
+            databaseLock.copyPages = (...pages) => [...copyPages(...pages), countTo(25_000_000)];
+            shortenTime(1000);
+            await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+            assert.strictEqual(await program.run('SELECT * FROM people; SELECT * FROM visits; SELECT count(*) FROM pages; PRAGMA integrity_check'), '1|edited 2|two 3|three 99 41 ok');
+        });
+    }
+
+    test('what the query editor has changed is kept if a save has to be stopped, and SQLite only undoes it before the next one', async function () {
+        if (!canReplacePages(sqlite3)) {
+            this.skip();
+        }
+        const program = start();
+        await program.run(PEOPLE);
+        await service.openDatabase(databasePath);
+        await service.executeUserQuery('INSERT INTO visits VALUES (99)');
+        let isStopped = false;
+        databaseLock.replacePages = (...pages) => {
+            databaseLock.replacePages = replacePages;
+            isStopped = true;
+            // With so little memory, SQLite writes to the file before the end.
+            return ['PRAGMA main.cache_size = 1;', ...replacePages(...pages), countTo(10_000_000_000)];
+        };
+        shortenTime(500);
+        await service.updateCellData('people', person(1), 'name', 'x'.repeat(30000), 'one');
+        assert.ok(isStopped);
+        assert.strictEqual(await program.run('SELECT id, length(name) FROM people; SELECT * FROM visits; PRAGMA integrity_check'), '1|30000 2|3 3|5 99 ok');
+    });
+
+    test('an edit is saved even if SQLite can not replace the pages, and only notices that after it has written some of them', async function () {
+        if (!canReplacePages(sqlite3)) {
+            this.skip();
+        }
+        const program = start();
+        await program.run(PEOPLE);
+        await service.openDatabase(databasePath);
+        await service.executeUserQuery('INSERT INTO visits VALUES (99)');
+        // So it is before version 3.47 if the file needs more pages, and many others have changed. They do not fit into its memory then.
+        databaseLock.replacePages = (...pages) => ['PRAGMA main.cache_size = 1;', ...replacePages(...pages), 'SELECT * FROM something_missing;'];
+        await service.updateCellData('people', person(1), 'name', 'x'.repeat(30000), 'one');
+        assert.strictEqual(await program.run('SELECT id, length(name) FROM people; SELECT * FROM visits; PRAGMA integrity_check'), '1|30000 2|3 3|5 99 ok');
+    });
+
+    test('what the query editor has changed is kept if a save was stopped, and another program undoes it', async function () {
+        if (process.platform === 'win32' || !canAddPages(sqlite3)) {
+            this.skip(); // There is no such command.
+        }
+        const program = start();
+        await program.run(PEOPLE);
+        await service.openDatabase(databasePath);
+        await service.executeUserQuery('INSERT INTO visits VALUES (99)');
+        const edit = () => service.updateCellData('people', person(1), 'name', 'x'.repeat(30000), 'one');
+        databaseLock.replacePages = (...pages) => ['PRAGMA main.cache_size = 1;', ...replacePages(...pages), '.shell kill -9 $PPID'];
+        await assert.rejects(edit(), BUSY);
+        databaseLock.replacePages = replacePages;
+        assert.ok(fs.existsSync(`${databasePath}-journal`));
+        // The file watcher reports the file. It is a mixture of old and new pages now, which must not be shown.
+        await service.readOutsideChanges();
+        assert.deepStrictEqual((await service.getTableData('people')).values, SHOWN);
+        assert.strictEqual(await program.run('SELECT * FROM people; SELECT count(*) FROM visits'), '1|one 2|two 3|three 0');
+        await service.readOutsideChanges();
+        await edit();
+        assert.strictEqual(await program.run('SELECT id, length(name) FROM people; SELECT * FROM visits; PRAGMA integrity_check'), '1|30000 2|3 3|5 99 ok');
+    });
+
+    test('an edit whose save was stopped is not taken for saved because the query editor has set the same value before', async function () {
+        if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
+            this.skip(); // There is no such command.
+        }
+        const program = start();
+        await program.run(PEOPLE);
+        await service.openDatabase(databasePath);
+        await service.executeUserQuery("UPDATE people SET name = 'edited' WHERE id = 1");
+        await service.executeUserQuery('INSERT INTO visits VALUES (99)');
+        databaseLock.replacePages = (...pages) => {
+            databaseLock.replacePages = replacePages;
+            return ['PRAGMA main.cache_size = 1;', ...replacePages(...pages), '.shell kill -9 $PPID'];
+        };
+        // The page still shows the old value. So the user was asked, and has confirmed the edit.
+        await service.updateCellData('people', person(1), 'name', 'edited', 'edited');
+        assert.strictEqual(await program.run('SELECT * FROM people; SELECT * FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 99 ok');
+    });
+
+    for (const [what, fileName] of [['undo a transaction that was stopped', 'test.sqlite-journal'], ['empty a large -wal file', 'test.sqlite-wal']]) {
+        test(`an edit is saved even if SQLite first has to ${what}, and needs long for that`, async function () {
+            if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
+                this.skip(); // The program is a script.
+            }
+            const program = start();
+            await program.run(`${fileName.endsWith('-wal') ? 'PRAGMA journal_mode=wal;' : ''} ${PEOPLE}; ${LARGE}`);
+            await service.openDatabase(databasePath);
+            if (fileName.endsWith('-journal')) {
+                // It keeps every page that is cleared.
+                await program.run('PRAGMA secure_delete=ON; PRAGMA cache_size=1; BEGIN; DELETE FROM pages');
+                await program.kill();
+            }
+            assert.ok(fs.statSync(path.join(folder, fileName)).size > 5_000_000);
+            standInFor('sqlite3', (line: string) => {
+                const seen = globalThis as { isDone?: boolean };
+                if (/wal_checkpoint/.test(line) && !seen.isDone) {
+                    seen.isDone = true;
+                    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+                }
+                return line;
+            });
+            shortenTime(500);
+            await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+            assert.strictEqual(await start().run('SELECT * FROM people; SELECT count(*) FROM pages; PRAGMA integrity_check'), '1|edited 2|two 3|three 41 ok');
+        });
+    }
+
+    test('an edit is saved even if the extension needs longer for the file than the time in which SQLite has to answer', async function () {
+        if (!canReplacePages(sqlite3)) {
+            this.skip();
+        }
+        const program = start();
+        await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}`);
+        await service.openDatabase(databasePath);
+        const save = (service as any).saveChangesToFile.bind(service);
+        (service as any).saveChangesToFile = async (content: Uint8Array) => {
+            await new Promise(resolve => usualSetTimeout(resolve, 2500));
+            await save(content);
+        };
+        shortenTime(1500);
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        assert.strictEqual(await program.run('SELECT * FROM people; PRAGMA integrity_check'), '1|edited 2|two 3|three ok');
+    });
+
+    test('an edit is refused if SQLite never answers, and the next one is saved', async function () {
+        if (process.platform === 'win32') {
+            this.skip(); // The program is a script.
+        }
+        const program = start();
+        await program.run(PEOPLE);
+        await service.openDatabase(databasePath);
+        // On some network drives, a program waits for a lock without end.
+        standInFor('sqlite3', () => '');
+        shortenTime(500);
+        await assert.rejects(service.updateCellData('people', person(1), 'name', 'edited', 'one'), /timed out/);
+        process.env.PATH = PATH;
+        walUtils.getSqlite3CliInfo = getSqlite3CliInfo;
+        Object.assign(globalThis, { setTimeout: usualSetTimeout });
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        assert.strictEqual(await program.run('SELECT * FROM people; PRAGMA integrity_check'), '1|edited 2|two 3|three ok');
     });
 
     test('what the query editor has changed is kept if the disk is full, and saved with the next edit', async function () {
@@ -1433,7 +1819,7 @@ suite('Changes by another program', function () {
             const edit = "UPDATE people SET name = 'edited' WHERE id = 1;";
             for (const isChanged of [false, true]) {
                 const lock = await databaseLock.lockDatabase(program, databasePath, null);
-                const state = await lock.save(isChanged ? [edit, 'COMMIT;', `.shell '${change}'`, 'BEGIN;'] : [edit]);
+                const state = await lock.save(isChanged ? [edit, 'COMMIT;', `.shell '${change}'`, 'BEGIN;'] : [edit], 0);
                 await lock.release();
                 assert.strictEqual(state, isChanged ? undefined : readDatabaseFileState(databasePath));
             }

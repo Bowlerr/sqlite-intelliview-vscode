@@ -4,7 +4,7 @@ import * as path from 'path';
 import { ChildProcess, spawn } from 'child_process';
 import { randomInt } from 'crypto';
 
-const TIMEOUT_MS = 30000;
+export const TIMEOUT_MS = 30000;
 const FOLDER_PREFIX = 'sqlite-intelliview-';
 
 /** What a database file has besides its tables. sqlcipher_export does not copy it. */
@@ -214,8 +214,11 @@ export async function runSql(program: string, databasePath: string, statements: 
 
 /** A running sqlcipher or sqlite3 program that has a database open. */
 export interface SqlProgram {
-    /** Returns what the statements print. If one of them fails, the program has ended when this throws, so nothing uses its files any more. */
-    run(statements: string[]): Promise<string>;
+    /**
+     * Returns what the statements print. If one of them fails, the program has ended when this throws, so nothing uses its files any more.
+     * @param maxMs How long the program may take for them before it is stopped
+     */
+    run(statements: string[], maxMs?: number): Promise<string>;
     /** Returns when the program has ended. */
     end(): Promise<void>;
 }
@@ -237,10 +240,17 @@ export function startSql(program: string, databasePath: string, options: string[
     let onOutput: () => void = () => undefined;
 
     runningPrograms.add(running);
-    const timeout = setTimeout(() => {
-        failure = new ProgramEndedError(`${name} command timed out after ${TIMEOUT_MS / 1000} seconds`);
-        running.kill();
-    }, TIMEOUT_MS);
+    let timeout: NodeJS.Timeout | undefined;
+    /** Only the time in which the program is at work counts. In between, it can have to wait while the extension reads or writes a large file. */
+    const limitTime = (maxMs: number | undefined) => {
+        clearTimeout(timeout);
+        if (maxMs !== undefined && runningPrograms.has(running)) {
+            timeout = setTimeout(() => {
+                failure = new ProgramEndedError(`${name} command timed out after ${Math.round(maxMs / 1000)} seconds`);
+                running.kill();
+            }, maxMs);
+        }
+    };
 
     const ended = new Promise<void>((resolve, reject) => {
         const end = () => {
@@ -285,11 +295,14 @@ export function startSql(program: string, databasePath: string, options: string[
     send(['.bail on', '.echo off', '.headers off', '.mode list', '.output stdout']);
 
     return {
-        run: statements => new Promise((resolve, reject) => {
+        run: (statements, maxMs = TIMEOUT_MS) => new Promise((resolve, reject) => {
+            limitTime(maxMs);
             stdout = '';
             onOutput = () => {
                 const end = stdout.search(/^end of output$/m);
                 if (end >= 0) {
+                    onOutput = () => undefined;
+                    limitTime(undefined);
                     resolve(stdout.slice(0, end));
                 }
             };
@@ -297,6 +310,7 @@ export function startSql(program: string, databasePath: string, options: string[
             send([...statements, `SELECT 'end of output';`]);
         }),
         end() {
+            limitTime(TIMEOUT_MS);
             running.stdin.end('.quit\n');
             return ended;
         }

@@ -3,7 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { randomUUID } from 'crypto';
 import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readFileStateOf } from './databaseFileState';
-import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages, throwIfReplaced, throwIfWriteProtected } from './databaseLock';
+import { asFileChangedError, canDoWithoutLock, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, findLockSupport, hasWalIndex, lockDatabase, LockSupport, replacePages, throwIfReplaced, throwIfWriteProtected } from './databaseLock';
 import { plainText } from './plainText';
 import { DamagedFileError, replaceFile } from './replaceFile';
 import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing, ProgramEndedError } from './sqlcipher';
@@ -228,12 +228,16 @@ export async function forgetHistory(databasePath: string): Promise<void> {
     histories.delete(databasePath);
 }
 
+const OPEN_ELSEWHERE = 'Another program may have this database open, perhaps on another computer, or was stopped and has left its -shm file. Close that program, or delete that file, and try again.';
+
 /** What a connection knows about the file that it is going to change. */
 interface KnownFile {
     /** Whether it holds what the connection has read or written last. */
     isUnchanged(): boolean;
     /** What that is, once it has been read again for a save */
     content?: Buffer;
+    /** How many bytes it is going to have, or a few more if it is encrypted */
+    newSize: number;
 }
 
 export class DatabaseService {
@@ -246,7 +250,9 @@ export class DatabaseService {
     private lastFileState: string | undefined;
     /** Keeps other programs out during an edit, unless the database is encrypted or there is no sqlite3 program. */
     private lock: DatabaseLock | undefined;
-    private canLock = true;
+    private lockSupport: LockSupport = 'full';
+    /** Whether SQLite has locked the file before, so that its drive must be able to do that. */
+    private hasLocked = false;
     /** What the file held before a save that has failed */
     private contentBeforeSave: Buffer | undefined;
     /** When the file was last read. What the page got before that can have been changed by another program. */
@@ -479,22 +485,37 @@ export class DatabaseService {
                 this.lock = undefined;
             }
         });
-        const queued = this.enqueueEdit(() => editUnlessInUse().catch(async error => {
-            const sqlite3 = canMeanNoLocks(error) && this.canLock && !this.currentEncryptionKey && await getSqlite3CliInfo();
-            if (sqlite3 === null && error instanceof FileChangedError) {
-                // Only SQLite can tell whether these files belong to a program that is still at work, and put them in order if not.
-                throw new Error('Another program is using this file, or was stopped and has left its -wal or -journal file. Close that program, or install sqlite3, and try again.');
+        const findProgram = async () => this.currentEncryptionKey ? 'sqlcipher' : (await getSqlite3CliInfo())?.command ?? null;
+        const queued = this.enqueueEdit(async () => {
+            if (this.lockSupport !== 'full') {
+                // A network drive can also have been gone for a moment only.
+                this.lockSupport = await this.findLockSupport(await findProgram());
             }
-            if (!sqlite3 || !this.currentDatabasePath || await canLockFilesBeside(sqlite3.command, this.currentDatabasePath)) {
-                throw error;
-            }
-            this.canLock = false;
-            return editUnlessInUse();
-        }));
+            return editUnlessInUse().catch(async error => {
+                const program = canMeanNoLocks(error) && this.lockSupport === 'full' && await findProgram();
+                if (program === null && error instanceof FileChangedError) {
+                    // Only SQLite can tell whether these files belong to a program that is still at work, and put them in order if not.
+                    throw new Error('Another program is using this file, or was stopped and has left its -wal or -journal file. Close that program, or install sqlite3, and try again.');
+                }
+                const lockSupport = await this.findLockSupport(program || null);
+                if (lockSupport === 'full') {
+                    throw error;
+                }
+                this.lockSupport = lockSupport;
+                return editUnlessInUse();
+            });
+        });
         if (this.currentDatabasePath) {
             announceEdit(this.currentDatabasePath, queued);
         }
         return queued;
+    }
+
+    /** Without a program, nobody can tell. */
+    private async findLockSupport(program: string | null): Promise<LockSupport> {
+        const found = program && this.currentDatabasePath ? await findLockSupport(program, this.currentDatabasePath) : 'full';
+        // The drive could do it before, so it is only gone for the moment. The file must not be overwritten without a lock then.
+        return found === 'none' && this.hasLocked ? 'full' : found;
     }
 
     /** Read the file again if another program has changed it. Edits that were asked for before come first. */
@@ -522,18 +543,33 @@ export class DatabaseService {
         }
     }
 
-    /** Returns nothing if there is no sqlite3 program that can do this. An encrypted database can't be used without its program anyway. */
+    /**
+     * Returns nothing if the drive can't lock files, or if there is no sqlite3 program that can do this.
+     * An encrypted database can't be used without its program anyway.
+     */
     private async lockFile(databasePath: string, encryptionKey: string | null, forOverwriting = false): Promise<DatabaseLock | undefined> {
-        if (encryptionKey) {
-            return lockDatabase('sqlcipher', databasePath, encryptionKey, forOverwriting);
+        if (this.lockSupport === 'none') {
+            return undefined;
         }
-        const sqlite3 = this.canLock && await getSqlite3CliInfo();
-        return sqlite3 ? lockDatabase(sqlite3.command, databasePath, null, forOverwriting).catch(error => {
-            // On some drives, programs can't share memory. In WAL mode they need it, unless one has the file for itself.
-            if (/disk I\/O error/.test(String(error)) && !forOverwriting) {
-                return lockDatabase(sqlite3.command, databasePath, null, true).catch(() => { throw error; });
+        const lock = async (program: string, isExclusive: boolean) => {
+            const result = await lockDatabase(program, databasePath, encryptionKey, isExclusive);
+            this.hasLocked = true;
+            return result;
+        };
+        if (encryptionKey) {
+            return lock('sqlcipher', forOverwriting);
+        }
+        const sqlite3 = await getSqlite3CliInfo();
+        return sqlite3 ? lock(sqlite3.command, forOverwriting).catch(async error => {
+            if (!/disk I\/O error/.test(String(error)) || forOverwriting) {
+                throw error;
             }
-            throw error;
+            // On some drives, programs can't share memory. In WAL mode they need it, unless one has the file for itself. But a program that
+            // has it open on the other side of the drive, such as the host of a virtual machine, may not see that, and would lose what it saves next.
+            if (await hasWalIndex(sqlite3.command, databasePath).catch(() => true)) {
+                throw new Error(`${error.message.trim()}. ${OPEN_ELSEWHERE}`);
+            }
+            return lock(sqlite3.command, true).catch(() => { throw error; });
         }).catch(error => {
             if (!canDoWithoutLock(error)) {
                 throw error;
@@ -762,6 +798,7 @@ export class DatabaseService {
             this.currentDatabasePath = databasePath;
             this.currentEncryptionKey = encryptionKey || null;
             this.encryptedFileSettings = encryptedFileSettings;
+            this.hasLocked = false;
             this.contentBeforeSave = undefined;
             this.revision = ++revisions;
             this.history = histories.get(databasePath) ?? [];
@@ -1807,7 +1844,8 @@ export class DatabaseService {
             const knownState = this.lastFileState;
             const file: KnownFile = {
                 // If SQLite has begun to write and has undone that, only the time of the file is new.
-                isUnchanged: () => isUnchangedSince(knownState, targetPath) || (!!file.content && !!readFileStateOf(targetPath, file.content))
+                isUnchanged: () => isUnchangedSince(knownState, targetPath) || (!!file.content && !!readFileStateOf(targetPath, file.content)),
+                newSize: buffer.length
             };
             const save = this.currentEncryptionKey
                 ? this.reEncryptDatabase(buffer, this.currentEncryptionKey, targetPath, file, this.lock)
@@ -1839,7 +1877,9 @@ export class DatabaseService {
      * @param content The whole file for the other way
      */
     private async writeDatabase(databasePath: string, encryptionKey: string | null, file: KnownFile, lock: DatabaseLock | undefined, pages: (previousContent?: Buffer) => string[], content: () => Buffer): Promise<string | undefined> {
-        if (lock) {
+        // SQLite could not save there. But this lock still keeps out other programs that want to write.
+        const isEnough = !!lock && this.lockSupport === 'against writers' && !lock.isInWalMode;
+        if (lock && !isEnough) {
             try {
                 const previousContent = encryptionKey ? undefined : fs.readFileSync(databasePath);
                 // Not earlier: a lock can be lost, for example with the connection to a network drive. What another program writes until the
@@ -1848,7 +1888,7 @@ export class DatabaseService {
                     throw new FileChangedError();
                 }
                 file.content = previousContent;
-                const savedState = await lock.save(pages(previousContent));
+                const savedState = await lock.save(pages(previousContent), file.newSize);
                 // After a switch to WAL mode, SQLite can't tell whether the file has changed since. Without this, it would be read again before the
                 // next edit, and what the query editor has changed until then would be lost. An encrypted file never has the bytes of the new one.
                 return savedState ?? (encryptionKey ? undefined : readFileStateOf(databasePath, content()));
@@ -1866,15 +1906,21 @@ export class DatabaseService {
             }
         }
 
-        const lockForOverwriting = await this.lockFile(databasePath, encryptionKey, true);
+        // In WAL mode there is a -shm file as long as a program has the database open.
+        const isOpenInWalMode = () => fs.existsSync(getWalFilePaths(databasePath).shmPath);
+        if (!lock && isOpenInWalMode()) {
+            // SQLite could not lock the file as usual. On some network drives, it can only take a database in WAL mode for itself alone,
+            // and a program that has it open on the other side does not see that. It would lose what it saves next.
+            throw new FileChangedError(false, OPEN_ELSEWHERE);
+        }
+        const lockForOverwriting = isEnough ? lock : await this.lockFile(databasePath, encryptionKey, true);
         try {
             const newContent = content();
             const { ino } = fs.statSync(databasePath);
+            await lockForOverwriting?.confirm();
             replaceFile(newContent, databasePath, previousContent => {
-                // In WAL mode there is a -shm file as long as a program has the database open.
-                const isInUse = !lockForOverwriting &&
-                    (hasOpenTransaction(databasePath) || fs.existsSync(getWalFilePaths(databasePath).shmPath));
-                if (isInUse || !file.isUnchanged()) {
+                // The comparison comes first. It can take a while, because it may have to read the whole file.
+                if (!file.isUnchanged() || (!lockForOverwriting && (hasOpenTransaction(databasePath) || isOpenInWalMode()))) {
                     throw new FileChangedError();
                 }
                 file.content = previousContent;

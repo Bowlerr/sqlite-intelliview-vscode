@@ -97,22 +97,25 @@ function describeFile(filePath: string, trustsTimes = false): string | undefined
     try {
         const now = BigInt(Date.now()) * 1_000_000n;
         file = fs.openSync(filePath, 'r');
-        const { ino, size, mtimeNs, ctimeNs } = fs.fstatSync(file, { bigint: true });
+        const before = fs.fstatSync(file, { bigint: true });
         // Some disks keep times in steps of up to two seconds. SQLite counts the changes of an ordinary
         // database in its header, but not in WAL mode, and the header of an encrypted database can't be read.
         const header = Buffer.alloc(100);
         fs.readSync(file, header, 0, header.length, 0);
         const countsChanges = header.toString('latin1', 0, 15) === 'SQLite format 3' && header[18] === 1;
         if (countsChanges) {
-            return `${size}:${mtimeNs}:${header.toString('base64')}`;
+            return `${before.size}:${before.mtimeNs}:${header.toString('base64')}`;
         }
-        const version = `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+        const version = getVersion(before);
         const known = trustsTimes ? knownContents.get(filePath) : undefined;
         const hash = known?.version === version ? known.hash : hashContent(file);
         knownContents.delete(filePath);
+        // That can take a while. If another program has changed a part meanwhile that was read already, only the times tell.
+        const after = fs.fstatSync(file, { bigint: true });
+        const { size, mtimeNs, ctimeNs } = after;
         // Another change within the same step of the clock would leave the times as they are.
         const step = [mtimeNs, ctimeNs].some(time => time % 1_000_000_000n !== 0n) ? 100_000_000n : 3_000_000_000n;
-        if (now - mtimeNs > step && now - ctimeNs > step) {
+        if (getVersion(after) === version && now - mtimeNs > step && now - ctimeNs > step) {
             knownContents.set(filePath, { version, hash });
         }
         return `${size}:${mtimeNs}:${hash}`;
@@ -123,6 +126,10 @@ function describeFile(filePath: string, trustsTimes = false): string | undefined
             fs.closeSync(file);
         }
     }
+}
+
+function getVersion({ ino, size, mtimeNs, ctimeNs }: fs.BigIntStats): string {
+    return `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
 }
 
 function hashContent(file: number): string {

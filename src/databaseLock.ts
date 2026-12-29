@@ -2,14 +2,17 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { readDatabaseFileState } from './databaseFileState';
-import { quoteText, runSql, startSql } from './sqlcipher';
-import { followLink } from './walUtils';
+import { quoteText, runSql, startSql, TIMEOUT_MS } from './sqlcipher';
+import { followLink, getWalFilePaths } from './walUtils';
+
+/** A drive is not expected to be slower than half a megabyte in a second, and SQLite moves most bytes twice. */
+const BYTES_PER_MS = 250;
 
 /** Another program has changed the file or is about to, so what is in memory must not be written to it. */
 export class FileChangedError extends Error {
     /** @param mayBeSaved Whether the file can have what was to be written all the same */
-    constructor(readonly mayBeSaved = false) {
-        super('Another program is using this file at the moment. Try again, or close that program first.');
+    constructor(readonly mayBeSaved = false, message = 'Another program is using this file at the moment. Try again, or close that program first.') {
+        super(message);
     }
 }
 
@@ -57,28 +60,56 @@ export function canMeanNoLocks(error: unknown): boolean {
     return error instanceof FileChangedError || /disk I\/O error/.test(String(error));
 }
 
-/** Whether files on the drive of a database can be locked. */
-export async function canLockFilesBeside(program: string, databasePath: string): Promise<boolean> {
-    const probe = `${followLink(databasePath)}-lock-${randomUUID()}`;
-    try {
-        // Without a journal in a file, this only locks and writes nothing. A full or broken disk must not look like missing locks.
-        await runSql(program, probe, ['PRAGMA journal_mode = MEMORY;', 'BEGIN IMMEDIATE;']);
-        return true;
-    } catch (error) {
-        return !canMeanNoLocks(asFileChangedError(error));
-    } finally {
-        fs.rmSync(probe, { force: true });
+/**
+ * What SQLite can do with a file on a drive: lock it, only keep other programs from writing to it, or nothing. The second is so if Linux
+ * has mounted the drive of a Samba server: a program's own lock for reading is in the way of the last one that it needs to write.
+ */
+export type LockSupport = 'full' | 'against writers' | 'none';
+
+/** Tries that with files beside a database. */
+export async function findLockSupport(program: string, databasePath: string): Promise<LockSupport> {
+    const canBegin = async (transaction: 'IMMEDIATE' | 'EXCLUSIVE') => {
+        const probe = `${followLink(databasePath)}-lock-${randomUUID()}`;
+        try {
+            // Without a journal in a file, this only locks and writes nothing. A full or broken disk must not look like missing locks.
+            await runSql(program, probe, ['PRAGMA journal_mode = MEMORY;', `BEGIN ${transaction};`]);
+            return true;
+        } catch (error) {
+            return !canMeanNoLocks(asFileChangedError(error));
+        } finally {
+            fs.rmSync(probe, { force: true });
+        }
+    };
+    if (!await canBegin('IMMEDIATE')) {
+        return 'none';
     }
+    return await canBegin('EXCLUSIVE') ? 'full' : 'against writers';
+}
+
+/**
+ * Whether there is an index of the -wal file: a program shares it with others, or was stopped and has left it behind. Its beginning
+ * is still there after SQLite could not share memory. Another program has to look: a process loses all its locks on a file as soon as it
+ * closes that file once, and other extensions run in this one.
+ */
+export async function hasWalIndex(program: string, databasePath: string): Promise<boolean> {
+    const { shmPath } = getWalFilePaths(databasePath);
+    return fs.existsSync(shmPath) && /^index [0-9A-F]*[1-9A-F]/m.test(
+        await runSql(program, ':memory:', [`SELECT 'index ' || hex(substr(readfile(${quoteText(shmPath)}), 1, 28));`]));
 }
 
 /** A database that no other program can change until it is saved or released. */
 export interface DatabaseLock {
+    /** Then saving does not need the last lock on the file, the one that some drives refuse. */
+    readonly isInWalMode: boolean;
     /**
      * Runs the statements that replacePages or copyPages has returned. If this fails, nothing has changed, unless the
      * program ended before it could say that the database is saved, or another program has replaced the file meanwhile.
      * Returns the state of the file, unless another program can have changed it again already.
+     * @param newSize How many bytes the file is going to have, more or less
      */
-    save(pages: string[]): Promise<string | undefined>;
+    save(pages: string[], newSize: number): Promise<string | undefined>;
+    /** Throws if the database is not locked any more, because the program has ended. */
+    confirm(): Promise<void>;
     /** Undoes what has not been saved. This can be called more than once. */
     release(): Promise<void>;
 }
@@ -96,19 +127,25 @@ export async function lockDatabase(program: string, databasePath: string, key: s
         throw new Error(`Database file not found: ${databasePath}`);
     }
     const sql = startSql(program, databasePath);
-    const run = (statements: string[]) => sql.run(statements).catch(error => {
-        throw asFileChangedError(error);
-    });
+    /**
+     * A program that never answers must not block a database for good. But on a slow drive, saving a large file can take minutes, as well as
+     * undoing a save that was stopped or emptying a large -wal file, and if the program was stopped then, the next try would take as long.
+     * @param bytes How much there is to do
+     */
+    const run = (statements: string[], bytes = sizeOf(`${followLink(databasePath)}-journal`) + sizeOf(getWalFilePaths(databasePath).walPath)) =>
+        sql.run(statements, TIMEOUT_MS + bytes / BYTES_PER_MS).catch(error => {
+            throw asFileChangedError(error);
+        });
     // This extension only reads and writes the main file. A program that uses a -wal file prefers what it has
     // read from there until that file is emptied: so before a change, and after it for what was read in between.
     const emptyWal = 'PRAGMA main.wal_checkpoint(TRUNCATE);';
-    /** Returns a number that changes when another program changes the database. */
+    /** The version changes when another program changes the database. */
     const lock = async (preparation: string[] = []) => {
-        const output = await run([...preparation, emptyWal, forOverwriting ? 'BEGIN EXCLUSIVE;' : 'BEGIN IMMEDIATE;', 'PRAGMA main.data_version;']);
+        const output = await run([...preparation, emptyWal, forOverwriting ? 'BEGIN EXCLUSIVE;' : 'BEGIN IMMEDIATE;', 'PRAGMA main.journal_mode;', 'PRAGMA main.data_version;']);
         // With the user's own ~/.sqliterc, there can be other lines too, such as the time that a statement took.
-        return output.match(/^\d+$/gm)?.pop();
+        return { version: output.match(/^\d+$/gm)?.pop(), isInWalMode: /^wal$/m.test(output) };
     };
-    const version = await lock([
+    const { version, isInWalMode } = await lock([
         ...(key ? [`PRAGMA key = ${quoteText(key)};`] : []),
         '.timeout 200',
         ...(forOverwriting ? ['PRAGMA locking_mode = EXCLUSIVE;'] : [])
@@ -116,21 +153,34 @@ export async function lockDatabase(program: string, databasePath: string, key: s
     let released: Promise<void> | undefined;
 
     return {
-        async save(pages) {
+        isInWalMode,
+        async save(pages, newSize) {
             throwIfReplaced(databasePath, ino);
-            await run([...pages, 'COMMIT;']);
+            // SQLite only gets the pages that have changed. SQLCipher has to read all of them, and can have to write them too.
+            await run([...pages, 'COMMIT;'], key ? 2 * newSize : pages.reduce((sum, { length }) => sum + length, 0));
             // The locked file is saved, whatever happens now. Without a lock, the state could belong to the next change.
             const state = await lock().then(
-                newVersion => newVersion && newVersion === version ? readDatabaseFileState(databasePath) : undefined,
+                now => now.version && now.version === version ? readDatabaseFileState(databasePath) : undefined,
                 () => undefined
             );
             throwIfReplaced(databasePath, ino, true);
             return state;
         },
+        async confirm() {
+            await run(['SELECT 1;']).catch(() => { throw new FileChangedError(); });
+        },
         release() {
             return released ??= run(['ROLLBACK;', emptyWal]).then(() => sql.end()).catch(() => undefined);
         }
     };
+}
+
+function sizeOf(file: string): number {
+    try {
+        return fs.statSync(file).size;
+    } catch {
+        return 0;
+    }
 }
 
 // Where the first page of a database says these things
