@@ -76,7 +76,7 @@ export interface DatabaseLock {
     /**
      * Runs the statements that replacePages or copyPages has returned. If this fails, nothing has changed, unless the
      * program ended before it could say that the database is saved, or another program has replaced the file meanwhile.
-     * Returns the state of the file, unless another program has changed it again already.
+     * Returns the state of the file, unless another program can have changed it again already.
      */
     save(pages: string[]): Promise<string | undefined>;
     /** Undoes what has not been saved. This can be called more than once. */
@@ -133,15 +133,37 @@ export async function lockDatabase(program: string, databasePath: string, key: s
     };
 }
 
-/** The statements that turn one content of a database into another. */
+// Where the first page of a database says these things
+const JOURNAL_MODE = 18;
+const FREE_PAGES = 36;
+const SCHEMA_VERSION = 40;
+const WAL = 2;
+
+/**
+ * The statements that turn one content of a database into another. The query editor can have changed anything in it, and SQLite does not
+ * notice that: until the pages are saved, it goes on with what it has read from the old ones.
+ */
 export function replacePages(current: Buffer, next: Buffer): string[] {
+    if (current[JOURNAL_MODE] === WAL && next[JOURNAL_MODE] !== WAL) {
+        // Programs that have the database open would go on writing to the -wal file, and whoever opens it later would not look there.
+        // So SQLite only does this while nobody else has it open. Overwriting the file needs the same.
+        throw new Error('Another program could still use the -wal file');
+    }
     const pageSize = next.readUInt16BE(16) === 1 ? 65536 : next.readUInt16BE(16);
     // A file can be longer than the database in it. UPDATE does not find the pages behind that, and says nothing about it.
     const currentPages = Math.min(current.readUInt32BE(28), current.length / pageSize);
     const statements = ['.dbconfig defensive off'];
+    if (next.readUInt32BE(FREE_PAGES) > 0) {
+        // With full auto_vacuum, SQLite would remove them when it saves. It would count from the old end of the file, and cut off too much.
+        statements.push('PRAGMA main.auto_vacuum = INCREMENTAL;');
+    }
     for (let start = 0; start < next.length; start += pageSize) {
         const number = start / pageSize + 1;
-        const page = next.subarray(start, start + pageSize);
+        let page = next.subarray(start, start + pageSize);
+        if (number === 1) {
+            page = Buffer.from(page);
+            page.writeInt32BE(current.readInt32BE(SCHEMA_VERSION), SCHEMA_VERSION);
+        }
         if (number > currentPages) {
             // Before version 3.47, SQLite can't do this.
             statements.push(`INSERT INTO sqlite_dbpage(pgno, data) VALUES (${number}, x'${page.toString('hex')}');`);
@@ -150,8 +172,12 @@ export function replacePages(current: Buffer, next: Buffer): string[] {
         }
     }
     if (next.length < current.length) {
-        // This removes the page and all that follow.
+        // This removes the page and all that follow. It needs version 3.47 too.
         statements.push(`INSERT INTO sqlite_dbpage(pgno, data) VALUES (${next.length / pageSize + 1}, NULL);`);
+    }
+    if (next.readInt32BE(SCHEMA_VERSION) !== current.readInt32BE(SCHEMA_VERSION)) {
+        // Not earlier: SQLite then reads the list of tables again before the next statement, which can fail while some pages are still old.
+        statements.push(`PRAGMA main.schema_version = ${next.readInt32BE(SCHEMA_VERSION)};`);
     }
     return statements;
 }

@@ -8,6 +8,12 @@ export function canReplacePages(program: string): boolean {
     return spawnSync(program, [':memory:', 'SELECT iif(1, count(*), 0) FROM sqlite_dbpage']).status === 0;
 }
 
+/** Before version 3.47, SQLite can only change pages, not add or remove any. */
+export function canAddPages(program: string): boolean {
+    const [major, minor] = String(spawnSync(program, ['-version']).stdout).split('.').map(Number);
+    return canReplacePages(program) && major * 1000 + minor >= 3047;
+}
+
 export async function waitUntil(condition: () => boolean, description: string): Promise<void> {
     for (const end = Date.now() + 50000; !condition();) {
         assert.ok(Date.now() < end, `Waited in vain until ${description}`);

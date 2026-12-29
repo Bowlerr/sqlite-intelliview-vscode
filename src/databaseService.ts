@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { randomUUID } from 'crypto';
-import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readSavedFileState } from './databaseFileState';
+import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readFileStateOf } from './databaseFileState';
 import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages, throwIfReplaced, throwIfWriteProtected } from './databaseLock';
 import { replaceFile } from './replaceFile';
 import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing, ProgramEndedError } from './sqlcipher';
@@ -1802,7 +1802,10 @@ export class DatabaseService {
                 if (!isUnchanged()) {
                     throw new FileChangedError();
                 }
-                return await lock.save(pages());
+                const savedState = await lock.save(pages());
+                // After a switch to WAL mode, SQLite can't tell whether the file has changed since. Without this, it would be read again before the
+                // next edit, and what the query editor has changed until then would be lost. An encrypted file never has the bytes of the new one.
+                return savedState ?? (encryptionKey ? undefined : readFileStateOf(databasePath, content()));
             } catch (error) {
                 if (!canOverwriteInstead(error)) {
                     throw error;
@@ -1829,7 +1832,7 @@ export class DatabaseService {
                     throw new FileChangedError();
                 }
             });
-            const savedState = readSavedFileState(databasePath, newContent);
+            const savedState = readFileStateOf(databasePath, newContent);
             throwIfReplaced(databasePath, ino, true);
             return savedState;
         } finally {

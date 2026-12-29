@@ -38,15 +38,15 @@ export function hasPendingChanges(databasePath: string): boolean {
     return isPartlyChanged(databasePath) || describeWal(databasePath) !== undefined;
 }
 
-/** The state of a database file after saving, or undefined if another program has changed it again already. */
-export function readSavedFileState(databasePath: string, saved: Buffer): string | undefined {
+/** The state of a database file that should have this content, or undefined if another program has changed it, is about to, or has something in the -wal file. */
+export function readFileStateOf(databasePath: string, expected: Buffer): string | undefined {
     const fileState = readDatabaseFileState(databasePath);
     try {
         const content = fs.readFileSync(databasePath);
         // SQLite counts every change there, and notes its own version.
-        saved.copy(content, 24, 24, 28);
-        saved.copy(content, 92, 92, 100);
-        return content.equals(saved) ? fileState : undefined;
+        expected.copy(content, 24, 24, 28);
+        expected.copy(content, 92, 92, 100);
+        return content.equals(expected) && fileState === describeMainFile(fileState) && !isPartlyChanged(databasePath) ? fileState : undefined;
     } catch {
         return undefined;
     }

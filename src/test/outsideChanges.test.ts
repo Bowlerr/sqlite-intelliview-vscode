@@ -6,11 +6,11 @@ import * as vscode from 'vscode';
 import { ChildProcessWithoutNullStreams, spawn, spawnSync } from 'child_process';
 import { DatabaseEditorProvider } from '../databaseEditorProvider';
 import type { lockDatabase } from '../databaseLock';
-import { readDatabaseFileState } from '../databaseFileState';
+import { hasChangedSince, readDatabaseFileState } from '../databaseFileState';
 import { DatabaseService, EditableTableData, OutdatedCellError, OutdatedRowError, RowIdentity, RowValues } from '../databaseService';
 import { finishSqlCipherWork, startSqlCipherWork } from '../sqlcipher';
 import type { Sqlite3CliInfo } from '../walUtils';
-import { canReplacePages } from './sqlcipherProgram';
+import { canAddPages, canReplacePages } from './sqlcipherProgram';
 
 // Replacing a function here replaces it for the extension too.
 const walUtils = require('../walUtils') as { getSqlite3CliInfo: () => Promise<Sqlite3CliInfo | null> };
@@ -21,6 +21,7 @@ const { decryptDatabase } = sqlcipher;
 const { replacePages, copyPages } = databaseLock;
 const originalFs = require('fs') as typeof fs;
 const { fstatSync, fsyncSync, readFileSync } = originalFs;
+const { PATH = '' } = process.env;
 
 // With the pages in between, the last table gets another place in the file when SQLCipher writes it anew.
 const PEOPLE = `CREATE TABLE people(id INTEGER PRIMARY KEY, name); INSERT INTO people VALUES (1,'one'),(2,'two'),(3,'three');
@@ -45,7 +46,8 @@ class Program {
     private runs = 0;
 
     constructor(command: string, databasePath: string, private readonly key?: string) {
-        this.process = spawn(command, [databasePath]);
+        // With the usual PATH, so that this is never a stand-in (see standInFor).
+        this.process = spawn(command, [databasePath], { env: { ...process.env, PATH } });
         this.closed = new Promise(resolve => this.process.on('close', resolve));
         this.process.stdout.on('data', data => { this.output += data; });
         this.process.stderr.on('data', data => { this.output += data; });
@@ -102,6 +104,7 @@ suite('Changes by another program', function () {
     });
 
     teardown(async () => {
+        process.env.PATH = PATH;
         Object.assign(walUtils, { getSqlite3CliInfo });
         Object.assign(databaseLock, { replacePages, copyPages });
         Object.assign(sqlcipher, { decryptDatabase });
@@ -165,7 +168,13 @@ suite('Changes by another program', function () {
                 assert.strictEqual(await start(key).run('PRAGMA journal_mode'), journal);
             });
 
-            test('the file grows and shrinks with its content while the program has it open', async () => {
+            /** An encrypted database gets more pages in another way, which every version can do. */
+            const canGrow = () => !!key || journal !== 'wal' || canAddPages(sqlite3);
+
+            test('the file grows and shrinks with its content while the program has it open', async function () {
+                if (!canGrow()) {
+                    this.skip();
+                }
                 const long = 'x'.repeat(300000);
                 const { revision } = service;
                 await service.updateCellData('people', person(1), 'name', long, 'one');
@@ -176,7 +185,10 @@ suite('Changes by another program', function () {
                 assert.strictEqual(await read(), '1|short 2|two 3|three 2 ok');
             });
 
-            test('the file can be longer than the database in it', async () => {
+            test('the file can be longer than the database in it', async function () {
+                if (!canGrow()) {
+                    this.skip();
+                }
                 // Some programs make it larger in big steps.
                 await program.run('PRAGMA wal_checkpoint(TRUNCATE)');
                 await program.close();
@@ -229,7 +241,10 @@ suite('Changes by another program', function () {
                 assert.strictEqual(await read(), '1|edited 2|two 3|three 1 ok');
             });
 
-            test('a table can have any name', async () => {
+            test('a table can have any name', async function () {
+                if (!canGrow()) {
+                    this.skip();
+                }
                 await program.run('CREATE TABLE new_pages(id); CREATE TABLE new(id); INSERT INTO new_pages VALUES (1)');
                 await service.updateCellData('people', person(1), 'name', 'x'.repeat(300000), 'one');
                 assert.strictEqual(await program.run('SELECT sum(length(name)) FROM people; SELECT * FROM new_pages; PRAGMA integrity_check'), '300008 1 ok');
@@ -993,6 +1008,58 @@ suite('Changes by another program', function () {
         });
     }
 
+    test('an edit cuts nothing off after the query editor has switched auto_vacuum from full to incremental', async () => {
+        await start().run(`PRAGMA auto_vacuum=FULL; ${PEOPLE}; INSERT INTO people VALUES (4, hex(zeroblob(50000)))`);
+        await service.openDatabase(databasePath);
+        await service.executeUserQuery('PRAGMA auto_vacuum=INCREMENTAL');
+        await service.executeUserQuery('INSERT INTO people VALUES (5, hex(zeroblob(90000)))');
+        await service.executeUserQuery('DELETE FROM people WHERE id = 4');
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        assert.strictEqual(await start().run('SELECT id, length(name) FROM people; PRAGMA integrity_check'), '1|6 2|3 3|5 5|180000 ok');
+    });
+
+    for (const autoVacuum of [0, 1]) {
+        test(`an edit is also saved after a table was dropped in the query editor while another program has the file open (auto_vacuum=${autoVacuum})`, async function () {
+            if (!canAddPages(sqlite3)) {
+                this.skip();
+            }
+            const program = start();
+            await program.run(`PRAGMA auto_vacuum=${autoVacuum}; PRAGMA journal_mode=wal; ${PEOPLE}`);
+            await service.openDatabase(databasePath);
+            await service.executeUserQuery('DROP TABLE pages');
+            await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+            assert.strictEqual(await program.run('SELECT * FROM people; SELECT name FROM sqlite_master; INSERT INTO visits VALUES (1); PRAGMA integrity_check'),
+                '1|edited 2|two 3|three people visits ok');
+        });
+    }
+
+    for (const isOpen of [false, true]) {
+        test(`the query editor can end WAL mode, ${isOpen ? 'but not while another program has the file open' : 'if no other program has the file open'}`, async () => {
+            const program = start();
+            await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}`);
+            if (!isOpen) {
+                await program.close();
+            }
+            await service.openDatabase(databasePath);
+            await service.executeUserQuery('PRAGMA journal_mode=DELETE');
+            const edit = service.updateCellData('people', person(1), 'name', 'edited', 'one');
+            await (isOpen ? assert.rejects(edit, BUSY) : edit);
+            // Otherwise, programs that are started now don't look into the -wal file, and can't write.
+            assert.strictEqual(await start().run('INSERT INTO visits VALUES (1); PRAGMA journal_mode; SELECT * FROM people; PRAGMA integrity_check'),
+                isOpen ? 'wal 1|one 2|two 3|three ok' : 'delete 1|edited 2|two 3|three ok');
+        });
+    }
+
+    test('what the query editor changes after it has switched to WAL mode is saved with the next edit', async () => {
+        await start().run(PEOPLE);
+        await service.openDatabase(databasePath);
+        await service.executeUserQuery('PRAGMA journal_mode=WAL');
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        await service.executeUserQuery('INSERT INTO visits VALUES (99)');
+        await service.updateCellData('people', person(2), 'name', 'edited too', 'two');
+        assert.strictEqual(await start().run('PRAGMA journal_mode; SELECT * FROM people; SELECT * FROM visits; PRAGMA integrity_check'), 'wal 1|edited 2|edited too 3|three 99 ok');
+    });
+
     /** Lets edits use the SQLite in sqlcipher, which can also open databases that are not encrypted. */
     function useOldSqlite(test: Mocha.Context): void {
         const [, major, minor] = /^(\d+)\.(\d+)/.exec(String(spawnSync('sqlcipher', ['-version']).stdout)) ?? [];
@@ -1083,6 +1150,28 @@ suite('Changes by another program', function () {
         });
     }
 
+    /**
+     * Puts a script in the place of sqlite3 or sqlcipher that passes each line on as `change` returns it. `change` runs in another process, so
+     * it only knows its parameters. (A shell script would wait for the next line even if the program has ended.)
+     */
+    function standInFor(name: 'sqlite3' | 'sqlcipher', change: (line: string, files: string[]) => string, files: string[] = [], options: string[] = []): void {
+        const bin = path.join(folder, 'bin'), script = path.join(bin, 'stand-in.js');
+        fs.mkdirSync(bin);
+        // With the usual PATH: the script would find itself again otherwise, without end.
+        fs.writeFileSync(script, `
+            const program = require('child_process').spawn(${JSON.stringify(name === 'sqlite3' ? sqlite3 : name)}, [...${JSON.stringify(options)}, ...process.argv.slice(2)],
+                { stdio: ['pipe', 'inherit', 'inherit'], env: { ...process.env, PATH: ${JSON.stringify(PATH)} } });
+            program.stdin.on('error', () => undefined);
+            program.on('close', code => process.exit(code ?? 1));
+            require('readline').createInterface({ input: process.stdin })
+                .on('line', line => program.stdin.write((${change})(line, ${JSON.stringify(files)}) + '\\n'))
+                .on('close', () => program.stdin.end());`);
+        const command = path.join(bin, name);
+        fs.writeFileSync(command, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o755 });
+        process.env.PATH = `${bin}${path.delimiter}${PATH}`;
+        walUtils.getSqlite3CliInfo = async () => ({ command, source: 'system' });
+    }
+
     /** Lets the real sqlite3 run where no file can get larger than that. SQLite calls it an error of the disk. */
     function limitFileSize(blocks: number): void {
         const limited = path.join(folder, 'sqlite3');
@@ -1144,6 +1233,42 @@ suite('Changes by another program', function () {
             await start().run('INSERT INTO visits VALUES (2)');
         });
     }
+
+    test('a change that another program makes in WAL mode right after an edit is not taken for a part of it', async function () {
+        if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
+            this.skip(); // The program is a script.
+        }
+        const program = start(), reader = start();
+        await program.run(`PRAGMA journal_mode=wal; ${PEOPLE}`);
+        await service.openDatabase(databasePath);
+        // Once the edit is in the main file, sqlite3 waits here before it locks the database again to look at its state.
+        const waiting = path.join(folder, 'waiting'), going = path.join(folder, 'going');
+        standInFor('sqlite3', (line, [walFile, waitingFile, goingFile]) => {
+            const { existsSync, statSync, writeFileSync } = require('fs') as typeof fs;
+            const seen = globalThis as { isSaved?: boolean };
+            if (/^BEGIN/.test(line) && seen.isSaved) {
+                while (statSync(walFile).size > 0) { /* The edit is not in the main file yet. */ }
+                writeFileSync(waitingFile, '');
+                while (!existsSync(goingFile)) { /* The test is not ready yet. */ }
+            }
+            seen.isSaved = /^COMMIT/.test(line) || (seen.isSaved && !/^BEGIN/.test(line));
+            return line;
+        }, [`${databasePath}-wal`, waiting, going]);
+        const edit = service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        while (!fs.existsSync(waiting)) {
+            await sleep(5);
+        }
+        // As long as a program is reading, SQLite can't bring a change from the -wal file into the main one.
+        await reader.run('BEGIN; SELECT count(*) FROM visits');
+        await program.run('INSERT INTO visits VALUES (1)');
+        fs.writeFileSync(going, '');
+        await edit;
+        walUtils.getSqlite3CliInfo = getSqlite3CliInfo;
+        assert.strictEqual(hasChangedSince(service.fileState, databasePath), true);
+        await reader.run('COMMIT');
+        await service.readOutsideChanges();
+        assert.deepStrictEqual((await service.getTableData('visits')).values, [[1]]);
+    });
 
     test("the user's own settings for sqlite3 have no effect on an edit", async () => {
         await start().run(PEOPLE);
