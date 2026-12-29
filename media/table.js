@@ -2555,7 +2555,10 @@ function shortenValue(value) {
   return `${typeof value} ${value.length} ${first} ${second}`;
 }
 
-/** Select the rows that were selected in the table that this one replaces, unless they have changed. */
+/**
+ * Select the rows that were selected in the table that this one replaces, unless they have changed, or were edited here
+ * and are now left out by the search: nobody expects those to be deleted with the others.
+ */
 function keepRowSelection(wrapper, replacedWrapper) {
   const selection = getSelectionStore(replacedWrapper);
   const before = getTableSnapshot(replacedWrapper);
@@ -2565,7 +2568,9 @@ function keepRowSelection(wrapper, replacedWrapper) {
   const keyOf = (snapshot, index) => JSON.stringify(snapshot.rowIdentities[index]?.parts ?? snapshot.startIndex + index);
   const selectedRows = new Map(Array.from(selection, index => index - before.startIndex)
     .map(index => [keyOf(before, index), before.pageData[index]]));
+  const visible = new Set(getVisibleRowGlobalIndices(wrapper));
   now.rowIdentities.forEach((_, index) => {
+    if (!visible.has(now.startIndex + index)) return;
     const row = selectedRows.get(keyOf(now, index));
     const other = now.pageData[index];
     if (row && row.length === other?.length && row.every((value, column) => isSameValue(value, other[column]))) {

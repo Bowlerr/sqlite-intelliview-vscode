@@ -2648,6 +2648,24 @@ for (const table of ['first', 'long']) {
   });
 }
 
+for (const table of ['first', 'long']) {
+  test(`a row of ${table === 'long' ? 'a long' : 'a'} table that an edit takes out of the search is no longer selected, so it is not deleted with the others`, async t => {
+    const page = await openDatabase(t);
+    page.openFromSidebar(table);
+    page.openDataTab();
+    await page.drawnTwice();
+    page.search(`${table} `);
+    [1, 2].forEach(row => page.panel.querySelector(`tr[data-row-index="${row - 1}"] .row-select-checkbox`).click());
+    await page.doubleClick(1);
+    page.type('corrected');
+    await page.press('Enter');
+    await sleep(PRESS_OVER);
+    await page.drawnTwice();
+    assert.equal(page.tables[table][1], 'corrected');
+    assert.equal(page.panel.querySelector('.selected-info').textContent, '1 selected');
+  });
+}
+
 test('rows of a view, which have no identity, stay selected when they are read again, except those that changed', async t => {
   const page = await openDatabase(t);
   page.openFromSidebar('first');
