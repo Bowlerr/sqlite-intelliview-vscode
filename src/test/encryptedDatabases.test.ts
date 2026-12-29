@@ -381,7 +381,7 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
 
     test('does not wait until a large file is written when VS Code is closing, and leaves nothing of it', async () => {
         await service.openDatabase(databasePath, KEY);
-        const { writeFile } = fs.promises, { setImmediate } = globalThis;
+        const { writeFile } = fs.promises, { setImmediate, setTimeout } = globalThis;
         let goOn!: () => void;
         const isWriting = new Promise<void>(reached => {
             const pause = new Promise<void>(resolve => { goOn = resolve; });
@@ -396,11 +396,11 @@ suite(`Encrypted databases with ${sqlcipher ?? 'a stand-in for sqlcipher'}`, fun
         const refused = assert.rejects(rename('Zoe'), /ENOENT/);
         try {
             await isWriting;
-            // When the time is up, there may be none left for whatever else is waiting to run.
-            Object.assign(globalThis, { setImmediate: () => undefined });
+            // When the time is up, there may be none left for whatever else is waiting to run. And a timer can come a moment early.
+            Object.assign(globalThis, { setImmediate: () => undefined, setTimeout: (work: () => void, ms: number) => setTimeout(work, ms - 5) });
             await finishSqlCipherWork(50);
         } finally {
-            Object.assign(globalThis, { setImmediate });
+            Object.assign(globalThis, { setImmediate, setTimeout });
             Object.assign(fs.promises, { writeFile });
         }
         assertNothingLeft();

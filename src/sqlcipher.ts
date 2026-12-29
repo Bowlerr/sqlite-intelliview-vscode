@@ -136,15 +136,17 @@ export async function finishSqlCipherWork(maxMs: number = 4000): Promise<void> {
     const end = Date.now() + maxMs;
     while (runningWork.size > 0 && Date.now() < end) {
         let timer: NodeJS.Timeout | undefined;
-        await Promise.race([
-            Promise.allSettled(runningWork),
-            new Promise(resolve => { timer = setTimeout(resolve, end - Date.now()); })
+        const isFinished = await Promise.race([
+            Promise.allSettled(runningWork).then(() => true),
+            new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), end - Date.now()); })
         ]);
         clearTimeout(timer);
-        if (Date.now() < end) {
-            // An edit that was waiting for this work starts its own now.
-            await new Promise(resolve => setImmediate(resolve));
+        // The timer can come a moment early, so the clock alone does not tell that the time is up.
+        if (!isFinished || Date.now() >= end) {
+            break;
         }
+        // An edit that was waiting for this work starts its own now.
+        await new Promise(resolve => setImmediate(resolve));
     }
     isShuttingDown = true;
     runningPrograms.forEach(program => program.kill());

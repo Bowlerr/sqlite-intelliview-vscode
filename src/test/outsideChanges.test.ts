@@ -10,7 +10,7 @@ import { hasChangedSince, readDatabaseFileState } from '../databaseFileState';
 import { DatabaseService, EditableTableData, OutdatedCellError, OutdatedRowError, RowIdentity, RowValues } from '../databaseService';
 import { finishSqlCipherWork, startSqlCipherWork } from '../sqlcipher';
 import type { Sqlite3CliInfo } from '../walUtils';
-import { canAddPages, canReplacePages } from './sqlcipherProgram';
+import { canAddPages, canReplacePages, waitUntil } from './sqlcipherProgram';
 
 // Replacing a function here replaces it for the extension too.
 const walUtils = require('../walUtils') as { getSqlite3CliInfo: () => Promise<Sqlite3CliInfo | null> };
@@ -1571,9 +1571,7 @@ suite('Changes by another program', function () {
         standInFor('sqlite3', (line: string) => /^BEGIN/.test(line) ? 'SELECT * FROM "database is locked (5)";' : line);
         const edit = service.updateCellData('people', person(1), 'name', 'edited', 'one');
         // The extension first tries for two seconds whether it can lock the file.
-        while ((service as any).lockSupport !== 'none') {
-            await sleep(5);
-        }
+        await waitUntil(() => (service as any).lockSupport === 'none', 'the extension had found no locks');
         await sleep(300);
         await program.close();
         await edit;
@@ -1620,9 +1618,7 @@ suite('Changes by another program', function () {
             return line;
         }, [`${databasePath}-wal`, waiting, going]);
         const edit = service.updateCellData('people', person(1), 'name', 'edited', 'one');
-        while (!fs.existsSync(waiting)) {
-            await sleep(5);
-        }
+        await waitUntil(() => fs.existsSync(waiting), 'sqlite3 had saved the edit');
         // As long as a program is reading, SQLite can't bring a change from the -wal file into the main one.
         await reader.run('BEGIN; SELECT count(*) FROM visits');
         await program.run('INSERT INTO visits VALUES (1)');
@@ -1637,9 +1633,15 @@ suite('Changes by another program', function () {
 
     const LARGE = 'INSERT INTO pages VALUES (hex(zeroblob(2500000)))'; // five megabytes
 
-    /** SQLite has 30 seconds for each answer, and more for a large file. From now on, these 30 seconds are shorter. */
-    function shortenTime(ms: number): void {
-        Object.assign(globalThis, { setTimeout: (work: () => void, limit: number) => usualSetTimeout(work, limit >= 30000 ? limit - 30000 + ms : limit) });
+    /** SQLite has 30 seconds for each answer, and more if there is much to do. The next time, or from now on, these 30 seconds are shorter. */
+    function shortenTime(ms: number, isForGood = false): void {
+        Object.assign(globalThis, { setTimeout: (work: () => void, limit: number) => {
+            if (limit < 30000) {
+                return usualSetTimeout(work, limit);
+            }
+            Object.assign(globalThis, isForGood ? {} : { setTimeout: usualSetTimeout });
+            return usualSetTimeout(work, limit - 30000 + ms);
+        } });
     }
 
     /** A statement that keeps a program busy, for a few minutes at most */
@@ -1655,9 +1657,13 @@ suite('Changes by another program', function () {
             await service.openDatabase(databasePath, key);
             await service.executeUserQuery(LARGE);
             await service.executeUserQuery('INSERT INTO visits VALUES (99)');
-            databaseLock.replacePages = (...pages) => [...replacePages(...pages), countTo(25_000_000)];
-            databaseLock.copyPages = (...pages) => [...copyPages(...pages), countTo(25_000_000)];
-            shortenTime(1000);
+            for (const name of ['replacePages', 'copyPages'] as const) {
+                const getStatements = databaseLock[name];
+                databaseLock[name] = (...pages) => {
+                    shortenTime(1000);
+                    return [...getStatements(...pages), countTo(25_000_000)];
+                };
+            }
             await service.updateCellData('people', person(1), 'name', 'edited', 'one');
             assert.strictEqual(await program.run('SELECT * FROM people; SELECT * FROM visits; SELECT count(*) FROM pages; PRAGMA integrity_check'), '1|edited 2|two 3|three 99 41 ok');
         });
@@ -1675,10 +1681,10 @@ suite('Changes by another program', function () {
         databaseLock.replacePages = (...pages) => {
             databaseLock.replacePages = replacePages;
             isStopped = true;
+            shortenTime(500);
             // With so little memory, SQLite writes to the file before the end.
             return ['PRAGMA main.cache_size = 1;', ...replacePages(...pages), countTo(10_000_000_000)];
         };
-        shortenTime(500);
         await service.updateCellData('people', person(1), 'name', 'x'.repeat(30000), 'one');
         assert.ok(isStopped);
         assert.strictEqual(await program.run('SELECT id, length(name) FROM people; SELECT * FROM visits; PRAGMA integrity_check'), '1|30000 2|3 3|5 99 ok');
@@ -1778,7 +1784,7 @@ suite('Changes by another program', function () {
             await new Promise(resolve => usualSetTimeout(resolve, 2500));
             await save(content);
         };
-        shortenTime(1500);
+        shortenTime(1500, true);
         await service.updateCellData('people', person(1), 'name', 'edited', 'one');
         assert.strictEqual(await program.run('SELECT * FROM people; PRAGMA integrity_check'), '1|edited 2|two 3|three ok');
     });
