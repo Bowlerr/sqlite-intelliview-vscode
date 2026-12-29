@@ -2,8 +2,9 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { getSystemErrorName } from 'util';
 import { hasOpenTransaction, hasPendingChanges, readDatabaseFileState } from '../databaseFileState';
-import { replaceFile } from '../replaceFile';
+import { DamagedFileError, replaceFile } from '../replaceFile';
 
 suite('Database files', () => {
     let folder: string;
@@ -82,9 +83,9 @@ suite('Database files', () => {
         fs.writeFileSync(databasePath, 'the old content');
         const contents: string[] = [];
         // A full disk can be noticed only now, and then there may be no space to add the end again.
-        const restore = replaceFunction('fsyncSync', () => () => {
+        const restore = whenFlushing(() => {
             contents.push(fs.readFileSync(databasePath, 'utf8'));
-            throw fileError('ENOSPC');
+            throw systemError('ENOSPC');
         });
         try {
             assert.throws(() => replaceFile(Buffer.from('new'), databasePath), /^Error: ENOSPC$/);
@@ -95,21 +96,129 @@ suite('Database files', () => {
         assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
     });
 
-    test('a file gets its old content back if the quota turns out to be used up while it is flushed', () => {
+    // A network drive can take in everything first, and tell only now that its server has not got a part of it.
+    for (const name of process.platform === 'win32' ? ['ETIMEDOUT', 'ECONNRESET', 'UNKNOWN'] : ['ETIMEDOUT', 'ECONNRESET', 'EACCES', 'EDQUOT', 'ESTALE', 'EINVAL']) {
+        test(`a file gets its old content back if flushing it shows that a part was not written (${name})`, () => {
+            fs.writeFileSync(databasePath, 'the old content');
+            const restore = whenFlushing(count => {
+                // It tells this only once, except that a quota stays used up.
+                if (count === 1 || name === 'EDQUOT') {
+                    fs.truncateSync(databasePath, 'the old content'.length);
+                    throw systemError(name);
+                }
+            });
+            try {
+                assert.throws(() => replaceFile(Buffer.from('the new content, which is longer'), databasePath), systemError(name));
+            } finally {
+                restore();
+            }
+            assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
+        });
+    }
+
+    test('a file gets its old content back if a part behind its old end was not written and is empty now', () => {
+        const content = 'the new content, which is longer';
         fs.writeFileSync(databasePath, 'the old content');
-        // On some network drives writing seems to work, and only this tells that the new end of the file was lost. Node has no name for this error.
-        const errno = -os.constants.errno.EDQUOT, code = `Unknown system error ${errno}`;
-        const restore = replaceFunction('fsyncSync', () => () => {
-            fs.truncateSync(databasePath, 'the old content'.length);
-            throw Object.assign(new Error(code), { code, errno });
+        const restore = whenFlushing(count => {
+            if (count === 1) {
+                // The length is already the new one.
+                fs.writeFileSync(databasePath, content.replace(', which', '\0'.repeat(7)));
+                throw systemError('ENOSPC');
+            }
         });
         try {
-            assert.throws(() => replaceFile(Buffer.from('the new content, which is longer'), databasePath), /Unknown system error/);
+            assert.throws(() => replaceFile(Buffer.from(content), databasePath), /^Error: ENOSPC$/);
         } finally {
             restore();
         }
         assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
     });
+
+    test('a file gets its old content back if only closing it shows that a part was not written', () => {
+        fs.writeFileSync(databasePath, 'the old content');
+        const restore = failWhenClosing(databasePath, ['EIO']);
+        try {
+            assert.throws(() => replaceFile(Buffer.from('new'), databasePath), systemError('EIO'));
+        } finally {
+            restore();
+        }
+        assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the old content');
+    });
+
+    // The network drive can't be reached any more. Writing still seems to work.
+    for (const [when, flushes, closings] of [
+        ['flushing it shows', ['ETIMEDOUT', 'ETIMEDOUT'], []],
+        ['closing it shows', [], ['ETIMEDOUT', 'ETIMEDOUT']],
+        ['both show', ['ETIMEDOUT', 'ETIMEDOUT'], ['ETIMEDOUT']],
+        ['a disk that is full only then shows', ['EIO', 'ENOSPC'], []]
+    ] as Array<[string, string[], string[]]>) {
+        test(`a copy of the old content is kept if ${when} that putting it back has failed as well`, () => {
+            fs.writeFileSync(databasePath, 'the old content');
+            const restoreClosing = failWhenClosing(databasePath, closings);
+            const restoreFlushing = whenFlushing(count => {
+                if (flushes[count - 1]) {
+                    throw systemError(flushes[count - 1]);
+                }
+            });
+            let message = '';
+            try {
+                replaceFile(Buffer.from('new'), databasePath);
+            } catch (error) {
+                assert.ok(error instanceof DamagedFileError);
+                message = error.message;
+            } finally {
+                restoreFlushing();
+                restoreClosing();
+            }
+            assert.strictEqual(readKeptCopy(message), 'the old content');
+        });
+    }
+
+    test('a file that takes the place of the old one on a network drive is left alone', function () {
+        if (process.platform === 'win32') {
+            this.skip(); // This error does not exist there.
+        }
+        fs.writeFileSync(databasePath, 'the old content');
+        const restore = whenFlushing(() => {
+            fs.writeFileSync(`${databasePath}-new`, 'the content of another program');
+            fs.renameSync(`${databasePath}-new`, databasePath);
+            throw systemError('ESTALE');
+        });
+        try {
+            // Whoever has called this looks for a new file anyway. There is no old content to put back, and nothing is damaged.
+            replaceFile(Buffer.from('new'), databasePath);
+        } finally {
+            restore();
+        }
+        assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'the content of another program');
+    });
+
+    for (const [what, write, result] of [
+        ['has replaced the file', () => {
+            fs.writeFileSync(`${databasePath}-new`, 'the content of another program');
+            fs.renameSync(`${databasePath}-new`, databasePath);
+        }, 'the content of another program'],
+        ['has changed the file', () => fs.writeFileSync(databasePath, 'NEW old content'), 'NEW old content'],
+        // SQLite counts its changes at the beginning of a database in the same way as the extension does.
+        ['has changed only a part behind the beginning', () => fs.writeFileSync(databasePath, 'new old CONTENT'), 'new old CONTENT'],
+        ['has cleared such a part', () => fs.writeFileSync(databasePath, 'new old \0\0\0\0\0\0\0'), 'new old \0\0\0\0\0\0\0'],
+        ['is in a transaction', () => fs.writeFileSync(`${databasePath}-journal`, 'what was there before'), 'new']
+    ] as const) {
+        test(`the old content is not put back if another program ${what}, but a copy is kept`, () => {
+            fs.writeFileSync(databasePath, 'the old content');
+            const restore = failWhenClosing(databasePath, ['ETIMEDOUT'], write);
+            let message = '';
+            try {
+                replaceFile(Buffer.from('new'), databasePath);
+            } catch (error) {
+                message = String(error);
+            } finally {
+                restore();
+            }
+            assert.strictEqual(readKeptCopy(message), 'the old content');
+            assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), result);
+        });
+    }
 
     for (const [what, write, result] of [
         ['has changed it', () => fs.writeFileSync(databasePath, 'NEW old content'), 'NEW old content'],
@@ -118,7 +227,7 @@ suite('Database files', () => {
     ] as const) {
         test(`the end of a file is not cut off if another program ${what} while it was flushed`, () => {
             fs.writeFileSync(databasePath, 'the old content');
-            const restore = replaceFunction('fsyncSync', () => write);
+            const restore = whenFlushing(write);
             try {
                 replaceFile(Buffer.from('new'), databasePath);
             } finally {
@@ -128,17 +237,37 @@ suite('Database files', () => {
         });
     }
 
-    test('a file can be saved on a drive that has no way to flush it', () => {
-        fs.writeFileSync(databasePath, 'the old content');
-        const restore = replaceFunction('fsyncSync', () => () => {
-            throw fileError('EINVAL');
+    for (const [platform, name] of [[process.platform, 'EINVAL'], [process.platform, 'EOPNOTSUPP'], ['win32', 'EPERM'], ['win32', 'UNKNOWN']]) {
+        test(`a file can be saved on a drive that has no way to flush it (${name})`, () => {
+            fs.writeFileSync(databasePath, 'the old content');
+            const { platform: original } = process;
+            // Such a drive says so each time, also before anything is written.
+            const restore = replaceFunction('fsyncSync', () => () => {
+                throw systemError(name);
+            });
+            Object.defineProperty(process, 'platform', { value: platform });
+            try {
+                replaceFile(Buffer.from('new'), databasePath);
+            } finally {
+                Object.defineProperty(process, 'platform', { value: original });
+                restore();
+            }
+            assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'new');
         });
+    }
+
+    test('nothing is written if a drive has a problem already before that', () => {
+        fs.writeFileSync(databasePath, 'the old content');
+        const restoreFlushing = replaceFunction('fsyncSync', () => () => {
+            throw systemError('ETIMEDOUT');
+        });
+        const restoreWriting = replaceFunction('writeSync', () => () => assert.fail('This should not have been written'));
         try {
-            replaceFile(Buffer.from('new'), databasePath);
+            assert.throws(() => replaceFile(Buffer.from('new'), databasePath), systemError('ETIMEDOUT'));
         } finally {
-            restore();
+            restoreWriting();
+            restoreFlushing();
         }
-        assert.strictEqual(fs.readFileSync(databasePath, 'utf8'), 'new');
     });
 
     test('a file that is gone is not created again', () => {
@@ -232,8 +361,48 @@ function fileError(code: string): Error {
     return Object.assign(new Error(code), { code });
 }
 
+/** An error as Node reports it: it has a name for many of them, and only the number of others. */
+function systemError(name: string): Error {
+    // Node has this one only for Windows.
+    const errno = name === 'UNKNOWN' ? -4094 : -os.constants.errno[name as keyof typeof os.constants.errno];
+    return Object.assign(new Error(name), { code: name === 'UNKNOWN' ? name : getSystemErrorName(errno), errno });
+}
+
+/** Lets a file be closed, but reports these errors, one each time. Returns a way to undo that. */
+function failWhenClosing(filePath: string, names: string[], beforeError?: () => void): () => void {
+    const { ino } = fs.statSync(filePath);
+    return replaceFunction('closeSync', original => file => {
+        const isAffected = fs.fstatSync(file).ino === ino;
+        original(file);
+        const name = isAffected && names.shift();
+        if (name) {
+            beforeError?.();
+            throw systemError(name);
+        }
+    });
+}
+
+/**
+ * Does something in the place of flushing a file, and returns a way to undo that. The very first time, nothing has been written yet.
+ * That only shows whether the drive can flush, so it is left as it is.
+ */
+function whenFlushing(work: (count: number) => void): () => void {
+    let count = 0;
+    return replaceFunction('fsyncSync', original => file => count++ === 0 ? original(file) : work(count - 1));
+}
+
+/** Reads the copy that a message names, and deletes it. */
+function readKeptCopy(message: string): string {
+    const copy = /Its previous content is in (.*)$/.exec(message)?.[1] ?? assert.fail(message);
+    try {
+        return fs.readFileSync(copy, 'utf8');
+    } finally {
+        fs.rmSync(path.dirname(copy), { recursive: true });
+    }
+}
+
 /** Puts another function in the place of one in Node's `fs`, and returns a way to undo that. */
-function replaceFunction(name: 'writeSync' | 'fsyncSync' | 'fstatSync', create: (original: any) => (...parameters: any[]) => unknown): () => void {
+function replaceFunction(name: 'closeSync' | 'writeSync' | 'fsyncSync' | 'fstatSync', create: (original: any) => (...parameters: any[]) => unknown): () => void {
     const originalFs = require('fs') as any;
     const original = originalFs[name];
     originalFs[name] = create(original);

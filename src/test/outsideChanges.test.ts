@@ -80,6 +80,19 @@ class Program {
     }
 }
 
+/** Does something once, as soon as the extension has overwritten a file and flushed it. Before that, it flushes once to see whether it can. */
+function afterOverwriting(work: () => void): void {
+    let hasTried = false;
+    originalFs.fsyncSync = file => {
+        fsyncSync(file);
+        if (hasTried) {
+            originalFs.fsyncSync = fsyncSync;
+            work();
+        }
+        hasTried = true;
+    };
+}
+
 suite('Changes by another program', function () {
     this.timeout(30000);
     let sqlite3: string;
@@ -610,12 +623,10 @@ suite('Changes by another program', function () {
                 return way === 'by replacing pages'
                     ? [...replacePages(...pages), 'COMMIT;', `.shell cp '${databasePath}' '${copy}' && mv '${copy}' '${databasePath}'`, 'BEGIN;'] : ['SELECT * FROM something_missing;'];
             };
-            originalFs.fsyncSync = file => {
-                originalFs.fsyncSync = fsyncSync;
-                fsyncSync(file);
+            afterOverwriting(() => {
                 fs.copyFileSync(databasePath, copy);
                 fs.renameSync(copy, databasePath);
-            };
+            });
             assert.strictEqual((await service.updateCellData('people', identity, 'name', 'edited', 'one', row)).value, 'edited');
             const program = start();
             assert.strictEqual(await program.run('SELECT * FROM people; SELECT count(*) FROM visits'), '1|edited 2|two 3|three 1');
@@ -912,11 +923,7 @@ suite('Changes by another program', function () {
         },
         'while it is overwritten': newPath => {
             databaseLock.replacePages = databaseLock.copyPages = () => ['SELECT * FROM something_missing;'];
-            originalFs.fsyncSync = file => {
-                originalFs.fsyncSync = fsyncSync;
-                fsyncSync(file);
-                fs.renameSync(newPath, databasePath);
-            };
+            afterOverwriting(() => fs.renameSync(newPath, databasePath));
         }
     })) {
         for (const [journal, key] of [['delete'], ['wal'], ['delete', 'secret'], ['wal', 'secret']]) {
@@ -1234,6 +1241,110 @@ suite('Changes by another program', function () {
         });
     }
 
+    /** Without a sqlite3 program, the extension overwrites the file itself. From then on, this many attempts to flush it to its drive fail. */
+    function failWhenFlushing(count: number): void {
+        walUtils.getSqlite3CliInfo = async () => null;
+        const { ino } = fs.statSync(databasePath);
+        let hasTried = false;
+        Object.assign(originalFs, { fsyncSync: (file: number) => {
+            // The first time, nothing has been written yet.
+            if (fs.fstatSync(file).ino !== ino || !hasTried || count-- <= 0) {
+                hasTried = true;
+                return fsyncSync(file);
+            }
+            throw Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' });
+        } });
+    }
+
+    test('what the query editor has changed is kept if a network drive refuses an edit, and saved with the next one', async () => {
+        const program = start();
+        await program.run(PEOPLE);
+        await program.close();
+        await service.openDatabase(databasePath);
+        await service.executeUserQuery('INSERT INTO visits VALUES (99)');
+        failWhenFlushing(1);
+        await assert.rejects(service.updateCellData('people', person(1), 'name', 'edited', 'one'), /ETIMEDOUT/);
+        assert.strictEqual(await start().run('SELECT * FROM people; SELECT count(*) FROM visits; PRAGMA integrity_check'), '1|one 2|two 3|three 0 ok');
+        await programs.at(-1)!.close();
+        // The file has a new time now, but the page must not say that another program has changed it.
+        assert.strictEqual(hasChangedSince(service.fileState, databasePath), false);
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        assert.strictEqual(await start().run('SELECT * FROM people; SELECT * FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 99 ok');
+    });
+
+    for (const isSaved of [false, true]) {
+        test(`a file that gets the content from before a failed edit much later is read again (${isSaved ? 'after another edit' : "after another program's change"})`, async () => {
+            const program = start();
+            await program.run(PEOPLE);
+            await service.openDatabase(databasePath);
+            const content = fs.readFileSync(databasePath);
+            const edit = () => service.updateCellData('people', person(1), 'name', 'ONE', 'one');
+            failWhenFlushing(1);
+            await assert.rejects(edit(), /ETIMEDOUT/);
+            await (isSaved ? edit() : program.run("UPDATE people SET name = 'ONE' WHERE id = 1"));
+            await service.readOutsideChanges();
+            await program.close();
+            // For example from a backup
+            fs.writeFileSync(databasePath, content);
+            await service.updateCellData('people', person(2), 'name', 'edited', 'two');
+            assert.strictEqual(await start().run('SELECT * FROM people; PRAGMA integrity_check'), '1|one 2|edited 3|three ok');
+        });
+    }
+
+    for (const [way, isReplaced] of [['', false], [' (a new file)', true], [' (a new file, and the edit fails)', true]] as const) {
+        test(`a database that a program builds anew during an edit is not taken for the old one, even if it only differs in its rows${way}`, async function () {
+            const isFailing = way.includes('fails');
+            if ((process.platform === 'win32' && isReplaced) || (isFailing && !canReplacePages(sqlite3))) {
+                this.skip(); // Windows does not let a program do that while another one has the file open.
+            }
+            // Built by the same statements, both have the same size, and SQLite has counted as many changes.
+            const build = async (file: string, name: string) => {
+                const program = new Program(sqlite3, file);
+                await program.run(`CREATE TABLE people(id INTEGER PRIMARY KEY, name); INSERT INTO people VALUES (1,'${name}'),(2,'two')`);
+                await program.close();
+            };
+            await build(databasePath, 'one');
+            await service.openDatabase(databasePath);
+            const next = path.join(folder, 'next.sqlite');
+            await build(next, 'new');
+            const fsBefore = fs.readFileSync(databasePath), fsNext = fs.readFileSync(next);
+            assert.ok(fsBefore.subarray(0, 100).equals(fsNext.subarray(0, 100)) && fsBefore.length === fsNext.length);
+            const edit = () => service.updateCellData('people', person(2), 'name', 'edited', 'two').catch(() => undefined);
+            if (isFailing) {
+                databaseLock.replacePages = (...pages) => {
+                    databaseLock.replacePages = replacePages;
+                    return [...replacePages(...pages), `.shell mv '${next}' '${databasePath}'`, 'SELECT * FROM "disk I/O error (10)";'];
+                };
+                await edit();
+            } else {
+                beforeSaving(async () => isReplaced ? fs.renameSync(next, databasePath) : fs.copyFileSync(next, databasePath));
+            }
+            await edit();
+            assert.match(await start().run('SELECT * FROM people; PRAGMA integrity_check'), /^1\|new 2\|(two|edited) ok$/);
+        });
+    }
+
+    test('VS Code says where a copy is if a failed edit can have damaged the file', async () => {
+        const program = start();
+        await program.run(PEOPLE);
+        await program.close();
+        const content = fs.readFileSync(databasePath);
+        await service.openDatabase(databasePath);
+        failWhenFlushing(2);
+        const messages: string[] = [];
+        const { showErrorMessage } = vscode.window;
+        Object.assign(vscode.window, { showErrorMessage: async (message: string) => { messages.push(message); } });
+        try {
+            await assert.rejects(service.updateCellData('people', person(1), 'name', 'edited', 'one'), /Its previous content is in/);
+        } finally {
+            Object.assign(vscode.window, { showErrorMessage });
+        }
+        assert.strictEqual(messages.length, 1);
+        const copy = /^test\.sqlite was not saved\. [^]*Its previous content is in (.*)$/.exec(messages[0])?.[1] ?? assert.fail(messages[0]);
+        assert.ok(fs.readFileSync(copy).equals(content));
+        fs.rmSync(path.dirname(copy), { recursive: true });
+    });
+
     test('a change that another program makes in WAL mode right after an edit is not taken for a part of it', async function () {
         if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
             this.skip(); // The program is a script.
@@ -1268,6 +1379,22 @@ suite('Changes by another program', function () {
         await reader.run('COMMIT');
         await service.readOutsideChanges();
         assert.deepStrictEqual((await service.getTableData('visits')).values, [[1]]);
+    });
+
+    test('what the query editor has changed is kept if the disk is full, and saved with the next edit', async function () {
+        if (process.platform === 'win32' || !canAddPages(sqlite3)) {
+            this.skip(); // The program is a shell script.
+        }
+        const program = start();
+        await program.run(PEOPLE);
+        await program.close();
+        await service.openDatabase(databasePath);
+        await service.executeUserQuery('INSERT INTO visits VALUES (99)');
+        limitFileSize(fs.statSync(databasePath).size / 512);
+        await assert.rejects(service.updateCellData('people', person(1), 'name', 'x'.repeat(300000), 'one'), /disk/);
+        walUtils.getSqlite3CliInfo = getSqlite3CliInfo;
+        await service.updateCellData('people', person(1), 'name', 'edited', 'one');
+        assert.strictEqual(await start().run('SELECT * FROM people; SELECT * FROM visits; PRAGMA integrity_check'), '1|edited 2|two 3|three 99 ok');
     });
 
     test("the user's own settings for sqlite3 have no effect on an edit", async () => {
@@ -1353,13 +1480,7 @@ suite('Changes by another program', function () {
             test(`what they add while the file is flushed to the disk is not cut off${autoVacuum ? ', even if the file gets shorter' : ''}`, async () => {
                 await start().run(`PRAGMA auto_vacuum=${autoVacuum}; ${PEOPLE}; INSERT INTO people VALUES (4, hex(zeroblob(9000)))`);
                 await service.openDatabase(databasePath);
-                Object.assign(originalFs, {
-                    fsyncSync: (file: number) => {
-                        Object.assign(originalFs, { fsyncSync });
-                        fsyncSync(file);
-                        spawnSync(sqlite3, [databasePath, 'INSERT INTO pages SELECT * FROM pages']);
-                    }
-                });
+                afterOverwriting(() => spawnSync(sqlite3, [databasePath, 'INSERT INTO pages SELECT * FROM pages']));
                 await service.deleteRows('people', [person(4)]);
                 assert.strictEqual(await start().run('SELECT count(*) FROM people; SELECT count(*) FROM pages; PRAGMA integrity_check'), '3 80 ok');
             });

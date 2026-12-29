@@ -4,7 +4,8 @@ import * as vscode from 'vscode';
 import { randomUUID } from 'crypto';
 import { hasChangedSince, hasOpenTransaction, hasPendingChanges, isPartlyChanged, isUnchangedSince, readDatabaseFileState, readFileStateOf } from './databaseFileState';
 import { asFileChangedError, canDoWithoutLock, canLockFilesBeside, canMeanNoLocks, canOverwriteInstead, copyPages, DatabaseLock, FileChangedError, lockDatabase, replacePages, throwIfReplaced, throwIfWriteProtected } from './databaseLock';
-import { replaceFile } from './replaceFile';
+import { plainText } from './plainText';
+import { DamagedFileError, replaceFile } from './replaceFile';
 import { CompletenessCheck, DatabaseSettings, DecryptedDatabase, decryptDatabase, encryptDatabase, finishBeforeClosing, ProgramEndedError } from './sqlcipher';
 import { hasWalFiles, checkpointWalWithRetry, getWalFilePaths, getWalStatus, getSqlite3CliInfo, WalCheckpointMode } from './walUtils';
 import { normalizePageSize, normalizeTablePage, readRowLimitSettings, RowLimitReader } from './rowLimits';
@@ -227,6 +228,14 @@ export async function forgetHistory(databasePath: string): Promise<void> {
     histories.delete(databasePath);
 }
 
+/** What a connection knows about the file that it is going to change. */
+interface KnownFile {
+    /** Whether it holds what the connection has read or written last. */
+    isUnchanged(): boolean;
+    /** What that is, once it has been read again for a save */
+    content?: Buffer;
+}
+
 export class DatabaseService {
     private db: any = null;
     private SQL: any = null;
@@ -238,6 +247,8 @@ export class DatabaseService {
     /** Keeps other programs out during an edit, unless the database is encrypted or there is no sqlite3 program. */
     private lock: DatabaseLock | undefined;
     private canLock = true;
+    /** What the file held before a save that has failed */
+    private contentBeforeSave: Buffer | undefined;
     /** When the file was last read. What the page got before that can have been changed by another program. */
     revision = 0;
     /** Counts how often the database was closed, so that an opening notices when it has been overtaken. */
@@ -489,7 +500,7 @@ export class DatabaseService {
     /** Read the file again if another program has changed it. Edits that were asked for before come first. */
     readOutsideChanges(): Promise<void> {
         return this.enqueueEdit(() => this.retryAfterOutsideChange(async () => {
-            if (!this.currentDatabasePath || hasChangedSince(this.lastFileState, this.currentDatabasePath)) {
+            if (!this.currentDatabasePath || (hasChangedSince(this.lastFileState, this.currentDatabasePath) && !this.recognizeOldContent(this.currentDatabasePath))) {
                 await this.reload();
             }
         }));
@@ -543,7 +554,26 @@ export class DatabaseService {
         if (hasPendingChanges(databasePath)) {
             throw new FileChangedError();
         }
-        await this.reload();
+        if (!this.recognizeOldContent(databasePath)) {
+            await this.reload();
+        }
+    }
+
+    /**
+     * After a save has failed, the file gets its old content back, and only its time is new. It must not be read again then, or what the query
+     * editor has changed would be lost. (SQLCipher encrypts the pages anew when it undoes a save. So that can't be recognized.)
+     */
+    private recognizeOldContent(databasePath: string): boolean {
+        if (!this.contentBeforeSave) {
+            return false;
+        }
+        if (isPartlyChanged(databasePath)) {
+            // The program was stopped, or the drive was gone. SQLite puts the old content back when the file is locked next.
+            return true;
+        }
+        const fileState = readFileStateOf(databasePath, this.contentBeforeSave);
+        this.lastFileState = fileState ?? this.lastFileState;
+        return fileState !== undefined;
     }
 
     /** Replace what is in memory by what the file holds now. If that fails, what is in memory stays. */
@@ -569,6 +599,7 @@ export class DatabaseService {
         this.currentEncryptionKey = current.currentEncryptionKey;
         this.encryptedFileSettings = current.encryptedFileSettings;
         this.lastFileState = current.lastFileState;
+        this.contentBeforeSave = undefined;
         this.revision = current.revision;
     }
 
@@ -731,6 +762,7 @@ export class DatabaseService {
             this.currentDatabasePath = databasePath;
             this.currentEncryptionKey = encryptionKey || null;
             this.encryptedFileSettings = encryptedFileSettings;
+            this.contentBeforeSave = undefined;
             this.revision = ++revisions;
             this.history = histories.get(databasePath) ?? [];
             histories.set(databasePath, this.history);
@@ -1290,9 +1322,9 @@ export class DatabaseService {
 
         const shownRow = new Map(expectedRow), followed = this.followRow(tableName, identity, shownRow, page);
         identity = this.findByKey(tableName, definition, followed, shownRow, columnName);
-        // An attempt that is not in the file now was not saved. If the next one is, its own revision counts, because the page can
-        // get rows in between.
-        const saved = unconfirmed.splice(0).find(edit => this.isSaved(edit, tableName, identity));
+        // An attempt that is not in the file now was not saved. Only a file that was read since then tells that: in memory, the query editor
+        // can have set the same value. If the next attempt is saved, its own revision counts, because the page can get rows in between.
+        const saved = unconfirmed.splice(0).find(edit => edit.change.revision < this.revision && this.isSaved(edit, tableName, identity));
         if (saved) {
             this.history.push(saved.change);
             return saved.result;
@@ -1773,13 +1805,23 @@ export class DatabaseService {
             // without it, so everything it needs from the open database is read before the first await.
             const connection = this.db;
             const knownState = this.lastFileState;
-            const isUnchanged = () => isUnchangedSince(knownState, targetPath);
+            const file: KnownFile = {
+                // If SQLite has begun to write and has undone that, only the time of the file is new.
+                isUnchanged: () => isUnchangedSince(knownState, targetPath) || (!!file.content && !!readFileStateOf(targetPath, file.content))
+            };
             const save = this.currentEncryptionKey
-                ? this.reEncryptDatabase(buffer, this.currentEncryptionKey, targetPath, isUnchanged, this.lock)
-                : this.writeDatabase(targetPath, null, isUnchanged, this.lock, () => replacePages(fs.readFileSync(targetPath), buffer), () => buffer);
-            const savedState = await save;
+                ? this.reEncryptDatabase(buffer, this.currentEncryptionKey, targetPath, file, this.lock)
+                : this.writeDatabase(targetPath, null, file, this.lock, content => replacePages(content!, buffer), () => buffer);
+            const savedState = await save.catch(error => {
+                if (this.db === connection) {
+                    this.contentBeforeSave = file.content;
+                    this.recognizeOldContent(targetPath);
+                }
+                throw error;
+            });
             if (this.db === connection) {
                 this.lastFileState = savedState;
+                this.contentBeforeSave = undefined;
             }
 
             this.debugLog('SaveFile', 'Changes saved to database file successfully');
@@ -1793,16 +1835,20 @@ export class DatabaseService {
     /**
      * Saves through SQLite, or overwrites the file if that does not work.
      * Returns the state of the file, unless another program has changed it again already.
-     * @param pages The statements that change the locked database
+     * @param pages The statements that change the locked database. They get its previous content, unless it is encrypted.
      * @param content The whole file for the other way
      */
-    private async writeDatabase(databasePath: string, encryptionKey: string | null, isUnchanged: () => boolean, lock: DatabaseLock | undefined, pages: () => string[], content: () => Buffer): Promise<string | undefined> {
+    private async writeDatabase(databasePath: string, encryptionKey: string | null, file: KnownFile, lock: DatabaseLock | undefined, pages: (previousContent?: Buffer) => string[], content: () => Buffer): Promise<string | undefined> {
         if (lock) {
             try {
-                if (!isUnchanged()) {
+                const previousContent = encryptionKey ? undefined : fs.readFileSync(databasePath);
+                // Not earlier: a lock can be lost, for example with the connection to a network drive. What another program writes until the
+                // file has been read must not be taken for known.
+                if (!file.isUnchanged()) {
                     throw new FileChangedError();
                 }
-                const savedState = await lock.save(pages());
+                file.content = previousContent;
+                const savedState = await lock.save(pages(previousContent));
                 // After a switch to WAL mode, SQLite can't tell whether the file has changed since. Without this, it would be read again before the
                 // next edit, and what the query editor has changed until then would be lost. An encrypted file never has the bytes of the new one.
                 return savedState ?? (encryptionKey ? undefined : readFileStateOf(databasePath, content()));
@@ -1810,7 +1856,7 @@ export class DatabaseService {
                 if (!canOverwriteInstead(error)) {
                     throw error;
                 }
-                if (error instanceof ProgramEndedError && !isUnchanged()) {
+                if (error instanceof ProgramEndedError && !file.isUnchanged()) {
                     throw new FileChangedError(true);
                 }
                 // Some folders are write-protected, and an old SQLite can't replace pages.
@@ -1824,24 +1870,31 @@ export class DatabaseService {
         try {
             const newContent = content();
             const { ino } = fs.statSync(databasePath);
-            replaceFile(newContent, databasePath, () => {
+            replaceFile(newContent, databasePath, previousContent => {
                 // In WAL mode there is a -shm file as long as a program has the database open.
                 const isInUse = !lockForOverwriting &&
                     (hasOpenTransaction(databasePath) || fs.existsSync(getWalFilePaths(databasePath).shmPath));
-                if (isInUse || !isUnchanged()) {
+                if (isInUse || !file.isUnchanged()) {
                     throw new FileChangedError();
                 }
+                file.content = previousContent;
             });
             const savedState = readFileStateOf(databasePath, newContent);
             throwIfReplaced(databasePath, ino, true);
             return savedState;
+        } catch (error) {
+            if (error instanceof DamagedFileError) {
+                // The page shows errors only for some seconds. This stays until the user closes it.
+                void vscode.window.showErrorMessage(plainText(`${path.basename(databasePath)} was not saved. ${error.message}`));
+            }
+            throw error;
         } finally {
             await lockForOverwriting?.release();
         }
     }
 
     /** Re-encrypt the database file after making changes. Returns the state of the file that it has written. */
-    private async reEncryptDatabase(data: Buffer, encryptionKey: string, originalPath: string, isUnchanged: () => boolean, lock?: DatabaseLock): Promise<string | undefined> {
+    private async reEncryptDatabase(data: Buffer, encryptionKey: string, originalPath: string, file: KnownFile, lock?: DatabaseLock): Promise<string | undefined> {
         const settings: DatabaseSettings = {
             walMode: false,
             ...this.encryptedFileSettings,
@@ -1852,7 +1905,7 @@ export class DatabaseService {
         let savedState: string | undefined;
         try {
             await encryptDatabase(data, encryptionKey, settings, this.createCompletenessCheck(), async encryptedPath => {
-                savedState = await this.writeDatabase(originalPath, encryptionKey, isUnchanged, lock ?? await this.lockFile(originalPath, encryptionKey),
+                savedState = await this.writeDatabase(originalPath, encryptionKey, file, lock ?? await this.lockFile(originalPath, encryptionKey),
                     () => copyPages(encryptedPath), () => fs.readFileSync(encryptedPath));
             });
             this.debugLog('ReEncrypt', 'Database re-encrypted successfully');
