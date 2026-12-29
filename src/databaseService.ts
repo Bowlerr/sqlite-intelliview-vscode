@@ -116,6 +116,10 @@ export function shortenValue(value: unknown): unknown {
 /** The page got its values as JSON, which knows no infinity and no negative zero. */
 const isSame = (a: unknown, b: unknown): boolean => JSON.stringify(shortenValue(a)) === JSON.stringify(shortenValue(b));
 
+/** The page gets an INTEGER that is too large for JavaScript as a text. This reads such a text as the number that it can stand for. */
+const asLargeInteger = (value: SQLiteValue): SQLiteValue | bigint =>
+    typeof value === 'string' && !Number.isSafeInteger(Number(value)) && isSerializedIntegerIdentityValue({ type: 'integer', decimal: value }) ? BigInt(value) : value;
+
 /** The cell no longer holds the value that the page shows, or its row may be another one. */
 export class OutdatedCellError extends Error {
     /**
@@ -1271,9 +1275,13 @@ export class DatabaseService {
         const statement = this.db.prepare(`SELECT ${this.quoteIdentifier(columns[0])} FROM ${this.quoteIdentifier(tableName)} WHERE ${this.identityWhereClause(nullableKey)}`);
         let found = identity;
         try {
-            statement.bind(this.identityParameters(key));
-            if (statement.step()) {
-                found = { ...identity, parts: [{ column: columns[0], value: this.serializeIdentityValue(this.readStatementRow(statement, true)[0]) }] };
+            // A column without a type can hold a large INTEGER and also a TEXT with its digits, and the page shows both alike.
+            const [row, otherRow] = [key, key.map(asLargeInteger)].map(values => {
+                statement.bind(this.identityParameters(values));
+                return statement.step() ? { ...identity, parts: [{ column: columns[0], value: this.serializeIdentityValue(this.readStatementRow(statement, true)[0]) }] } : identity;
+            });
+            if (nameRow(tableName, row) === nameRow(tableName, otherRow)) {
+                found = row;
             }
         } finally {
             statement.free();

@@ -550,6 +550,40 @@ suite('Changes by another program', function () {
         assert.strictEqual(await program.run('SELECT note FROM pages'), 'edited edited edited again edited edited');
     });
 
+    for (const [what, change, isSaved] of [
+        ['is still there', 'INSERT INTO visits VALUES (1)', true],
+        ['has changed', "UPDATE settings SET note = 'new' WHERE typeof(key) = 'integer'", true],
+        ['has another place', "REPLACE INTO settings SELECT * FROM settings WHERE typeof(key) = 'integer'", false],
+        ['is gone', "DELETE FROM settings WHERE typeof(key) = 'integer'", false]
+    ] as const) {
+        test(`a row is not taken for another one if its key is a large number, and that of the other one a text with the same digits (it ${what})`, async () => {
+            const program = start();
+            await program.run("CREATE TABLE settings(key PRIMARY KEY, value, note); INSERT INTO settings VALUES (9007199254740993, 'a', 'x'), ('9007199254740993', 'a', 'x'); CREATE TABLE visits(id)");
+            await service.openDatabase(databasePath);
+            const { identity, row } = shownRow(await service.getTableData('settings'), 0);
+            await program.run(change);
+            const edit = service.updateCellData('settings', identity, 'value', 'edited', 'a', row);
+            await (isSaved ? edit : assert.rejects(edit, /Nothing was saved|No row was updated/));
+            assert.strictEqual(await program.run("SELECT typeof(key) FROM settings WHERE value = 'edited'"), isSaved ? 'integer' : '');
+        });
+    }
+
+    for (const [type, key, isFound] of [
+        // Without a type, nobody knows whether such a key was a number or a text.
+        ['', "'9007199254740993'", false], ['', '9007199254740993', false], ['', "'12'", true], ['', '12', true], ['BIGINT', '9007199254740993', true], ['TEXT', "'9007199254740993'", true]
+    ] as const) {
+        test(`a row ${isFound ? 'is found' : 'is not looked for'} at another place if its key is ${key} in a column ${type ? `of type ${type}` : 'without a type'}`, async () => {
+            const program = start();
+            await program.run(`CREATE TABLE settings(key ${type} PRIMARY KEY, value); INSERT INTO settings VALUES (${key}, 'a'), ('other', 'b')`);
+            await service.openDatabase(databasePath);
+            const { identity, row } = shownRow(await service.getTableData('settings'), 0);
+            await program.run(`REPLACE INTO settings VALUES (${key}, 'a')`);
+            const edit = service.updateCellData('settings', identity, 'value', 'edited', 'a', row);
+            await (isFound ? edit : assert.rejects(edit, /No row was updated/));
+            assert.strictEqual(await program.run("SELECT count(*) FROM settings WHERE value = 'edited'"), isFound ? '1' : '0');
+        });
+    }
+
     test('if it is not known whether an edit was saved, and another program has changed the row as well, the user is asked', async function () {
         if (process.platform === 'win32' || !canReplacePages(sqlite3)) {
             this.skip(); // The other program is started by a shell.
