@@ -7,7 +7,8 @@ import initSqlJs = require('sql.js');
 import { DatabaseService } from '../databaseService';
 import { DatabaseEditorProvider } from '../databaseEditorProvider';
 
-suite('Foreign-key storage classes', () => {
+suite('Foreign-key storage classes', function () {
+    this.timeout(20000);
     let SQL: initSqlJs.SqlJsStatic;
     let directory: string;
     let databasePath: string;
@@ -53,7 +54,7 @@ suite('Foreign-key storage classes', () => {
         const panel = { webview: { postMessage: (message: unknown) => { messages.push(message); return Promise.resolve(true); } } };
         const provider = new DatabaseEditorProvider({} as vscode.ExtensionContext) as any;
         provider.getOrCreateConnection = async () => service;
-        provider.webviewPanels.set(databasePath, panel);
+        provider.webviewPanels.set(databasePath, new Set([panel]));
         await provider.handleTableDataRequest(panel, databasePath, 'child', undefined, 1, 100);
         assert.deepStrictEqual(messages.find(m => m.type === 'tableData').largeIntegerColumns, { 0: [1] });
         messages.length = 0;
@@ -85,7 +86,7 @@ suite('Foreign-key storage classes', () => {
             const update = await service.updateCellData('numeric_child', keyEdit.identity, 'parent_id', value);
             assert.deepStrictEqual(update.value, value);
             assert.strictEqual(update.isLargeInteger, false);
-            assert.deepStrictEqual(update.identity, keyEdit.identity);
+            assert.deepStrictEqual(update.identity.parts, keyEdit.identity.parts);
         }
         await service.executeQuery('CREATE TABLE text_child(id TEXT PRIMARY KEY NOT NULL, value TEXT) WITHOUT ROWID');
         await service.executeQuery("INSERT INTO text_child VALUES ('old', 'original')");

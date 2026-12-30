@@ -1,6 +1,18 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
+import { spawnSync } from 'child_process';
+
+/** Whether sqlite3 or sqlcipher can replace single pages of a database. SQLCipher 3 can't, nor can a program that was built without sqlite_dbpage. */
+export function canReplacePages(program: string): boolean {
+    return spawnSync(program, [':memory:', 'SELECT iif(1, count(*), 0) FROM sqlite_dbpage']).status === 0;
+}
+
+/** Before version 3.47, SQLite can only change pages, not add or remove any. */
+export function canAddPages(program: string): boolean {
+    const [major, minor] = String(spawnSync(program, ['-version']).stdout).split('.').map(Number);
+    return canReplacePages(program) && major * 1000 + minor >= 3047;
+}
 
 export async function waitUntil(condition: () => boolean, description: string): Promise<void> {
     for (const end = Date.now() + 50000; !condition();) {

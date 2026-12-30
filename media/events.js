@@ -113,6 +113,8 @@ function initializeEventListeners() {
   // Use capture so shortcuts still work when focused components (e.g. Monaco) stop bubbling.
   document.removeEventListener("keydown", handleGlobalKeyboard);
   document.addEventListener("keydown", handleGlobalKeyboard, true);
+  document.addEventListener("focusin", updateCellQuestions);
+  document.addEventListener("focusout", updateCellQuestions);
 
   // If we previously hard-reloaded (non-VS Code fallback), restore any snapshot
   // before we start wiring up UI behaviors.
@@ -3042,7 +3044,8 @@ function initializeTableEvents(tableWrapper) {
       }
       if (keyEvent.key === "Enter" || keyEvent.key === "F2") {
         keyEvent.preventDefault();
-        startCellEditing(cell);
+        if (cell.classList.contains("editing")) cell.querySelector(".cell-input").focus();
+        else startCellEditing(cell);
       }
     });
 
@@ -3081,14 +3084,16 @@ function initializeTableEvents(tableWrapper) {
       // Safari sends the last one just after composing has ended, with only this key code.
       if (keyEvent.isComposing || keyEvent.keyCode === 229) return;
 
-      if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
+      const cell = target.closest(".data-cell");
+      if (keyEvent.key === "Enter" && keyEvent.repeat && cell.hasAttribute("data-outdated")) {
+        // A key that is still held down does not answer a question. On the save button, it would click again.
         keyEvent.preventDefault();
-        const cell = target.closest(".data-cell");
+      } else if (keyEvent.key === "Enter" && !keyEvent.shiftKey && target.matches(".cell-input")) {
+        keyEvent.preventDefault();
         saveCellEdit(cell);
       } else if (keyEvent.key === "Escape" && !keyEvent.defaultPrevented) {
         keyEvent.preventDefault();
-        const cell = target.closest(".data-cell:not(.saving)");
-        cancelCellEdit(cell);
+        cancelCellEdit(target.closest(".data-cell:not(.saving)"));
       }
     });
 
@@ -3171,7 +3176,7 @@ function initializeTableEvents(tableWrapper) {
       const target = e.target instanceof HTMLElement ? e.target : null;
       const cell = target
         ?.closest(".cell-editing-controls")
-        ?.closest(".data-cell.editing:not(.saving)");
+        ?.closest(".data-cell.editing:not(.saving):not([data-outdated])");
       if (!cell) {
         return;
       }
@@ -3226,8 +3231,8 @@ function startCellEditing(cell) {
     return;
   }
 
-  // Only allow editing for cells marked as editable
-  if (!cell.hasAttribute("data-editable")) {
+  // Only allow editing for cells marked as editable, unless another program has filled one with a BLOB meanwhile
+  if (!cell.hasAttribute("data-editable") || cell.querySelector("[data-blob]")) {
     return;
   }
 
@@ -3289,7 +3294,8 @@ let openCellsAreKnown = false;
 
 /**
  * The page saves a cell when it is left, but not once its editor is closed. So the extension
- * always knows what is typed in the open cells, and saves it then. This leaves out those that are being saved.
+ * always knows what is typed in the open cells, and saves it then. This leaves out those that are being saved,
+ * and names their requests instead. If the extension has refused one of them just now, it keeps that text.
  */
 function reportOpenCells() {
   tablesLeftWithOpenCell.forEach((table, name) => {
@@ -3299,21 +3305,37 @@ function reportOpenCells() {
   const edits = places
     .flatMap(place => Array.from(place.querySelectorAll('.data-cell.editing[data-edit-dirty="true"]:not(.saving)'), getOpenCellEdit))
     .filter(Boolean);
-  if (edits.length || openCellsAreKnown) window.vscode?.postMessage({ type: "openCellsChanged", edits });
+  const pendingRequests = Array.from(window.__pendingCellEdits?.keys() ?? []);
+  if (edits.length || openCellsAreKnown) window.vscode?.postMessage({ type: "openCellsChanged", edits, pendingRequests });
   openCellsAreKnown = edits.length > 0;
+}
+
+/**
+ * What the user knows about the row of a cell: its key and values when they were read, or those that the last question of the
+ * cell was about. An edit is compared with this if the row is only found by a number from SQLite, because that can belong to
+ * another row once another program has changed the file. The extension itself knows what was changed here since then.
+ */
+function getKnownRow(cell, snapshot, localIndex) {
+  const { columns, pageData, rowIdentities } = snapshot;
+  snapshot.knownRows ||= {};
+  return cell.__askedRow || (snapshot.knownRows[localIndex] ||= {
+    rowIdentity: rowIdentities[localIndex],
+    expectedRow: columns.map((column, index) => [column, shortenValue(pageData[localIndex][index])]),
+  });
 }
 
 function getOpenCellEdit(cell) {
   const wrapper = cell.closest(".enhanced-table-wrapper");
   const snapshot = getTableSnapshot(wrapper);
   const localIndex = Number(cell.closest("tr").dataset.localIndex);
+  if (!snapshot?.rowIdentities?.[localIndex]) return null;
   const content = cell.querySelector(".cell-content");
   const edit = {
     tableName: wrapper.dataset.table,
-    rowIdentity: snapshot?.rowIdentities?.[localIndex],
+    ...getKnownRow(cell, snapshot, localIndex),
     columnName: cell.dataset.columnName,
     newValue: cell.querySelector(".cell-input").value,
-    expectedValue: snapshot?.pageData?.[localIndex]?.[cell.dataset.column],
+    expectedValue: snapshot.pageData[localIndex][cell.dataset.column],
     key: getCurrentState().encryptionKey,
   };
   try {
@@ -3321,8 +3343,11 @@ function getOpenCellEdit(cell) {
   } catch (error) {
     edit.error = error.message;
   }
-  const isOldText = !edit.error && content.dataset.originalIsNull !== "true" && edit.newValue === getCellOriginalText(content);
-  return isOldText ? null : edit;
+  // Without an answer, the text must not replace anything.
+  if (cell.hasAttribute("data-outdated")) edit.error = /** @type {any} */ (cell).__question.text;
+  // A BLOB, which another program can have put there meanwhile, has no original text.
+  const hasOldText = content.dataset.originalIsNull !== "true" && !content.hasAttribute("data-blob");
+  return !edit.error && hasOldText && edit.newValue === getCellOriginalText(content) ? null : edit;
 }
 
 /**
@@ -3353,6 +3378,15 @@ function saveCellEdit(cell) {
     return;
   }
 
+  const question = cell.hasAttribute("data-outdated") ? /** @type {any} */ (cell).__question : null;
+  if (question && !question.shown?.isConnected) {
+    // The user has closed it, perhaps with an Escape somewhere else, and may not remember it.
+    showCellQuestion(cell);
+    return;
+  }
+  // A second Enter or click right after the first one was not meant as the answer.
+  if (question && Date.now() - question.shownAt < DOUBLE_CLICK_MS) return;
+
   let newValue;
   try {
     newValue = decodeCellText(/** @type {HTMLInputElement} */ (input).value);
@@ -3373,8 +3407,8 @@ function saveCellEdit(cell) {
       cellContent.textContent.trim() === "NULL");
   const editIsDirty = cell.getAttribute("data-edit-dirty") === "true";
 
-  // Check if value actually changed
-  if (newValue === originalValue && (!originalIsNull || !editIsDirty)) {
+  // Check if value actually changed. A BLOB has no original text.
+  if (newValue === originalValue && (!originalIsNull || !editIsDirty) && !cellContent?.hasAttribute("data-blob")) {
     cancelCellEdit(cell);
     return;
   }
@@ -3412,6 +3446,7 @@ function saveCellEdit(cell) {
   // Show saving state. Text typed from now on would be lost when the cell closes.
   cell.classList.add("saving");
   cell.classList.remove("error");
+  endCellQuestion(cell);
   /** @type {HTMLInputElement} */ (input).readOnly = true;
   win.__cellEditSequence = Number(win.__cellEditSequence || 0) + 1;
   const requestId = `cell-edit-${Date.now()}-${win.__cellEditSequence}`;
@@ -3420,13 +3455,7 @@ function saveCellEdit(cell) {
     win.__pendingCellEdits = new Map();
   }
   const columnIndex = parseInt(cell.getAttribute("data-column") || "", 10);
-  win.__pendingCellEdits.set(requestId, {
-    cell,
-    tableId,
-    localIndex,
-    columnIndex,
-    rowIdentity,
-  });
+  win.__pendingCellEdits.set(requestId, { cell, tableId, localIndex, columnIndex });
 
   // Send update request to backend
   if (window.vscode && typeof window.vscode.postMessage === "function") {
@@ -3435,7 +3464,7 @@ function saveCellEdit(cell) {
       type: "updateCellData",
       tableName: tableName,
       requestId: requestId,
-      rowIdentity: rowIdentity,
+      ...getKnownRow(cell, stashedTable, localIndex),
       columnName: columnName,
       newValue: newValue,
       expectedValue: stashedTable.pageData?.[localIndex]?.[columnIndex],
@@ -3518,7 +3547,7 @@ function refreshTableAfterEdit(wrapper) {
     const active = state.activeTable || state.selectedTable;
     if (active && active !== wrapper.dataset.table) return;
     // The read can fail, so cells can still be edited until the new rows are there: a save is
-    // refused if its cell has changed. Rows can't be deleted, because nothing compares them.
+    // refused if its cell has changed. Rows can't be deleted until then.
     const snapshot = getTableSnapshot(wrapper);
     if (snapshot) snapshot.outdated = true;
     delete wrapper.dataset.refreshAfterEdit;
@@ -3544,6 +3573,8 @@ function cancelCellEdit(cell) {
   cell.removeAttribute("data-edit-request-id");
   cell.removeAttribute("data-edit-dirty");
   cell.removeAttribute("data-save-due");
+  endCellQuestion(cell);
+  forgetQuestions(cell);
   const input = cell.querySelector(".cell-input");
   if (input) {
     /** @type {HTMLInputElement} */ (input).value = "";
@@ -3552,13 +3583,8 @@ function cancelCellEdit(cell) {
   refreshTableAfterEdit(cell.closest(".enhanced-table-wrapper"));
 }
 
-/**
- * Handle successful cell update
- * @param {Object} message - Success message from backend
- */
-function handleCellUpdateSuccess(message) {
-  const { requestId, newValue, rowIdentity } = message;
-
+/** Find the cell of an answered save, and its place in the rows that the page keeps. */
+function takeSavedCell(requestId) {
   const pending = takePendingCellEdit(requestId);
   const cell = pending?.cell || findPendingEditCell(requestId);
   const tableId =
@@ -3582,25 +3608,22 @@ function handleCellUpdateSuccess(message) {
   const tableStash = /** @type {any} */ (window).__tableDataStash;
   const stashedTable =
     tableId && tableStash instanceof Map ? tableStash.get(tableId) : null;
-  if (
-    rowIdentity &&
-    stashedTable &&
-    Array.isArray(stashedTable.rowIdentities) &&
-    Number.isInteger(localIndex)
-  ) {
-    stashedTable.rowIdentities[localIndex] = rowIdentity;
-  }
+  return { ...pending, cell, wrapper, stashedTable, localIndex, columnIndex };
+}
+
+/** Show the value that the database holds, and keep it for the next time the row is drawn. */
+function storeCellValue({ cell, wrapper, stashedTable, localIndex, columnIndex }, value, isLargeInteger) {
   if (
     stashedTable &&
     Array.isArray(stashedTable.pageData) &&
     Array.isArray(stashedTable.pageData[localIndex]) &&
     Number.isInteger(columnIndex)
   ) {
-    stashedTable.pageData[localIndex][columnIndex] = newValue;
-    if (typeof message.newValueIsLargeInteger === "boolean") {
+    stashedTable.pageData[localIndex][columnIndex] = value;
+    if (typeof isLargeInteger === "boolean") {
       const setStorageType = (map, rowIndex) => {
         const columns = new Set(map[rowIndex] || []);
-        if (message.newValueIsLargeInteger) columns.add(columnIndex);
+        if (isLargeInteger) columns.add(columnIndex);
         else columns.delete(columnIndex);
         if (columns.size) map[rowIndex] = Array.from(columns);
         else delete map[rowIndex];
@@ -3620,29 +3643,49 @@ function handleCellUpdateSuccess(message) {
     Array.isArray(virtualState.pageData[localIndex]) &&
     Number.isInteger(columnIndex)
   ) {
-    virtualState.pageData[localIndex][columnIndex] = newValue;
+    virtualState.pageData[localIndex][columnIndex] = value;
   }
+  const cellContent = cell?.querySelector(".cell-content");
+  if (cellContent) {
+    // A text with more or fewer lines must not move the rows below between the two clicks of
+    // a double-click. The rows that are read after each save get their own height again.
+    const row = cell.closest("tr");
+    const height = row.offsetHeight;
+    // A row that is hidden, by another tab or a search, has no height.
+    if (height) {
+      row.style.height = `${height}px`;
+      updateRowMultilineForRow(row, height);
+    }
+    setCellContentValue(cellContent, value);
+  }
+}
+
+/**
+ * Handle successful cell update
+ * @param {Object} message - Success message from backend
+ */
+function handleCellUpdateSuccess(message) {
+  const { requestId, newValue, rowIdentity } = message;
+
+  const saved = takeSavedCell(requestId);
+  const { cell, wrapper, stashedTable, localIndex } = saved;
+  if (
+    rowIdentity &&
+    stashedTable &&
+    Array.isArray(stashedTable.rowIdentities) &&
+    Number.isInteger(localIndex)
+  ) {
+    stashedTable.rowIdentities[localIndex] = rowIdentity;
+  }
+  storeCellValue(saved, newValue, message.newValueIsLargeInteger);
+  const virtualState = /** @type {any} */ (wrapper)?.__virtualTableState;
 
   if (cell) {
-    // Update the cell content
-    const cellContent = cell.querySelector(".cell-content");
-    if (cellContent) {
-      // A text with more or fewer lines must not move the rows below between the two clicks of
-      // a double-click. The rows that are read after each save get their own height again.
-      const row = cell.closest("tr");
-      const height = row.offsetHeight;
-      // A row that is hidden, by another tab or a search, has no height.
-      if (height) {
-        row.style.height = `${height}px`;
-        updateRowMultilineForRow(row, height);
-      }
-      setCellContentValue(cellContent, newValue);
-    }
-
     // Remove editing state
     cell.classList.remove("editing", "saving", "error");
     cell.removeAttribute("data-edit-request-id");
     cell.removeAttribute("data-edit-dirty");
+    forgetQuestions(cell);
 
     // Show success feedback
     cell.style.backgroundColor = "var(--vscode-list-activeSelectionBackground)";
@@ -3665,6 +3708,74 @@ function handleCellUpdateSuccess(message) {
   }
 }
 
+/** Say which keys to press. Only the text of a cell and its save button take them: on the cancel button, for example, Enter cancels. */
+function addKeysForCell(cell, text, keys) {
+  return document.hasFocus() && cell.contains(document.activeElement) && document.activeElement.matches(".cell-input, .cell-save-btn")
+    ? `${text} Press ${keys}.` : `${text} Go back to the cell and press ${keys.replace("Enter again", "Enter")}.`;
+}
+
+/**
+ * Show the question of a cell. It stays until the user has decided, because Enter replaces a newer value until then.
+ * While another table is open, there is nothing to answer, so this only says what has happened.
+ */
+function showCellQuestion(cell) {
+  const { __question: question } = /** @type {any} */ (cell);
+  if (question.shown) removeNotification(question.shown);
+  question.isOnPage = cell.isConnected;
+  question.shown = cell.isConnected
+    ? showError(addKeysForCell(cell, question.text, question.keys), Infinity) : showError(`Failed to update cell: ${question.text}`);
+  question.shownAt = Date.now();
+}
+
+/** Say in all questions on screen where the keys go now. */
+function updateCellQuestions({ type, relatedTarget }) {
+  // If something else gets the focus, that is reported next.
+  if (type === "focusout" && relatedTarget) return;
+  for (const cell of document.querySelectorAll(".data-cell[data-outdated]")) {
+    const { __question: question } = /** @type {any} */ (cell);
+    const text = addKeysForCell(cell, question.text, question.keys);
+    // A screen reader reads a message again whenever its text is set.
+    if (question.shown.firstChild.textContent !== text) question.shown.firstChild.textContent = text;
+  }
+}
+
+function endCellQuestion(cell) {
+  if (!cell.hasAttribute("data-outdated")) return;
+  const { __question: question } = /** @type {any} */ (cell);
+  cell.removeAttribute("data-outdated");
+  question.observer.disconnect();
+  removeNotification(question.shown);
+}
+
+/** Ask whether the text of an open cell is to replace what the database holds by now. */
+function askAboutCell(cell, { message, mayBeOtherRow, rowIdentity, row, changedColumns }) {
+  // The answer counts for exactly this row. But a program that changes something in it all the time must not
+  // prevent the edit. So what was different in two questions is not compared any more.
+  const questions = (cell.__questionsAbout ||= new Map());
+  changedColumns.forEach(column => questions.set(column, (questions.get(column) || 0) + 1));
+  cell.__askedRow = { rowIdentity, expectedRow: row.filter(([column]) => !(questions.get(column) > 1)) };
+  // Without the focus, the keys that follow belong to something else, for example to a text editor beside this one.
+  if (document.hasFocus() && document.activeElement === document.body) cell.querySelector(".cell-input").focus();
+  const question = {
+    text: message,
+    keys: mayBeOtherRow ? "Enter again to save anyway, or Escape to see the current rows" : "Enter again to replace it, or Escape to keep it",
+  };
+  cell.__question = question;
+  cell.setAttribute("data-outdated", "true");
+  showCellQuestion(cell);
+  // Another table can be opened meanwhile. When this one comes back, its cell is still open.
+  question.observer = new MutationObserver(() => {
+    if (cell.isConnected !== question.isOnPage) showCellQuestion(cell);
+  });
+  question.observer.observe(document.getElementById("data-content"), { childList: true });
+}
+
+/** Once a cell is closed, the next edit of it is compared with what the user sees. */
+function forgetQuestions(cell) {
+  delete cell.__askedRow;
+  delete cell.__questionsAbout;
+}
+
 /**
  * Handle failed cell update
  * @param {Object} message - Error message from backend
@@ -3673,34 +3784,35 @@ function handleCellUpdateError(message) {
   const { requestId } = message;
 
   // Find the cell that failed to update
-  const pending = takePendingCellEdit(requestId);
-  const cell = pending?.cell || findPendingEditCell(requestId);
+  const refused = takeSavedCell(requestId);
+  // The extension reports this text if the editor is closed now, until it hears from the page again.
+  openCellsAreKnown = true;
+  const { cell, stashedTable } = refused;
+  const wrapper = cell?.closest(".enhanced-table-wrapper") || refused.wrapper;
 
   if (cell) {
+    const input = /** @type {HTMLInputElement} */ (cell.querySelector(".cell-input"));
     cell.classList.remove("saving");
-    cell.classList.add("error");
     cell.removeAttribute("data-edit-request-id");
-    /** @type {HTMLInputElement} */ (cell.querySelector(".cell-input")).readOnly = false;
+    input.readOnly = false;
+
+    cell.classList.add("error");
 
     // Keep editing mode active so user can retry
     setTimeout(() => {
-      cell.classList.remove("error");
+      if (!cell.hasAttribute("data-outdated")) cell.classList.remove("error");
     }, 3000);
-  }
-  const wrapper = cell?.closest(".enhanced-table-wrapper") ||
-    Array.from(document.querySelectorAll(".enhanced-table-wrapper"))
-      .find(candidate => candidate.dataset.tableId === pending?.tableId);
-  // If the row's key was saved while this request waited, the row was not found. Try the new key.
-  const rowIdentity = getTableSnapshot(wrapper)?.rowIdentities?.[pending?.localIndex];
-  if (cell && rowIdentity && JSON.stringify(rowIdentity) !== JSON.stringify(pending.rowIdentity)) {
-    saveCellEdit(cell);
-    return;
   }
   // If the cell shows an older value, the rows are read again once it is closed.
   if (wrapper && message.outdated) wrapper.dataset.refreshAfterEdit = "true";
   refreshTableAfterEdit(wrapper);
 
-  if (typeof showError !== "undefined") {
+  if (cell && stashedTable && message.currentValue !== undefined) {
+    storeCellValue(refused, message.currentValue, message.currentValueIsLargeInteger);
+    askAboutCell(cell, message);
+  } else if (cell?.isConnected && message.outdated) {
+    showError(addKeysForCell(cell, message.message, "Escape to see the current rows"));
+  } else if (typeof showError !== "undefined") {
     showError(`Failed to update cell: ${message.message}`);
   }
 }

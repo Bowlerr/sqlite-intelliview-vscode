@@ -1064,6 +1064,11 @@ body.resizing {
   border: 1px solid var(--vscode-focusBorder);
   border-radius: 2px;
 }
+/* The text could not be saved. The cell stays open for a correction or a decision. */
+.data-table .data-cell.editing.error,
+.data-table .data-cell.editing.error .cell-input:focus {
+  border-color: var(--vscode-inputValidation-errorBorder);
+}
 .data-table .data-cell .cell-save-btn,
 .data-table .data-cell .cell-cancel-btn {
   background: var(--vscode-button-background);

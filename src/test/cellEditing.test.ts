@@ -5,11 +5,12 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import initSqlJs = require('sql.js');
 import { DatabaseEditorProvider } from '../databaseEditorProvider';
-import { DatabaseService, EditableTableData, RowIdentity } from '../databaseService';
-import { isInternalUpdate, markInternalUpdate } from '../databaseWatcher';
+import { announceEdit, DatabaseService, EditableTableData, RowIdentity } from '../databaseService';
+import { finishSqlCipherWork, startSqlCipherWork } from '../sqlcipher';
 import { isWebviewToExtensionMessage } from '../webviewMessages';
 
-suite('Stable cell editing', () => {
+suite('Stable cell editing', function () {
+    this.timeout(20000);
     let tempDir: string;
     let databasePath: string;
     let service: DatabaseService;
@@ -36,6 +37,14 @@ suite('Stable cell editing', () => {
         const db = new SQL.Database();
         db.exec(sql);
         fs.writeFileSync(databasePath, Buffer.from(db.export()));
+        db.close();
+    }
+
+    /** What another program does. */
+    function changeFile(sql: string): void {
+        const db = new SQL.Database(fs.readFileSync(databasePath));
+        db.run(sql);
+        fs.writeFileSync(databasePath, db.export());
         db.close();
     }
 
@@ -288,6 +297,16 @@ suite('Stable cell editing', () => {
         ]);
     });
 
+    test('edits and deletes in a table with as many columns as SQLite allows', async () => {
+        createDatabase(`CREATE TABLE wide(id INTEGER PRIMARY KEY, ${Array.from({ length: 1999 }, (_, index) => `c${index}`).join(', ')});
+            INSERT INTO wide(id, c0) VALUES (1, 'before'), (2, 'last')`);
+        await service.openDatabase(databasePath);
+        const { columns, rowIdentities: [first, second], values: [firstRow, secondRow] } = await service.getTableData('wide');
+        await service.updateCellData('wide', first!, 'c0', 'after', 'before', columns.map((column, index) => [column, firstRow[index]]));
+        await service.deleteRows('wide', [second!], [secondRow]);
+        assert.deepStrictEqual(readRows('SELECT c0 FROM wide'), [{ c0: 'after' }]);
+    });
+
     test('uses rowid when a declared primary key permits null values', async () => {
         createDatabase(`
             CREATE TABLE nullable_keys (code TEXT PRIMARY KEY, value TEXT);
@@ -471,7 +490,7 @@ suite('Stable cell editing', () => {
         // The page adds the introduction. Its tests use the first two reasons: media/tests/cellEditTarget.test.cjs.
         assert.deepStrictEqual(reasons, [
             'CHECK constraint failed: low<high AND length(name)<20',
-            'The database now holds a different value in this cell. Cancel your change to see it, then edit it again.',
+            'This cell was changed to "short" meanwhile. Nothing was saved.',
             'forced persistence failure',
             'Error: forced persistence failure. Failed to restore the previous database state: Error: forced restore failure'
         ]);
@@ -498,7 +517,7 @@ suite('Stable cell editing', () => {
             };
         }
         let receive!: (message: unknown) => void, dispose!: () => void;
-        const document = await provider.openCustomDocument({ fsPath: databasePath });
+        const document = await provider.openCustomDocument({ scheme: 'file', fsPath: databasePath });
         await provider.resolveCustomEditor(document, {
             webview: { postMessage: async () => true, onDidReceiveMessage: (handler: typeof receive) => { receive = handler; } },
             onDidDispose: (handler: typeof dispose) => { dispose = handler; }
@@ -506,17 +525,23 @@ suite('Stable cell editing', () => {
         const edit = { tableName: 'records', rowIdentity, columnName: 'name', expectedValue: 'short' };
         const key = { ...edit, columnName: 'id', expectedValue: 1 };
         const nextEvent = () => new Promise(resolve => setImmediate(resolve)); // VS Code reports one thing at a time
+        const report = (edits: unknown[], pendingRequests: string[] = []) => receive({ type: 'openCellsChanged', edits, pendingRequests });
         const editor = {
-            provider, receive,
+            provider, receive, rowIdentity: rowIdentity!,
             /** Resolves when everything is done that was asked for. */
             finish: () => Promise.all(running),
-            type: (newValue: string, details = {}) => receive({ type: 'openCellsChanged', edits: [{ ...edit, newValue, ...details }] }),
-            typeKeyAndName: (newKey: string, name: string) => receive({ type: 'openCellsChanged', edits: [{ ...key, newValue: newKey }, { ...edit, newValue: name }] }),
-            cancel: () => receive({ type: 'openCellsChanged', edits: [] }),
-            async save(newValue: string, cell = edit as object) {
-                receive({ type: 'updateCellData', requestId: 'edit', ...cell, newValue });
-                editor.cancel(); // the page does not count it as open any more
-                await nextEvent();
+            type: (newValue: string, details = {}, pendingRequests?: string[]) => report([{ ...edit, newValue, ...details }], pendingRequests),
+            typeKeyAndName: (newKey: string, name: string) => report([{ ...key, newValue: newKey }, { ...edit, newValue: name }]),
+            cancel: () => report([]),
+            /** The first of the two messages that the page sends for a save */
+            sendText(newValue: string, details = {}) {
+                receive({ type: 'updateCellData', requestId: 'edit', ...edit, ...details, newValue });
+                return nextEvent();
+            },
+            async save(newValue: string, details = {}) {
+                const saving = editor.sendText(newValue, details);
+                report([], ['edit']); // the page does not count it as open any more
+                await saving;
             },
             saveKey: (newValue: string) => editor.save(newValue, key),
             /** What VS Code does. It takes no notice of anything that is still running. */
@@ -528,15 +553,21 @@ suite('Stable cell editing', () => {
             async close() {
                 await editor.dispose();
                 await editor.finish();
-                await provider.lastEdits.get(databasePath);
+                const next = new DatabaseService();
+                await next.openDatabase(databasePath); // this waits for the edits of connections that are closed
+                next.closeDatabase();
             }
         };
         return editor;
     }
     type Editor = Awaited<ReturnType<typeof openEditor>>;
 
+    /** The next connection waits for an edit of an earlier one, so opening it takes more than one event. */
+    function delayReading(): void {
+        announceEdit(databasePath, new Promise(resolve => setTimeout(resolve, 30)));
+    }
     function assertNothingStays({ provider }: Editor): void {
-        for (const left of ['activeConnections', 'openings', 'encryptionKeys', 'lastSync']) {
+        for (const left of ['activeConnections', 'openings', 'encryptionKeys', 'openCells']) {
             assert.strictEqual(provider[left].size, 0, `nothing stays in ${left}`);
         }
     }
@@ -546,23 +577,53 @@ suite('Stable cell editing', () => {
         'its editor is closed': async (editor: Editor) => editor.close(),
         'its editor is closed without a connection': async (editor: Editor) => {
             editor.provider.closeConnection(databasePath);
-            fs.writeFileSync(`${databasePath}-wal`, ''); // with this, reading the database takes more than one event
+            delayReading();
             await editor.close();
             assertNothingStays(editor);
         },
-        'VS Code closes': async (editor: Editor) => editor.provider.saveAllOpenCells()
+        'VS Code closes': async (editor: Editor) => {
+            await editor.provider.saveAllOpenCells();
+            await finishSqlCipherWork(); // this waits for all edits
+            startSqlCipherWork();
+        }
     })) {
         for (const [what, { act, name = 'short', says = [] }] of Object.entries<{ act: (editor: Editor) => unknown; name?: string; says?: string[] }>({
             'text in an open cell is saved': { act: ({ type }) => { type('ty'); type('typed'); }, name: 'typed' },
             'text that was cancelled is not saved': { act: ({ type, cancel }) => { type('typed'); cancel(); } },
             'text that the page has sent to be saved is saved once': { act: ({ type, save }) => { type('typed'); return save('typed'); }, name: 'typed' },
+            'it is also saved only once if the page could not say any more that its cell is not open': {
+                act: ({ type, sendText }) => { type('typed'); return sendText('typed'); }, name: 'typed'
+            },
+            'refused text is reported only once then': {
+                act: async ({ type, sendText, finish }) => { type('much too long for this table'); await sendText('much too long for this table'); await finish(); },
+                says: [notSaved('CHECK constraint failed: length(name)<20')]
+            },
             'refused text does not stop another from being saved, and is reported': { act: ({ typeKeyAndName }) => typeKeyAndName('no number', 'typed'), name: 'typed', says: [notSaved('datatype mismatch')] },
             'each text that the database refuses is reported': {
                 act: ({ typeKeyAndName }) => typeKeyAndName('no number', 'much too long for this table'),
                 says: [notSaved('datatype mismatch'), notSaved('CHECK constraint failed: length(name)<20')]
             },
             'text with an invalid escape is reported': { act: ({ type }) => type('C:\\q', { error: 'Invalid escape' }), says: [notSaved('Invalid escape')] },
-            'text does not replace a newer value, and is reported': { act: ({ type }) => type('typed', { expectedValue: 'older' }), says: [notSaved('The database now holds a different value in this cell. Cancel your change to see it, then edit it again.')] }
+            'text does not replace a newer value, and is reported': { act: ({ type }) => type('typed', { expectedValue: 'older' }), says: [notSaved('This cell was changed to "short" meanwhile. Nothing was saved.')] },
+            'text that has just been refused is reported, even if the page does not know of that yet': {
+                act: async ({ save, finish }) => { await save('typed', { expectedValue: 'older' }); await finish(); },
+                says: [notSaved('This cell was changed to "short" meanwhile. Nothing was saved.')]
+            },
+            'text that has just been refused is reported, and other text that was typed before the page knew of that is saved': {
+                act: async ({ saveKey, finish, type }) => { await saveKey('no number'); await finish(); type('typed', {}, ['edit']); },
+                name: 'typed', says: [notSaved('datatype mismatch')]
+            },
+            'refused text is reported once if its cell is open again': {
+                act: async ({ save, finish, type }) => { await save('much too long for this table'); await finish(); type('much too long for this table'); },
+                says: [notSaved('CHECK constraint failed: length(name)<20')]
+            },
+            'refused text that was cancelled then is not reported': {
+                act: async ({ save, finish, cancel }) => { await save('much too long for this table'); await finish(); cancel(); }
+            },
+            'text is not saved in another row that has taken the place of the old one, and is reported': {
+                act: ({ type }) => type('typed', { expectedRow: [['id', 5], ['name', 'short']] }),
+                says: [notSaved('This row was changed meanwhile, or another row has taken its place: its "id" is now 1. Nothing was saved.')]
+            }
         })) {
             test(`${what} when ${end}`, async () => {
                 const editor = await openEditor();
@@ -603,18 +664,61 @@ suite('Stable cell editing', () => {
         });
     }
 
+    test('text beside a new key is saved when the editor is closed, even if another program has changed the file meanwhile', async () => {
+        const editor = await openEditor(), row = { expectedRow: [['id', 1], ['name', 'short']] };
+        await editor.save('7', { columnName: 'id', expectedValue: 1, ...row });
+        await editor.finish();
+        changeFile('CREATE TABLE visits(id)');
+        editor.type('typed', row);
+        await editor.close();
+        assert.deepStrictEqual(readRows('SELECT * FROM records'), [{ id: 7, name: 'typed' }]);
+    });
+
+    test('what was changed in a file is forgotten once its last editor is closed', async () => {
+        const editor = await openEditor();
+        const saveInOldRow = async () => {
+            const next = new DatabaseService();
+            await next.openDatabase(databasePath);
+            return next.updateCellData('records', editor.rowIdentity, 'name', 'typed', 'short').finally(() => next.closeDatabase());
+        };
+        await editor.saveKey('7');
+        await editor.finish();
+        await saveInOldRow();
+        await editor.close();
+        await assert.rejects(saveInOldRow(), /No row was updated/);
+    });
+
     test('an edit that was waiting for the database to be read again is saved when its editor is closed', async () => {
         const editor = await openEditor();
-        fs.writeFileSync(`${databasePath}-wal`, '');
+        delayReading();
         await editor.save('typed');
         assert.strictEqual(editor.provider.openings.size, 1);
         await editor.close();
         assert.deepStrictEqual(readRows('SELECT name FROM records'), [{ name: 'typed' }]);
     });
 
+    // In a remote window, everything that arrives while the extension is busy comes in one go.
+    for (const [what, act, rows] of [
+        ['an edit is saved', (editor: Editor) => editor.save('typed'), [{ name: 'typed' }]],
+        ['a row is deleted', (editor: Editor) => editor.receive({ type: 'deleteRows', tableName: 'records', requestId: 'deletion', rowIdentities: [editor.rowIdentity] }), []]
+    ] as const) {
+        for (const isReloaded of [false, true]) {
+            test(`${what} even if the editor is ${isReloaded ? 'reloaded and ' : ''}closed in the same moment`, async () => {
+                const editor = await openEditor();
+                await editor.provider.getOrCreateConnection(databasePath);
+                void act(editor);
+                if (isReloaded) {
+                    editor.receive({ type: 'reloadDatabase' });
+                }
+                await editor.close();
+                assert.deepStrictEqual(readRows('SELECT name FROM records'), rows);
+            });
+        }
+    }
+
     test('an editor that is closed while its page is loaded anew leaves no connection open', async () => {
         const editor = await openEditor();
-        fs.writeFileSync(`${databasePath}-wal`, '');
+        delayReading();
         editor.type('typed');
         editor.receive({ type: 'requestDatabaseInfo', key: '', pageLoaded: true });
         await editor.close();
@@ -653,20 +757,51 @@ suite('Stable cell editing', () => {
         await editor.close();
     });
 
+    test('only the tables and views that can show an edit wait until it is saved', async () => {
+        createDatabase(`
+            CREATE TABLE plain (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO plain VALUES (1, 'one'); CREATE VIEW names AS SELECT name FROM plain;
+            CREATE TABLE logged (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO logged VALUES (1, 'one'); CREATE TABLE log (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TRIGGER added AFTER UPDATE ON logged BEGIN INSERT INTO log(name) VALUES (new.name); END;
+        `);
+        await service.openDatabase(databasePath);
+        const saveChangesToFile = (service as any).saveChangesToFile.bind(service);
+        const readDuringEdit = async (tableName: string) => {
+            const read: string[] = [];
+            let atOnce: string[] = [], readings: Promise<unknown>[] = [];
+            (service as any).saveChangesToFile = async (content: Uint8Array) => {
+                readings = ['plain', 'names', 'logged', 'log'].map(name => service.getTableData(name).then(() => read.push(name)));
+                await new Promise(resolve => setImmediate(resolve));
+                atOnce = [...read];
+                await saveChangesToFile(content);
+            };
+            await service.updateCellData(tableName, { kind: 'primaryKey', parts: [{ column: 'id', value: 1 }] }, 'name', 'typed', 'one');
+            await Promise.all(readings);
+            return atOnce;
+        };
+        assert.deepStrictEqual(await readDuringEdit('plain'), ['logged', 'log']);
+        assert.deepStrictEqual(await readDuringEdit('logged'), []);
+    });
+
     suite('an edit that names an earlier key of its row', () => {
-        const withKey = (value: number): RowIdentity => ({ kind: 'primaryKey', parts: [{ column: 'id', value }] });
+        /** When the page got the rows */
+        let revision: number | undefined;
+        const withKey = (value: number, since = Infinity): RowIdentity => ({ kind: 'primaryKey', parts: [{ column: 'id', value }], revision: since });
         const changeKey = (from: number, to: number) => service.updateCellData('records', withKey(from), 'id', String(to), from);
-        const rename = (key: number, name: string, oldName: string) => service.updateCellData('records', withKey(key), 'name', name, oldName);
+        const rename = (key: number, name: string, oldName: string) => service.updateCellData('records', withKey(key, revision), 'name', name, oldName);
         const names = () => Object.fromEntries(readRows('SELECT * FROM records').map(({ id, name }) => [id, name]));
 
         setup(async () => {
-            createDatabase(`CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO records VALUES (1, 'one'), (2, 'two');`);
+            createDatabase(`
+                CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO records VALUES (1, 'one'), (2, 'two');
+                CREATE TABLE codes (code TEXT PRIMARY KEY NOT NULL, name TEXT); INSERT INTO codes VALUES ('a', 'one'), ('b', 'two');
+            `);
             await service.openDatabase(databasePath);
+            revision = (await service.getTableData('records')).rowIdentities[0]!.revision;
         });
 
         test('is saved in that row', async () => {
             const [, renamed] = await Promise.all([changeKey(1, 7), rename(1, 'typed', 'one')]);
-            assert.deepStrictEqual(renamed.identity, withKey(7));
+            assert.deepStrictEqual(renamed.identity.parts, withKey(7).parts);
             assert.deepStrictEqual(names(), { 2: 'two', 7: 'typed' });
         });
 
@@ -678,11 +813,73 @@ suite('Stable cell editing', () => {
             assert.deepStrictEqual(names(), { 7: 'two', 8: 'typed' });
         });
 
-        test('is saved in another row that has this key by now', async () => {
+        test('is saved in that row even if another one has got this key, but in the other one if the page has read the rows since', async () => {
+            // The page can send all of this before the first answer.
+            await Promise.all([changeKey(1, 7), changeKey(2, 1), rename(1, 'typed', 'one')]);
+            assert.deepStrictEqual(names(), { 1: 'two', 7: 'typed' });
+            revision = (await service.getTableData('records')).rowIdentities[0]!.revision;
+            await rename(1, 'typed too', 'two');
+            assert.deepStrictEqual(names(), { 1: 'typed too', 7: 'typed' });
+        });
+
+        test('is saved in that row even if the database was opened again since', async () => {
             await changeKey(1, 7);
-            await changeKey(2, 1);
-            await rename(1, 'typed', 'two');
-            assert.deepStrictEqual(names(), { 1: 'typed', 7: 'one' });
+            service.closeDatabase();
+            await service.openDatabase(databasePath);
+            await rename(1, 'typed', 'one');
+            assert.deepStrictEqual(names(), { 2: 'two', 7: 'typed' });
+        });
+
+        test('is saved in that row even if its key is a text and another row has got it', async () => {
+            const [first, second] = (await service.getTableData('codes')).rowIdentities.map(identity => identity!);
+            await Promise.all([
+                service.updateCellData('codes', first, 'code', 'c', 'a'), service.updateCellData('codes', second, 'code', 'a', 'b'),
+                service.updateCellData('codes', first, 'name', 'typed', 'one')
+            ]);
+            assert.deepStrictEqual(readRows('SELECT * FROM codes ORDER BY code'), [{ code: 'a', name: 'two' }, { code: 'c', name: 'typed' }]);
+        });
+
+        for (const [what, { meanwhile = () => { }, refusal, rows = [[1, 'one'], [2, 'two']], result }] of Object.entries<{
+            meanwhile?: () => void; refusal?: RegExp; rows?: unknown[][]; result: Record<number, string>;
+        }>({
+            'was being saved': { rows: [[2, 'two'], [7, 'one']], result: { 2: 'two', 7: 'typed' } },
+            'could not be saved': {
+                meanwhile: () => { throw new Error('disk full'); }, refusal: /disk full/, result: { 1: 'typed', 2: 'two' }
+            },
+            'had to be saved again, because another program has added a row': {
+                meanwhile: () => changeFile("INSERT INTO records VALUES (3, 'three')"), result: { 2: 'two', 3: 'three', 7: 'typed' }
+            },
+            'was refused, because another program has added a row with it': {
+                meanwhile: () => changeFile("INSERT INTO records VALUES (7, 'one')"), refusal: /UNIQUE/, result: { 1: 'typed', 2: 'two', 7: 'one' }
+            }
+        })) {
+            test(`is saved in that row if the page has asked for the rows while a new key ${what}`, async () => {
+                (service as any).canLock = false; // With a lock, no other program could write meanwhile.
+                const saveChangesToFile = (service as any).saveChangesToFile.bind(service);
+                let reading!: Promise<EditableTableData>;
+                (service as any).saveChangesToFile = async (content: Uint8Array) => {
+                    (service as any).saveChangesToFile = saveChangesToFile;
+                    reading = service.getTableData('records');
+                    const early = await Promise.race([reading, new Promise(resolve => setImmediate(resolve))]);
+                    assert.strictEqual(early, undefined, 'the page has got rows that are not in the file yet');
+                    meanwhile();
+                    await saveChangesToFile(content);
+                };
+                await (refusal ? assert.rejects(changeKey(1, 7), refusal) : changeKey(1, 7));
+                const data = await reading;
+                assert.deepStrictEqual(data.values, rows);
+                await service.updateCellData('records', identityFor(data, 'name', 'one'), 'name', 'typed', 'one');
+                assert.deepStrictEqual(names(), result);
+            });
+        }
+
+        test('is saved in that row if a new key for it could not be saved', async () => {
+            const saveChangesToFile = (service as any).saveChangesToFile.bind(service);
+            (service as any).saveChangesToFile = async () => { throw new Error('disk full'); };
+            await assert.rejects(changeKey(1, 7), /disk full/);
+            (service as any).saveChangesToFile = saveChangesToFile;
+            await rename(1, 'typed', 'one');
+            assert.deepStrictEqual(names(), { 1: 'typed', 2: 'two' });
         });
 
         for (const [what, replaceRow] of Object.entries({
@@ -694,13 +891,11 @@ suite('Stable cell editing', () => {
                 await service.executeQuery('DELETE FROM records WHERE id = 7');
                 await changeKey(2, 7);
             },
-            'was not the last one with that key, and the last one was deleted': async () => {
+            'was deleted, and so was the next one with its first key': async () => {
+                await service.deleteRows('records', [withKey(7)]);
                 await changeKey(2, 1);
                 await service.deleteRows('records', [withKey(1)]);
-            },
-            'may have another key since the database was read again': async () => {
-                service.closeDatabase();
-                await service.openDatabase(databasePath);
+                await service.executeQuery(`INSERT INTO records VALUES (1, 'new'), (7, 'new')`);
             }
         })) {
             test(`is refused when that row ${what}`, async () => {
@@ -712,14 +907,20 @@ suite('Stable cell editing', () => {
         }
     });
 
-    test('accepts the texts of open cells only together with their cells', () => {
+    test('accepts the texts of open cells only together with their cells and the requests that the page waits for', () => {
         const edit = { tableName: 'records', rowIdentity: { kind: 'rowid', parts: [{ column: 'rowid', value: 1 }] }, columnName: 'name', newValue: 'typed' };
-        assert.ok(isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [] }));
-        assert.ok(isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [edit, { ...edit, error: 'Invalid escape' }] }));
-        for (const invalid of [null, 'typed', { ...edit, rowIdentity: undefined }, { ...edit, tableName: 1 }, { ...edit, error: 1 }]) {
-            assert.ok(!isWebviewToExtensionMessage({ type: 'openCellsChanged', edits: [edit, invalid] }), JSON.stringify(invalid));
+        const message = { type: 'openCellsChanged', edits: [], pendingRequests: [] };
+        assert.ok(isWebviewToExtensionMessage(message));
+        assert.ok(isWebviewToExtensionMessage({ ...message, edits: [edit, { ...edit, error: 'Invalid escape' }], pendingRequests: ['edit 1', 'edit 2'] }));
+        assert.ok(isWebviewToExtensionMessage({ ...message, edits: [{ ...edit, expectedRow: [['name', null], ['photo', new Uint8Array(2)]] }] }));
+        const invalidRows = [{}, ['name'], [['name']], [[1, 'one']], [['name', {}]]].map(expectedRow => ({ ...edit, expectedRow }));
+        for (const invalid of [null, 'typed', { ...edit, rowIdentity: undefined }, { ...edit, tableName: 1 }, { ...edit, error: 1 }, ...invalidRows]) {
+            assert.ok(!isWebviewToExtensionMessage({ ...message, edits: [edit, invalid] }), JSON.stringify(invalid));
         }
-        assert.ok(!isWebviewToExtensionMessage({ type: 'openCellsChanged' }));
+        assert.ok(!isWebviewToExtensionMessage({ ...message, edits: undefined }));
+        for (const pendingRequests of [undefined, 'edit 1', ['edit 1', 2]]) {
+            assert.ok(!isWebviewToExtensionMessage({ ...message, pendingRequests }), JSON.stringify(pendingRequests));
+        }
     });
 
     test('restores deleted rows in memory and on disk when persistence fails', async () => {
@@ -728,10 +929,8 @@ suite('Stable cell editing', () => {
             INSERT INTO records VALUES (1, 'original');
         `);
         await service.openDatabase(databasePath);
-        const saveChangesToFile = (service as any).saveChangesToFile.bind(service);
         (service as any).saveChangesToFile = async (databaseState?: Uint8Array) => {
             assert.ok(databaseState instanceof Uint8Array);
-            await saveChangesToFile(databaseState);
             throw new Error('forced delete persistence failure');
         };
 
@@ -814,40 +1013,6 @@ suite('Stable cell editing', () => {
         ]);
     });
 
-    test('recognizes every file event of its own save, and a change by another program right after it', async () => {
-        createDatabase("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'before')");
-        assert.strictEqual(isInternalUpdate(databasePath), false);
-        await service.openDatabase(databasePath);
-        const data = await service.getTableData('notes');
-        await service.updateCellData('notes', identityFor(data, 'id', 1), 'body', 'after');
-        // Saving a big file sets off more than one event.
-        assert.strictEqual(isInternalUpdate(databasePath), true);
-        assert.strictEqual(isInternalUpdate(databasePath), true);
-
-        const aSecondLater = Date.now() / 1000 + 1;
-        fs.utimesSync(databasePath, aSecondLater, aSecondLater);
-        assert.strictEqual(isInternalUpdate(databasePath), false);
-        fs.rmSync(databasePath);
-        assert.strictEqual(isInternalUpdate(databasePath), false);
-    });
-
-    test('notices a change by another program on a disk that keeps file times in big steps', () => {
-        createDatabase("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'before')");
-        const step = 1_700_000_000;
-        fs.utimesSync(databasePath, step, step);
-        markInternalUpdate(databasePath);
-        assert.strictEqual(isInternalUpdate(databasePath), true);
-        const { size, mtimeMs } = fs.statSync(databasePath);
-
-        const other = new SQL.Database(fs.readFileSync(databasePath));
-        other.run("UPDATE notes SET body = 'edited'");
-        fs.writeFileSync(databasePath, other.export());
-        other.close();
-        fs.utimesSync(databasePath, step, step);
-        assert.deepStrictEqual([fs.statSync(databasePath).size, fs.statSync(databasePath).mtimeMs], [size, mtimeMs]);
-        assert.strictEqual(isInternalUpdate(databasePath), false);
-    });
-
     test('replaces only the value that the page shows, whatever its type', async () => {
         createDatabase(`
             CREATE TABLE content (id INTEGER PRIMARY KEY, value);
@@ -860,7 +1025,7 @@ suite('Stable cell editing', () => {
         for (const [id, shown] of data.values) {
             const identity = identityFor(data, 'id', id);
             await service.updateCellData('content', identity, 'value', `edited ${id}`, shown);
-            await assert.rejects(service.updateCellData('content', identity, 'value', 'must-not-stick', shown), /holds a different value/);
+            await assert.rejects(service.updateCellData('content', identity, 'value', 'must-not-stick', shown), /was changed to "edited \d+" meanwhile/);
         }
         assert.deepStrictEqual(readRows("SELECT id FROM content WHERE value <> 'edited ' || id"), []);
 

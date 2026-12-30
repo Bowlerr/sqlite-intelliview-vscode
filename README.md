@@ -93,8 +93,10 @@ Open a focused demo:
 
 | Keep in mind | Current behavior |
 | --- | --- |
-| **Persisted changes** | Inline edits and row deletion write to the database file. Work on a copy when the data is important or another process also uses it. |
-| **Query-editor writes** | SQL writes change the in-memory database and are **not saved automatically**. A later inline edit or deletion can save that in-memory state. Use a dedicated SQLite client for SQL write workflows. |
+| **Persisted changes** | Inline edits and row deletion write to the database file. Work on a copy when the data is important. |
+| **Changes by other programs** | IntelliView reads them before it saves an edit, so both are kept. If the same cell or a selected row has changed, nothing is saved and a message says so. The same happens if anything else in the edited row has changed and the row has no key of its own, only a number from SQLite. Another row can have got that number. |
+| **Source Control diffs** | The older side shows the older content and is read-only. |
+| **Query-editor writes** | SQL writes change the in-memory database and are **not saved automatically**. A later inline edit or deletion can save that in-memory state, but it is lost when the file is read again because another program changed it. Use a dedicated SQLite client for SQL write workflows. |
 | **Safe row identity** | Views and tables without a usable, stable row identity are read-only. |
 | **Virtual tables** | Selection and export remain available; row deletion is disabled. Supported modules, such as FTS3, retain inline cell editing when rows have stable identities. |
 | **FTS5** | Schema and ER views can read FTS5 declarations. The bundled engine does **not** support executing FTS5 queries or views that query those tables. |
@@ -120,8 +122,8 @@ Choose **Custom…** in the rows-per-page selector to enter a positive whole num
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `walCheckpointMode` | `"full"` | `full` attempts a full checkpoint, `passive` makes a less intrusive attempt, and `off` skips automatic checkpointing. |
-| `walAutoCheckpoint` | `true` | Compatibility switch: `false` disables automatic checkpointing regardless of the mode. |
+| `walCheckpointMode` | `"full"` | Used when a database is loaded: `full` attempts a full checkpoint, `passive` makes a less intrusive attempt, and `off` skips automatic checkpointing. Saving an edit makes a full checkpoint, unless the file can't be locked. |
+| `walAutoCheckpoint` | `true` | Compatibility switch: `false` has the same effect as the mode `off`. |
 | `walMonitoring` | `true` | Watches database, WAL, and SHM files for external changes. |
 | `externalRefreshDebounceMs` | `500` | Groups nearby file events into one refresh. Increase this for busy external writers. |
 
@@ -150,6 +152,8 @@ Verify with `sqlcipher -version`. Need help with `PATH`? See the [Windows guide]
 ## WAL and SQLite tools
 
 For databases using write-ahead logging, IntelliView attempts a checkpoint before loading and refreshes when monitored files change. It uses a bundled `sqlite3` executable when available, then falls back to one on your `PATH`. Ordinary SQLite files can still open without a CLI, but checkpointing may be unavailable.
+
+The same executable locks a database while an edit is saved, so that no other program can write to it at that moment. For encrypted databases, `sqlcipher` does this. Older and some system-installed versions may be unable to save an edit while another program has a database in WAL mode open. Such an edit is refused. After an edit with SQLCipher 3, other programs have to open an encrypted database again. Without any `sqlite3`, or on a network drive that can't lock files, IntelliView only looks for changes just before it writes.
 
 To install a system SQLite CLI:
 
@@ -189,6 +193,7 @@ While focus is inside the IntelliView editor:
 | Symptom | Try this |
 | --- | --- |
 | Database locked or checkpoint fails | Close other apps holding the file, then run **Checkpoint WAL and Refresh**. |
+| An edit is refused because another program is using the file | Finish the open transaction in that program or close it, then save the edit again. If it was stopped and has left a `-wal` or `-journal` file, only SQLite can put that in order: install `sqlite3` if the message says so. |
 | Encrypted database will not open | Check that `sqlcipher -version` works, then reconnect with the correct key. |
 | WAL data appears stale | Confirm that checkpointing is enabled and the database is writable. Another active writer may prevent a complete checkpoint. |
 | Repeated external-change notifications | Keep monitoring enabled and increase `externalRefreshDebounceMs`, for example to `750` or `1000`. |

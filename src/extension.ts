@@ -137,7 +137,10 @@ export function activate(context: vscode.ExtensionContext) {
 
 			// Update the Database Explorer using the provided key.
 			try {
-				await databaseExplorerProvider.setDatabase(dbUri.fsPath, encryptionKey);
+				// It only opens files. For an older version, the file itself can be gone, or have another key.
+				if (dbUri.scheme === 'file') {
+					await databaseExplorerProvider.setDatabase(dbUri.fsPath, encryptionKey);
+				}
 			} catch (error) {
 				vscode.window.showErrorMessage(plainText(`Failed to connect: ${error}`));
 				return;
@@ -147,10 +150,10 @@ export function activate(context: vscode.ExtensionContext) {
 				const provider = DatabaseEditorProvider.getActiveProvider();
 				let connectedOrOpened = false;
 				if (provider) {
-					await provider.checkForChanges(dbUri.fsPath, encryptionKey);
+					await provider.checkForChanges(dbUri, encryptionKey);
 					for (let attempt = 0; attempt < 10; attempt++) {
 						try {
-							const connected = await provider.connectOpenEditor(dbUri.fsPath, encryptionKey);
+							const connected = await provider.connectOpenEditor(dbUri, encryptionKey);
 							if (connected) {
 								connectedOrOpened = true;
 								break;
@@ -162,7 +165,7 @@ export function activate(context: vscode.ExtensionContext) {
 					}
 				}
 
-				const isEncrypted = connectedOrOpened ? provider?.isEncrypted(dbUri.fsPath) : undefined;
+				const isEncrypted = connectedOrOpened ? provider?.isEncrypted(dbUri) : undefined;
 				if (isEncrypted !== undefined) {
 					vscode.window.showInformationMessage(isEncrypted
 						? 'Connected to encrypted database successfully!'
